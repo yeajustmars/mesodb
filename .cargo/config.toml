@@ -1,4 +1,30 @@
 # .cargo/config.toml
 
-[build]
-rustflags = ["-C", "target-cpu=native", "-C", "target-feature=-avx512f"]
+# ==============================================================================
+# DEV / DEBUG BUILDS (cargo build, cargo run, cargo test)
+# Goal: Fastest possible compilation times
+# ==============================================================================
+[profile.dev]
+opt-level = 0                 # No optimizations = fastest compile
+debug = "line-tables-only"    # Faster linking than full debug info, still keeps backtraces
+incremental = true            # Recompile only changed code
+
+# Compile dependencies (crates.io) with light optimization so dev builds run fast,
+# while your own code still compiles instantly at opt-level = 0
+[profile.dev.package."*"]
+opt-level = 1
+
+# Compile build.rs scripts and proc-macros (like serde/tokio) at max speed
+[profile.dev.build-override]
+opt-level = 3
+
+# ==============================================================================
+# RELEASE BUILDS (cargo build --release)
+# Goal: Absolute highest runtime performance + stripped binary size
+# ==============================================================================
+[profile.release]
+opt-level = 3        # Maximum runtime speed optimizations (use "z" if prioritizing binary size over speed)
+lto = "fat"          # Full Link-Time Optimization across all crates for max speed & dead-code removal
+codegen-units = 1    # Compile as a single unit for maximum LLVM optimization (slower compile, faster binary)
+panic = "abort"      # Removes stack unwinding tables (faster code + smaller binary)
+strip = true         # Strips debug symbols and symbol tables for minimal binary size
