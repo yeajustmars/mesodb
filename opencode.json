@@ -1,0 +1,19 @@
+{
+  "$schema": "https://opencode.ai",
+  "permission": {
+    "read": {
+      "~/dev/mesodb/**": "allow"
+    },
+    "external_directory": {
+      "*": "deny",
+      "~/dev/mesodb/**": "allow"
+    },
+    "bash": {
+      "*": "deny",
+      "git status*": "allow",
+      "git diff*": "allow",
+      "rg *": "allow",
+      "cargo test*": "allow"
+    }
+  }
+}
