@@ -10,6 +10,7 @@ pub mod formatter;
 pub mod index;
 pub mod lock;
 pub mod memtable;
+pub mod overlay;
 pub mod page;
 pub mod pager;
 pub mod parser;

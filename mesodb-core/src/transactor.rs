@@ -1,5 +1,6 @@
 // mesodb-core/src/transactor.rs
 
+use ahash::AHashMap;
 use arrow::record_batch::RecordBatch;
 use std::{
     collections::HashSet,
@@ -10,13 +11,14 @@ use std::{
 use tokio::sync::oneshot;
 
 use crate::{
+    btree::{AvetSnapshot, EavtSnapshot},
     config::Config,
     datom::Datom,
     error::MesoError,
     index::IndexManager,
     memtable::MemTable,
     schema::{Attribute, Cardinality, SchemaMap, SchemaMutation, SchemaTimeline, ValueType},
-    types::{EntityId, Result, Value},
+    types::{AttributeId, EntityId, Result, Value},
     wal::{Wal, WalEntry},
 };
 
@@ -45,6 +47,15 @@ pub struct Transactor {
     pub timeline: SchemaTimeline,
     pub indices: IndexManager,
     pub current_tx_id: u64,
+    pub persisted_eavt: Option<Arc<EavtSnapshot>>,
+    pub persisted_avet: Option<Arc<AvetSnapshot>>,
+    /// Earliest `valid_from` recorded in `self.indices` for each `(e, a)` since startup.
+    /// Allows distinguishing an in-memory retraction (`None`) from an untouched disk key.
+    touched_one: AHashMap<(EntityId, AttributeId), i64>,
+    /// Earliest `valid_from` recorded in `self.indices` for each `(e, a, v)` (`Cardinality::Many`).
+    touched_many: AHashMap<(EntityId, AttributeId, Value), i64>,
+    /// Earliest `valid_from` recorded in `self.indices` for each unique `(a, v)`.
+    touched_unique: AHashMap<(AttributeId, Value), i64>,
 }
 
 impl Transactor {
@@ -53,7 +64,7 @@ impl Transactor {
         schema: SchemaMap,
         config: Config,
     ) -> Result<(Self, RecordBatch)> {
-        Self::new_with_persisted_tx(wal_path, schema, config, 0)
+        Self::new_with_persisted_tx(wal_path, schema, config, 0, None, None)
     }
 
     pub fn new_with_persisted_tx<P: AsRef<Path>>(
@@ -61,11 +72,16 @@ impl Transactor {
         mut schema: SchemaMap,
         config: Config,
         max_persisted_tx_id: u64,
+        persisted_eavt: Option<Arc<EavtSnapshot>>,
+        persisted_avet: Option<Arc<AvetSnapshot>>,
     ) -> Result<(Self, RecordBatch)> {
         let mut wal = Wal::open(wal_path)?;
         let mut indices = IndexManager::new();
-        let mut current_tx_id = 1;
+        let mut current_tx_id = max_persisted_tx_id.saturating_add(1).max(1);
         let mut timeline = SchemaTimeline::new();
+        let mut touched_one: AHashMap<(EntityId, AttributeId), i64> = AHashMap::new();
+        let mut touched_many: AHashMap<(EntityId, AttributeId, Value), i64> = AHashMap::new();
+        let mut touched_unique: AHashMap<(AttributeId, Value), i64> = AHashMap::new();
 
         timeline.append_version(0, 0, schema.clone());
 
@@ -81,7 +97,12 @@ impl Transactor {
                             current_tx_id = datom.t + 1;
                         }
                         if let Some(attr) = schema.get_by_id(datom.a) {
+                            let is_unique = attr.is_unique();
                             if attr.cardinality == Cardinality::Many {
+                                touched_many
+                                    .entry((datom.e, datom.a, datom.v.clone()))
+                                    .and_modify(|min_vt| *min_vt = (*min_vt).min(datom.valid_from))
+                                    .or_insert(datom.valid_from);
                                 if datom.op {
                                     indices.insert_many(
                                         datom.e,
@@ -97,22 +118,36 @@ impl Transactor {
                                         datom.valid_from,
                                     );
                                 }
-                            } else if datom.op {
-                                indices.insert(
-                                    datom.e,
-                                    datom.a,
-                                    datom.v.clone(),
-                                    attr.is_unique,
-                                    datom.valid_from,
-                                );
                             } else {
-                                indices.remove(
-                                    datom.e,
-                                    datom.a,
-                                    &datom.v,
-                                    attr.is_unique,
-                                    datom.valid_from,
-                                );
+                                touched_one
+                                    .entry((datom.e, datom.a))
+                                    .and_modify(|min_vt| *min_vt = (*min_vt).min(datom.valid_from))
+                                    .or_insert(datom.valid_from);
+                                if is_unique {
+                                    touched_unique
+                                        .entry((datom.a, datom.v.clone()))
+                                        .and_modify(|min_vt| {
+                                            *min_vt = (*min_vt).min(datom.valid_from)
+                                        })
+                                        .or_insert(datom.valid_from);
+                                }
+                                if datom.op {
+                                    indices.insert(
+                                        datom.e,
+                                        datom.a,
+                                        datom.v.clone(),
+                                        is_unique,
+                                        datom.valid_from,
+                                    );
+                                } else {
+                                    indices.remove(
+                                        datom.e,
+                                        datom.a,
+                                        &datom.v,
+                                        is_unique,
+                                        datom.valid_from,
+                                    );
+                                }
                             }
                         }
                         // Only rebuild RAM batches for transactions not yet persisted to Parquet/indexes
@@ -148,6 +183,11 @@ impl Transactor {
                 timeline,
                 indices,
                 current_tx_id,
+                persisted_eavt,
+                persisted_avet,
+                touched_one,
+                touched_many,
+                touched_unique,
             },
             recovered_batch,
         ))
@@ -155,6 +195,81 @@ impl Transactor {
 
     pub fn take_sync_rx(&mut self) -> Option<oneshot::Receiver<()>> {
         self.wal.take_last_sync_rx()
+    }
+
+    /// Resolves the active `Cardinality::One` value for `(e, a)` at `valid_time`,
+    /// checking in-memory `indices` first (preserving in-memory retractions) and
+    /// falling back to the persisted `EavtSnapshot` on disk.
+    pub fn resolve_current_value(
+        &self,
+        e: EntityId,
+        a: AttributeId,
+        valid_time: i64,
+    ) -> Result<Option<Value>> {
+        if let Some(&min_vt) = self.touched_one.get(&(e, a))
+            && min_vt <= valid_time
+        {
+            return Ok(self.indices.get_value_at(e, a, valid_time).cloned());
+        }
+        if let Some(ref eavt) = self.persisted_eavt {
+            return eavt.get_one(e, a);
+        }
+        Ok(None)
+    }
+
+    /// Resolves the current owner of a unique `(a, v)` at `valid_time`, checking
+    /// in-memory `indices` first and falling back to the persisted `AvetSnapshot`.
+    pub fn resolve_unique_owner(
+        &self,
+        a: AttributeId,
+        v: &Value,
+        valid_time: i64,
+    ) -> Result<Option<EntityId>> {
+        if let Some(&min_vt) = self.touched_unique.get(&(a, v.clone()))
+            && min_vt <= valid_time
+        {
+            return Ok(self.indices.get_owner_of_unique_at(a, v, valid_time));
+        }
+
+        if let Some(ref avet) = self.persisted_avet {
+            let is_many = self
+                .schema
+                .get_by_id(a)
+                .is_some_and(|attr| attr.cardinality == Cardinality::Many);
+            for owner in avet.get_exact(a, v)? {
+                let still_held = if is_many {
+                    self.resolve_has_many(owner, a, v, valid_time)?
+                } else {
+                    self.resolve_current_value(owner, a, valid_time)?.as_ref() == Some(v)
+                };
+                if still_held {
+                    return Ok(Some(owner));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves whether `(e, a, v)` is currently asserted for a `Cardinality::Many`
+    /// attribute at `valid_time`, checking in-memory `indices` first and falling
+    /// back to the persisted `EavtSnapshot`.
+    pub fn resolve_has_many(
+        &self,
+        e: EntityId,
+        a: AttributeId,
+        v: &Value,
+        valid_time: i64,
+    ) -> Result<bool> {
+        if let Some(&min_vt) = self.touched_many.get(&(e, a, v.clone()))
+            && min_vt <= valid_time
+        {
+            return Ok(self.indices.has_many_value_at(e, a, v, valid_time));
+        }
+        if let Some(ref eavt) = self.persisted_eavt {
+            let disk_vals = eavt.get_many(e, a)?;
+            return Ok(disk_vals.iter().any(|dv| dv == v));
+        }
+        Ok(false)
     }
 
     pub fn transact(&mut self, facts: Vec<Fact>) -> Result<TxReport> {
@@ -291,22 +406,16 @@ impl Transactor {
 
             self.schema.validate_value(&fact.ident, &fact.v)?;
             let attr_meta = self.schema.get_by_id(attr_id).unwrap();
-            let is_unique = attr_meta.is_unique;
+            let is_unique = attr_meta.is_unique();
             let is_many = attr_meta.cardinality == Cardinality::Many;
 
             // --- CAS VALIDATION ---
             if let Some(expected_v) = &fact.cas_old_v {
-                let current_v = self
-                    .indices
-                    .get_value_at(fact.e, attr_id, resolved_valid_time);
+                let current_v = self.resolve_current_value(fact.e, attr_id, resolved_valid_time)?;
                 let current_matches = if is_many {
-                    self.indices
-                        .has_many_value_at(fact.e, attr_id, expected_v, resolved_valid_time)
+                    self.resolve_has_many(fact.e, attr_id, expected_v, resolved_valid_time)?
                 } else {
-                    match current_v {
-                        Some(v) => v == expected_v,
-                        None => false,
-                    }
+                    current_v.as_ref() == Some(expected_v)
                 };
 
                 if !current_matches {
@@ -323,8 +432,7 @@ impl Transactor {
                     let key = (attr_id, fact.v.clone());
 
                     if let Some(owner) =
-                        self.indices
-                            .get_owner_of_unique_at(attr_id, &fact.v, resolved_valid_time)
+                        self.resolve_unique_owner(attr_id, &fact.v, resolved_valid_time)?
                         && owner != fact.e
                     {
                         return Err(MesoError::UniqueConstraintViolation {
@@ -355,21 +463,17 @@ impl Transactor {
                 }
 
                 if is_many {
-                    if self
-                        .indices
-                        .has_many_value_at(fact.e, attr_id, &fact.v, resolved_valid_time)
-                    {
+                    if self.resolve_has_many(fact.e, attr_id, &fact.v, resolved_valid_time)? {
                         continue;
                     }
                 } else if let Some(existing_v) =
-                    self.indices
-                        .get_value_at(fact.e, attr_id, resolved_valid_time)
+                    self.resolve_current_value(fact.e, attr_id, resolved_valid_time)?
                 {
-                    if existing_v != &fact.v {
+                    if existing_v != fact.v {
                         pending_datoms.push(Datom::retract(
                             fact.e,
                             attr_id,
-                            existing_v.clone(),
+                            existing_v,
                             tx_id,
                             now,
                             resolved_valid_time,
@@ -388,10 +492,7 @@ impl Transactor {
                     resolved_valid_time,
                 ));
             } else if is_many {
-                if self
-                    .indices
-                    .has_many_value_at(fact.e, attr_id, &fact.v, resolved_valid_time)
-                {
+                if self.resolve_has_many(fact.e, attr_id, &fact.v, resolved_valid_time)? {
                     pending_datoms.push(Datom::retract(
                         fact.e,
                         attr_id,
@@ -402,9 +503,8 @@ impl Transactor {
                     ));
                 }
             } else if let Some(existing_v) =
-                self.indices
-                    .get_value_at(fact.e, attr_id, resolved_valid_time)
-                && existing_v == &fact.v
+                self.resolve_current_value(fact.e, attr_id, resolved_valid_time)?
+                && existing_v == fact.v
             {
                 pending_datoms.push(Datom::retract(
                     fact.e,
@@ -428,10 +528,14 @@ impl Transactor {
 
         for datom in &pending_datoms {
             let attr_meta = self.schema.get_by_id(datom.a).unwrap();
-            let is_unique = attr_meta.is_unique;
+            let is_unique = attr_meta.is_unique();
             let is_many = attr_meta.cardinality == Cardinality::Many;
 
             if is_many {
+                self.touched_many
+                    .entry((datom.e, datom.a, datom.v.clone()))
+                    .and_modify(|min_vt| *min_vt = (*min_vt).min(datom.valid_from))
+                    .or_insert(datom.valid_from);
                 if datom.op {
                     self.indices
                         .insert_many(datom.e, datom.a, datom.v.clone(), datom.valid_from);
@@ -439,17 +543,29 @@ impl Transactor {
                     self.indices
                         .remove_many(datom.e, datom.a, datom.v.clone(), datom.valid_from);
                 }
-            } else if datom.op {
-                self.indices.insert(
-                    datom.e,
-                    datom.a,
-                    datom.v.clone(),
-                    is_unique,
-                    datom.valid_from,
-                );
             } else {
-                self.indices
-                    .remove(datom.e, datom.a, &datom.v, is_unique, datom.valid_from);
+                self.touched_one
+                    .entry((datom.e, datom.a))
+                    .and_modify(|min_vt| *min_vt = (*min_vt).min(datom.valid_from))
+                    .or_insert(datom.valid_from);
+                if is_unique {
+                    self.touched_unique
+                        .entry((datom.a, datom.v.clone()))
+                        .and_modify(|min_vt| *min_vt = (*min_vt).min(datom.valid_from))
+                        .or_insert(datom.valid_from);
+                }
+                if datom.op {
+                    self.indices.insert(
+                        datom.e,
+                        datom.a,
+                        datom.v.clone(),
+                        is_unique,
+                        datom.valid_from,
+                    );
+                } else {
+                    self.indices
+                        .remove(datom.e, datom.a, &datom.v, is_unique, datom.valid_from);
+                }
             }
 
             tx_memtable.append(datom.clone());

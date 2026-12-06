@@ -579,25 +579,24 @@ impl<K: BTreeKey> CowBTree<K> {
     }
 
     pub fn reclaim_existing_overflow_if_any(&mut self, key: K) -> Result<(), MesoError> {
-        if let Some(existing) = self.get_kv(key)? {
-            if existing.inline_len == INLINE_LEN_OVERFLOW {
-                let (mut current_page_id, _) = existing.overflow_meta();
-                let max_hops =
-                    (self.read_pager.num_pages as usize) + self.dirty_overflows.len() + 1;
-                let mut hops = 0usize;
-                let mut visited = HashSet::new();
+        if let Some(existing) = self.get_kv(key)?
+            && existing.inline_len == INLINE_LEN_OVERFLOW
+        {
+            let (mut current_page_id, _) = existing.overflow_meta();
+            let max_hops = (self.read_pager.num_pages as usize) + self.dirty_overflows.len() + 1;
+            let mut hops = 0usize;
+            let mut visited = HashSet::new();
 
-                while current_page_id != 0 {
-                    hops += 1;
-                    if hops > max_hops || !visited.insert(current_page_id) {
-                        return Err(MesoError::CorruptedData(
-                            "Cycle detected while reclaiming overflow chain".into(),
-                        ));
-                    }
-                    let next_page_id = self.get_overflow(current_page_id)?.next_page_id;
-                    self.free_overflow_page(current_page_id);
-                    current_page_id = next_page_id;
+            while current_page_id != 0 {
+                hops += 1;
+                if hops > max_hops || !visited.insert(current_page_id) {
+                    return Err(MesoError::CorruptedData(
+                        "Cycle detected while reclaiming overflow chain".into(),
+                    ));
                 }
+                let next_page_id = self.get_overflow(current_page_id)?.next_page_id;
+                self.free_overflow_page(current_page_id);
+                current_page_id = next_page_id;
             }
         }
         Ok(())
@@ -761,7 +760,7 @@ impl<K: BTreeKey> CowBTree<K> {
             } else {
                 let mut child_idx = node.keys[..num_cells].partition_point(|k| *k <= target_key);
                 if child_idx > 0 {
-                    child_idx -= 1;
+                    child_idx = child_idx.saturating_sub(1);
                 }
                 current_page_id = node.values[child_idx].child_page_id()?;
             }
@@ -888,7 +887,7 @@ impl<K: BTreeKey> CowBTree<K> {
         } else {
             let mut child_idx = new_node.keys[..num_cells].partition_point(|k| *k <= target_key);
             if child_idx > 0 {
-                child_idx -= 1;
+                child_idx = child_idx.saturating_sub(1);
             }
             let child_page_id = new_node.values[child_idx].child_page_id()?;
 
@@ -1081,7 +1080,7 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
             } else {
                 let mut child_idx = node.keys[..num_cells].partition_point(|k| *k <= target_key);
                 if child_idx > 0 {
-                    child_idx -= 1;
+                    child_idx = child_idx.saturating_sub(1);
                 }
                 current_page_id = node.values[child_idx].child_page_id()?;
             }
@@ -1117,7 +1116,7 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
             } else {
                 let mut child_idx = node.keys[..num_cells].partition_point(|k| *k <= start);
                 if child_idx > 0 {
-                    child_idx -= 1;
+                    child_idx = child_idx.saturating_sub(1);
                 }
                 current_page_id = node.values[child_idx].child_page_id()?;
             }
@@ -1658,7 +1657,7 @@ pub type AvtIndexSnapshot = AvetSnapshot;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::page::{encode_bytes_prefix, encode_decimal_sort_key, encode_f64, encode_i64};
+    use crate::page::{encode_bytes_prefix, encode_decimal_sort_key, encode_i64};
     use std::{
         collections::BTreeSet,
         fs::OpenOptions,
