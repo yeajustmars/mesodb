@@ -243,10 +243,13 @@ impl Transactor {
                     Value::Boolean(_) => ValueType::Boolean,
                     Value::Int64(_) => ValueType::Int64,
                     Value::Float64(_) => ValueType::Float64,
+                    Value::String(_) => ValueType::String,
                     Value::Ref(_) => ValueType::Ref,
                     Value::Timestamp(_) => ValueType::Timestamp,
                     Value::Uuid(_) => ValueType::Uuid,
-                    _ => ValueType::String,
+                    Value::Keyword(_) => ValueType::Keyword,
+                    Value::Decimal { .. } => ValueType::Decimal,
+                    Value::Bytes(_) => ValueType::Bytes,
                 };
 
                 let new_attr = self.schema.add_attribute(&fact.ident, inferred_type, false);
@@ -277,6 +280,12 @@ impl Transactor {
                 && attr.value_type == ValueType::Ref
                 && let Value::Int64(i) = fact.v
             {
+                if i < 0 {
+                    return Err(MesoError::TypeMismatch {
+                        expected: ValueType::Ref,
+                        found: Value::Int64(i),
+                    });
+                }
                 fact.v = Value::Ref(i as u64);
             }
 
@@ -362,6 +371,7 @@ impl Transactor {
                             attr_id,
                             existing_v.clone(),
                             tx_id,
+                            now,
                             resolved_valid_time,
                         ));
                     } else {
@@ -374,6 +384,7 @@ impl Transactor {
                     attr_id,
                     fact.v,
                     tx_id,
+                    now,
                     resolved_valid_time,
                 ));
             } else if is_many {
@@ -386,6 +397,7 @@ impl Transactor {
                         attr_id,
                         fact.v,
                         tx_id,
+                        now,
                         resolved_valid_time,
                     ));
                 }
@@ -399,6 +411,7 @@ impl Transactor {
                     attr_id,
                     fact.v,
                     tx_id,
+                    now,
                     resolved_valid_time,
                 ));
             }
@@ -573,22 +586,22 @@ mod tests {
 
         // Downcast the raw Arrow columns
         let op_col = batch
-            .column(10)
+            .column(crate::memtable::COL_OP)
             .as_any()
             .downcast_ref::<BooleanArray>()
             .unwrap();
         let from_col = batch
-            .column(11)
+            .column(crate::memtable::COL_VALID_FROM)
             .as_any()
             .downcast_ref::<TimestampMicrosecondArray>()
             .unwrap();
         let to_col = batch
-            .column(12)
+            .column(crate::memtable::COL_VALID_TO)
             .as_any()
             .downcast_ref::<TimestampMicrosecondArray>()
             .unwrap();
         let val_col = batch
-            .column(5)
+            .column(crate::memtable::COL_V_STR)
             .as_any()
             .downcast_ref::<StringArray>()
             .unwrap(); // v_str
@@ -821,7 +834,7 @@ mod tests {
 
         let batch = report.batch;
         let from_col = batch
-            .column(11) // valid_from
+            .column(crate::memtable::COL_VALID_FROM)
             .as_any()
             .downcast_ref::<TimestampMicrosecondArray>()
             .unwrap();
@@ -850,7 +863,7 @@ mod tests {
 
         let from_col = report
             .batch
-            .column(11) // valid_from column index
+            .column(crate::memtable::COL_VALID_FROM)
             .as_any()
             .downcast_ref::<TimestampMicrosecondArray>()
             .unwrap();
@@ -882,7 +895,7 @@ mod tests {
 
         let from_col = report
             .batch
-            .column(11) // valid_from column index
+            .column(crate::memtable::COL_VALID_FROM)
             .as_any()
             .downcast_ref::<TimestampMicrosecondArray>()
             .unwrap();
@@ -952,7 +965,7 @@ mod tests {
 
         let from_col = report
             .batch
-            .column(11) // valid_from column index
+            .column(crate::memtable::COL_VALID_FROM)
             .as_any()
             .downcast_ref::<TimestampMicrosecondArray>()
             .unwrap();

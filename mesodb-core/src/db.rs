@@ -16,13 +16,17 @@ use crate::{
     config::Config,
     error::MesoError,
     formatter,
-    memtable::MemTable,
+    lock::DirLock,
+    memtable::{
+        COL_A, COL_E, COL_OP, COL_V_BOOL, COL_V_BYTES, COL_V_DEC, COL_V_FLOAT, COL_V_INT, COL_V_KW,
+        COL_V_REF, COL_V_STR, COL_V_TIME, COL_V_UUID, MemTable,
+    },
     parser,
     planner::QueryPlanner,
     schema::{Attribute, SchemaMap, SchemaTimeline, ValueType},
     storage::BackgroundCompactor,
     transactor::{Fact, Transactor, TxReport},
-    types::{Result, Value},
+    types::{Result, Value, decode_decimal_bytes, encode_decimal_bytes, format_decimal},
 };
 
 struct PendingFlush {
@@ -51,6 +55,8 @@ enum WorkerCommand {
 }
 
 pub struct MesoDb {
+    /// Exclusive advisory lock on the database directory; released on drop.
+    _dir_lock: DirLock,
     /// The transactor is the single writer, guarded by a Tokio Mutex.
     transactor: Arc<Mutex<Transactor>>,
     /// The WorldView is an atomic pointer. Swapping it takes nanoseconds.
@@ -109,11 +115,11 @@ impl MesoDb {
     ) {
         if let (Some(e_col), Some(a_col)) = (
             batch
-                .column(0)
+                .column(COL_E)
                 .as_any()
                 .downcast_ref::<arrow::array::UInt64Array>(),
             batch
-                .column(1)
+                .column(COL_A)
                 .as_any()
                 .downcast_ref::<arrow::array::UInt32Array>(),
         ) {
@@ -130,6 +136,7 @@ impl MesoDb {
         let data_dir = path.as_ref().parent().unwrap().to_path_buf();
         let pq_dir = data_dir.join("parquet");
         create_dir_all(&data_dir)?;
+        let dir_lock = DirLock::acquire(&data_dir)?;
         create_dir_all(&pq_dir)?;
 
         let (initial_compacted, initial_volatile, max_persisted_tx_id) =
@@ -212,6 +219,7 @@ impl MesoDb {
         );
 
         Ok(Self {
+            _dir_lock: dir_lock,
             transactor,
             world_view,
             pending_flush: parking_lot::Mutex::new(PendingFlush {
@@ -434,52 +442,67 @@ impl MesoDb {
         batch: &RecordBatch,
     ) -> Result<()> {
         let e_col = batch
-            .column(0)
+            .column(COL_E)
             .as_any()
             .downcast_ref::<arrow::array::UInt64Array>()
             .ok_or_else(|| MesoError::Serialization("Missing e column".into()))?;
         let a_col = batch
-            .column(1)
+            .column(COL_A)
             .as_any()
             .downcast_ref::<arrow::array::UInt32Array>()
             .ok_or_else(|| MesoError::Serialization("Missing a column".into()))?;
         let v_bool = batch
-            .column(2)
+            .column(COL_V_BOOL)
             .as_any()
             .downcast_ref::<arrow::array::BooleanArray>()
             .ok_or_else(|| MesoError::Serialization("Missing v_bool".into()))?;
         let v_int = batch
-            .column(3)
+            .column(COL_V_INT)
             .as_any()
             .downcast_ref::<arrow::array::Int64Array>()
             .ok_or_else(|| MesoError::Serialization("Missing v_int".into()))?;
         let v_float = batch
-            .column(4)
+            .column(COL_V_FLOAT)
             .as_any()
             .downcast_ref::<arrow::array::Float64Array>()
             .ok_or_else(|| MesoError::Serialization("Missing v_float".into()))?;
         let v_str = batch
-            .column(5)
+            .column(COL_V_STR)
             .as_any()
             .downcast_ref::<arrow::array::StringArray>()
             .ok_or_else(|| MesoError::Serialization("Missing v_str".into()))?;
         let v_ref = batch
-            .column(6)
+            .column(COL_V_REF)
             .as_any()
             .downcast_ref::<arrow::array::UInt64Array>()
             .ok_or_else(|| MesoError::Serialization("Missing v_ref".into()))?;
         let v_time = batch
-            .column(7)
+            .column(COL_V_TIME)
             .as_any()
             .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
             .ok_or_else(|| MesoError::Serialization("Missing v_time".into()))?;
         let v_uuid = batch
-            .column(8)
+            .column(COL_V_UUID)
             .as_any()
             .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
             .ok_or_else(|| MesoError::Serialization("Missing v_uuid".into()))?;
+        let v_kw = batch
+            .column(COL_V_KW)
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .ok_or_else(|| MesoError::Serialization("Missing v_kw".into()))?;
+        let v_dec = batch
+            .column(COL_V_DEC)
+            .as_any()
+            .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+            .ok_or_else(|| MesoError::Serialization("Missing v_dec".into()))?;
+        let v_bytes = batch
+            .column(COL_V_BYTES)
+            .as_any()
+            .downcast_ref::<arrow::array::BinaryArray>()
+            .ok_or_else(|| MesoError::Serialization("Missing v_bytes".into()))?;
         let op_col = batch
-            .column(10)
+            .column(COL_OP)
             .as_any()
             .downcast_ref::<arrow::array::BooleanArray>()
             .ok_or_else(|| MesoError::Serialization("Missing op".into()))?;
@@ -507,6 +530,13 @@ impl MesoDb {
                     .try_into()
                     .map_err(|_| MesoError::Serialization("Invalid 16-byte UUID".into()))?;
                 Value::Uuid(bytes)
+            } else if v_kw.is_valid(i) {
+                Value::Keyword(v_kw.value(i).to_string())
+            } else if v_dec.is_valid(i) {
+                let (mantissa, scale) = decode_decimal_bytes(v_dec.value(i))?;
+                Value::Decimal { mantissa, scale }
+            } else if v_bytes.is_valid(i) {
+                Value::Bytes(v_bytes.value(i).to_vec())
             } else {
                 continue;
             };
@@ -885,15 +915,54 @@ impl MesoDb {
                 {
                     let formatted_val = match options.format {
                         OutputFormat::Json => match val {
-                            Value::String(s) => format!("\"{}\"", s),
+                            Value::String(s) => {
+                                serde_json::to_string(&s).unwrap_or_else(|_| "\"\"".to_string())
+                            }
+                            Value::Keyword(k) => {
+                                serde_json::to_string(&k).unwrap_or_else(|_| "\"\"".to_string())
+                            }
                             Value::Int64(i) => i.to_string(),
-                            Value::Float64(f) => f.to_string(),
+                            Value::Float64(f) => {
+                                if f.is_finite() {
+                                    f.to_string()
+                                } else {
+                                    "null".to_string()
+                                }
+                            }
                             Value::Boolean(b) => b.to_string(),
                             Value::Ref(r) => r.to_string(),
-                            _ => "null".to_string(),
+                            Value::Timestamp(t) => t.to_string(),
+                            Value::Decimal { mantissa, scale } => {
+                                format!("\"{}\"", format_decimal(mantissa, scale))
+                            }
+                            Value::Bytes(b) => {
+                                let hex: String = b.iter().map(|x| format!("{:02x}", x)).collect();
+                                format!("\"{}\"", hex)
+                            }
+                            Value::Uuid(u) => format!(
+                                "\"{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}\"",
+                                u[0],
+                                u[1],
+                                u[2],
+                                u[3],
+                                u[4],
+                                u[5],
+                                u[6],
+                                u[7],
+                                u[8],
+                                u[9],
+                                u[10],
+                                u[11],
+                                u[12],
+                                u[13],
+                                u[14],
+                                u[15]
+                            ),
                         },
                         _ => match val {
-                            Value::String(s) => format!("\"{}\"", s),
+                            Value::String(s) => {
+                                serde_json::to_string(&s).unwrap_or_else(|_| "\"\"".to_string())
+                            }
                             _ => val.to_string(),
                         },
                     };
@@ -1354,6 +1423,27 @@ impl MesoDb {
                     Arc::new(arrow::array::StringArray::from(vec![uuid_str])),
                 )
             }
+            Value::Keyword(k) => (
+                arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Utf8, true),
+                Arc::new(arrow::array::StringArray::from(vec![k.clone()])),
+            ),
+            Value::Decimal { mantissa, scale } => {
+                let encoded = encode_decimal_bytes(*mantissa, *scale);
+                let mut builder = arrow::array::FixedSizeBinaryBuilder::with_capacity(1, 17);
+                let _ = builder.append_value(encoded);
+                (
+                    arrow::datatypes::Field::new(
+                        name,
+                        arrow::datatypes::DataType::FixedSizeBinary(17),
+                        true,
+                    ),
+                    Arc::new(builder.finish()),
+                )
+            }
+            Value::Bytes(b) => (
+                arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Binary, true),
+                Arc::new(arrow::array::BinaryArray::from_vec(vec![b.as_slice()])),
+            ),
         }
     }
 
@@ -1446,6 +1536,57 @@ impl MesoDb {
                 (
                     arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Utf8, true),
                     Arc::new(arrow::array::StringArray::from(vec)),
+                )
+            }
+            Value::Keyword(_) => {
+                let vec: Vec<String> = vals
+                    .iter()
+                    .map(|v| {
+                        if let Value::Keyword(k) = v {
+                            k.clone()
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .collect();
+                (
+                    arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Utf8, true),
+                    Arc::new(arrow::array::StringArray::from(vec)),
+                )
+            }
+            Value::Decimal { .. } => {
+                let mut builder =
+                    arrow::array::FixedSizeBinaryBuilder::with_capacity(vals.len(), 17);
+                for v in vals {
+                    if let Value::Decimal { mantissa, scale } = v {
+                        let _ = builder.append_value(encode_decimal_bytes(*mantissa, *scale));
+                    } else {
+                        builder.append_null();
+                    }
+                }
+                (
+                    arrow::datatypes::Field::new(
+                        name,
+                        arrow::datatypes::DataType::FixedSizeBinary(17),
+                        true,
+                    ),
+                    Arc::new(builder.finish()),
+                )
+            }
+            Value::Bytes(_) => {
+                let vec: Vec<&[u8]> = vals
+                    .iter()
+                    .map(|v| {
+                        if let Value::Bytes(b) = v {
+                            b.as_slice()
+                        } else {
+                            &[]
+                        }
+                    })
+                    .collect();
+                (
+                    arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Binary, true),
+                    Arc::new(arrow::array::BinaryArray::from_vec(vec)),
                 )
             }
         }
@@ -1549,21 +1690,19 @@ impl MesoDb {
 
         // 2. The Vectorized Option A SQL Router
         let resolved_sql = if options.history {
-            // History queries bypass window groupings entirely to stream the raw, unadulterated audit trail.
             r#"
             WITH raw_combined AS (
                 SELECT * FROM compacted_datoms UNION ALL SELECT * FROM volatile_datoms
             ),
             reconstructed_retractions AS (
-                SELECT e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, t, false as op, valid_to as valid_from, (CASE WHEN false THEN valid_to ELSE NULL END) as next_from, valid_to
+                SELECT e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, v_kw, v_dec, v_bytes, t, tx_time, false as op, valid_to as valid_from, (CASE WHEN false THEN valid_to ELSE NULL END) as next_from, valid_to
                 FROM compacted_datoms WHERE op = true AND CAST(valid_to AS BIGINT) < 9223372036854775807
             )
-            SELECT e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, t, op, valid_from, (CASE WHEN false THEN valid_from ELSE NULL END) as next_from, valid_to FROM raw_combined
+            SELECT e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, v_kw, v_dec, v_bytes, t, tx_time, op, valid_from, (CASE WHEN false THEN valid_from ELSE NULL END) as next_from, valid_to FROM raw_combined
             UNION ALL
             SELECT * FROM reconstructed_retractions
             "#.to_string()
         } else {
-            // Dynamically construct time filters to safely evaluate 'current state' vs 'past state'
             let t = options.as_of.unwrap_or(i64::MAX);
             let (vol_filter, active_vol_filter, comp_filter) = match options.as_of {
                 Some(_) => (
@@ -1595,7 +1734,7 @@ impl MesoDb {
                         FROM volatile_filtered
                     ),
                     active_volatile AS (
-                        SELECT e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, t, op, valid_from, next_from, COALESCE(next_from, valid_to) as valid_to
+                        SELECT e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, v_kw, v_dec, v_bytes, t, tx_time, op, valid_from, next_from, COALESCE(next_from, valid_to) as valid_to
                         FROM volatile_bounds
                         WHERE op = true {active_vol_filter}
                     ),
@@ -1603,7 +1742,7 @@ impl MesoDb {
                         SELECT DISTINCT e, a FROM volatile_filtered
                     ),
                     surviving_compacted AS (
-                        SELECT c.e, c.a, c.v_bool, c.v_int, c.v_float, c.v_str, c.v_ref, c.v_time, c.v_uuid, c.t, c.op, c.valid_from, (CASE WHEN false THEN c.valid_from ELSE NULL END) as next_from, c.valid_to
+                        SELECT c.e, c.a, c.v_bool, c.v_int, c.v_float, c.v_str, c.v_ref, c.v_time, c.v_uuid, c.v_kw, c.v_dec, c.v_bytes, c.t, c.tx_time, c.op, c.valid_from, (CASE WHEN false THEN c.valid_from ELSE NULL END) as next_from, c.valid_to
                         FROM compacted_datoms c
                         WHERE c.op = true {comp_filter}
                           AND NOT EXISTS (SELECT 1 FROM volatile_mask m WHERE m.e = c.e AND m.a = c.a)
@@ -1629,7 +1768,7 @@ impl MesoDb {
                         SELECT *,
                             CASE WHEN a IN ({in_list}) THEN
                                 LEAD(valid_from) OVER (
-                                    PARTITION BY e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid
+                                    PARTITION BY e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, v_kw, v_dec, v_bytes
                                     ORDER BY valid_from ASC, t ASC, op ASC
                                 )
                             ELSE
@@ -1641,7 +1780,7 @@ impl MesoDb {
                         FROM volatile_filtered
                     ),
                     active_volatile AS (
-                        SELECT e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, t, op, valid_from, next_from, COALESCE(next_from, valid_to) as valid_to
+                        SELECT e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, v_kw, v_dec, v_bytes, t, tx_time, op, valid_from, next_from, COALESCE(next_from, valid_to) as valid_to
                         FROM volatile_bounds
                         WHERE op = true {active_vol_filter}
                     ),
@@ -1649,11 +1788,11 @@ impl MesoDb {
                         SELECT DISTINCT e, a FROM volatile_filtered WHERE a NOT IN ({in_list})
                     ),
                     volatile_mask_many AS (
-                        SELECT DISTINCT e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid
+                        SELECT DISTINCT e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, v_kw, v_dec, v_bytes
                         FROM volatile_filtered WHERE a IN ({in_list})
                     ),
                     surviving_compacted AS (
-                        SELECT c.e, c.a, c.v_bool, c.v_int, c.v_float, c.v_str, c.v_ref, c.v_time, c.v_uuid, c.t, c.op, c.valid_from, (CASE WHEN false THEN c.valid_from ELSE NULL END) as next_from, c.valid_to
+                        SELECT c.e, c.a, c.v_bool, c.v_int, c.v_float, c.v_str, c.v_ref, c.v_time, c.v_uuid, c.v_kw, c.v_dec, c.v_bytes, c.t, c.tx_time, c.op, c.valid_from, (CASE WHEN false THEN c.valid_from ELSE NULL END) as next_from, c.valid_to
                         FROM compacted_datoms c
                         WHERE c.op = true {comp_filter}
                           AND (
@@ -1669,6 +1808,9 @@ impl MesoDb {
                                     AND (m.v_ref = c.v_ref OR (m.v_ref IS NULL AND c.v_ref IS NULL))
                                     AND (m.v_time = c.v_time OR (m.v_time IS NULL AND c.v_time IS NULL))
                                     AND (m.v_uuid = c.v_uuid OR (m.v_uuid IS NULL AND c.v_uuid IS NULL))
+                                    AND (m.v_kw = c.v_kw OR (m.v_kw IS NULL AND c.v_kw IS NULL))
+                                    AND (m.v_dec = c.v_dec OR (m.v_dec IS NULL AND c.v_dec IS NULL))
+                                    AND (m.v_bytes = c.v_bytes OR (m.v_bytes IS NULL AND c.v_bytes IS NULL))
                               ))
                           )
                     )
@@ -5220,5 +5362,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(post_compact.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_mesodb_exclusive_directory_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("locked.db");
+
+        let db1 = MesoDb::open(&db_path, SchemaMap::new(), Config::default())
+            .expect("First MesoDb::open must succeed");
+
+        let db2 = MesoDb::open(&db_path, SchemaMap::new(), Config::default());
+        assert!(
+            matches!(db2, Err(MesoError::DatabaseLocked(_))),
+            "Second MesoDb::open on the same directory must fail with DatabaseLocked"
+        );
+
+        drop(db1);
+
+        let db3 = MesoDb::open(&db_path, SchemaMap::new(), Config::default());
+        assert!(
+            db3.is_ok(),
+            "MesoDb::open must succeed after previous MesoDb handle is dropped"
+        );
     }
 }

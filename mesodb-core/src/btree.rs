@@ -589,7 +589,7 @@ impl NowIndex {
     fn reclaim_existing_overflow(&mut self, key: IndexKey) -> Result<(), MesoError> {
         if let Some(existing) = self.core.get_kv(key)? {
             match existing.type_tag {
-                3 => {
+                3 | 7 | 9 => {
                     let mut bytes = [0u8; 4];
                     bytes.copy_from_slice(&existing.payload[0..4]);
                     let mut current_page_id = u32::from_le_bytes(bytes);
@@ -599,7 +599,7 @@ impl NowIndex {
                         current_page_id = next_page_id;
                     }
                 }
-                6 => {
+                6 | 8 => {
                     let mut bytes = [0u8; 4];
                     bytes.copy_from_slice(&existing.payload[0..4]);
                     let page_id = u32::from_le_bytes(bytes);
@@ -618,6 +618,37 @@ impl NowIndex {
     }
 
     // --- Type Translation Helpers ---
+    fn write_overflow_chain(&mut self, bytes: &[u8]) -> Result<u32, MesoError> {
+        let mut first_page_id = 0;
+        let mut prev_page_id = 0;
+
+        for (i, chunk) in bytes.chunks(4088).enumerate() {
+            let page_id = self.core.allocate_page();
+            let mut overflow = unsafe { std::mem::zeroed::<OverflowPage>() };
+            overflow.length = chunk.len() as u32;
+            overflow.next_page_id = 0;
+            overflow.data[..chunk.len()].copy_from_slice(chunk);
+
+            if i == 0 {
+                first_page_id = page_id;
+            } else {
+                let mut prev = *self.core.get_overflow(prev_page_id)?;
+                prev.next_page_id = page_id;
+                self.core.dirty_overflows.insert(prev_page_id, prev);
+            }
+            self.core.dirty_overflows.insert(page_id, overflow);
+            prev_page_id = page_id;
+        }
+
+        if first_page_id == 0 {
+            let page_id = self.core.allocate_page();
+            let overflow = unsafe { std::mem::zeroed::<OverflowPage>() };
+            self.core.dirty_overflows.insert(page_id, overflow);
+            first_page_id = page_id;
+        }
+
+        Ok(first_page_id)
+    }
 
     fn encode_value(&mut self, v: &Value) -> Result<IndexValue, MesoError> {
         let mut payload = [0u8; 8];
@@ -631,39 +662,11 @@ impl NowIndex {
                 1
             }
             Value::Float64(f) => {
-                payload.copy_from_slice(&f.to_le_bytes());
+                payload.copy_from_slice(&crate::types::canonicalize_f64(*f).to_le_bytes());
                 2
             }
             Value::String(s) => {
-                let bytes = s.as_bytes();
-                let mut first_page_id = 0;
-                let mut prev_page_id = 0;
-
-                for (i, chunk) in bytes.chunks(4088).enumerate() {
-                    let page_id = self.core.allocate_page();
-                    let mut overflow = unsafe { std::mem::zeroed::<OverflowPage>() };
-                    overflow.length = chunk.len() as u32;
-                    overflow.next_page_id = 0;
-                    overflow.data[..chunk.len()].copy_from_slice(chunk);
-
-                    if i == 0 {
-                        first_page_id = page_id;
-                    } else {
-                        let mut prev = *self.core.get_overflow(prev_page_id)?;
-                        prev.next_page_id = page_id;
-                        self.core.dirty_overflows.insert(prev_page_id, prev);
-                    }
-                    self.core.dirty_overflows.insert(page_id, overflow);
-                    prev_page_id = page_id;
-                }
-
-                if first_page_id == 0 {
-                    let page_id = self.core.allocate_page();
-                    let overflow = unsafe { std::mem::zeroed::<OverflowPage>() };
-                    self.core.dirty_overflows.insert(page_id, overflow);
-                    first_page_id = page_id;
-                }
-
+                let first_page_id = self.write_overflow_chain(s.as_bytes())?;
                 payload[0..4].copy_from_slice(&first_page_id.to_le_bytes());
                 3
             }
@@ -685,6 +688,28 @@ impl NowIndex {
                 self.core.dirty_overflows.insert(page_id, overflow);
                 payload[0..4].copy_from_slice(&page_id.to_le_bytes());
                 6
+            }
+            Value::Keyword(k) => {
+                let first_page_id = self.write_overflow_chain(k.as_bytes())?;
+                payload[0..4].copy_from_slice(&first_page_id.to_le_bytes());
+                7
+            }
+            Value::Decimal { mantissa, scale } => {
+                let encoded = crate::types::encode_decimal_bytes(*mantissa, *scale);
+                let page_id = self.core.allocate_page();
+                let mut overflow = unsafe { std::mem::zeroed::<OverflowPage>() };
+                overflow.length = 17;
+                overflow.next_page_id = 0;
+                overflow.data[..17].copy_from_slice(&encoded);
+
+                self.core.dirty_overflows.insert(page_id, overflow);
+                payload[0..4].copy_from_slice(&page_id.to_le_bytes());
+                8
+            }
+            Value::Bytes(b) => {
+                let first_page_id = self.write_overflow_chain(b)?;
+                payload[0..4].copy_from_slice(&first_page_id.to_le_bytes());
+                9
             }
         };
 
@@ -733,6 +758,47 @@ impl NowIndex {
                 let mut u = [0u8; 16];
                 u.copy_from_slice(&overflow.data[..16]);
                 Ok(Value::Uuid(u))
+            }
+            7 => {
+                let mut bytes = [0u8; 4];
+                bytes.copy_from_slice(&iv.payload[0..4]);
+                let mut current_page_id = u32::from_le_bytes(bytes);
+                let mut kw_bytes = Vec::new();
+                loop {
+                    let overflow = self.core.get_overflow(current_page_id)?;
+                    kw_bytes.extend_from_slice(&overflow.data[..overflow.length as usize]);
+                    if overflow.next_page_id == 0 {
+                        break;
+                    }
+                    current_page_id = overflow.next_page_id;
+                }
+                let s = String::from_utf8(kw_bytes).map_err(|_| {
+                    MesoError::Serialization("Invalid UTF-8 in keyword overflow chain".into())
+                })?;
+                Ok(Value::Keyword(s))
+            }
+            8 => {
+                let mut bytes = [0u8; 4];
+                bytes.copy_from_slice(&iv.payload[0..4]);
+                let page_id = u32::from_le_bytes(bytes);
+                let overflow = self.core.get_overflow(page_id)?;
+                let (mantissa, scale) = crate::types::decode_decimal_bytes(&overflow.data[..17])?;
+                Ok(Value::Decimal { mantissa, scale })
+            }
+            9 => {
+                let mut bytes = [0u8; 4];
+                bytes.copy_from_slice(&iv.payload[0..4]);
+                let mut current_page_id = u32::from_le_bytes(bytes);
+                let mut raw_bytes = Vec::new();
+                loop {
+                    let overflow = self.core.get_overflow(current_page_id)?;
+                    raw_bytes.extend_from_slice(&overflow.data[..overflow.length as usize]);
+                    if overflow.next_page_id == 0 {
+                        break;
+                    }
+                    current_page_id = overflow.next_page_id;
+                }
+                Ok(Value::Bytes(raw_bytes))
             }
             _ => Ok(Value::Boolean(false)),
         }
@@ -1111,6 +1177,46 @@ impl NowIndexSnapshot {
                 u.copy_from_slice(&overflow.data[..16]);
                 Ok(Value::Uuid(u))
             }
+            7 => {
+                let mut bytes = [0u8; 4];
+                bytes.copy_from_slice(&iv.payload[0..4]);
+                let mut current_page_id = u32::from_le_bytes(bytes);
+                let mut kw_bytes = Vec::new();
+                loop {
+                    let overflow = self.core.pager.get_overflow(current_page_id)?;
+                    kw_bytes.extend_from_slice(&overflow.data[..overflow.length as usize]);
+                    if overflow.next_page_id == 0 {
+                        break;
+                    }
+                    current_page_id = overflow.next_page_id;
+                }
+                let s = String::from_utf8(kw_bytes).map_err(|_| {
+                    MesoError::Serialization("Invalid UTF-8 in keyword overflow chain".into())
+                })?;
+                Ok(Value::Keyword(s))
+            }
+            8 => {
+                let mut bytes = [0u8; 4];
+                bytes.copy_from_slice(&iv.payload[0..4]);
+                let overflow = self.core.pager.get_overflow(u32::from_le_bytes(bytes))?;
+                let (mantissa, scale) = crate::types::decode_decimal_bytes(&overflow.data[..17])?;
+                Ok(Value::Decimal { mantissa, scale })
+            }
+            9 => {
+                let mut bytes = [0u8; 4];
+                bytes.copy_from_slice(&iv.payload[0..4]);
+                let mut current_page_id = u32::from_le_bytes(bytes);
+                let mut raw_bytes = Vec::new();
+                loop {
+                    let overflow = self.core.pager.get_overflow(current_page_id)?;
+                    raw_bytes.extend_from_slice(&overflow.data[..overflow.length as usize]);
+                    if overflow.next_page_id == 0 {
+                        break;
+                    }
+                    current_page_id = overflow.next_page_id;
+                }
+                Ok(Value::Bytes(raw_bytes))
+            }
             _ => Ok(Value::Boolean(false)),
         }
     }
@@ -1416,8 +1522,13 @@ impl AvtIndex {
             Value::Timestamp(t) => crate::page::encode_i64(*t),
             Value::Boolean(b) => u64::from(*b),
             Value::Ref(r) => *r,
-            Value::String(s) => crate::page::encode_bytes_prefix(s.as_bytes()),
+            Value::String(s) | Value::Keyword(s) => crate::page::encode_bytes_prefix(s.as_bytes()),
             Value::Uuid(u) => crate::page::encode_bytes_prefix(u),
+            Value::Decimal { mantissa, scale } => {
+                let dec = crate::types::encode_decimal_bytes(*mantissa, *scale);
+                crate::page::encode_bytes_prefix(&dec)
+            }
+            Value::Bytes(b) => crate::page::encode_bytes_prefix(b),
         };
         let key = AvIndexKey {
             a,

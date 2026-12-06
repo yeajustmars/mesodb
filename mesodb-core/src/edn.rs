@@ -265,7 +265,7 @@ impl<'a> EdnLexer<'a> {
 fn token_to_value(tok: RawToken<'_>) -> Result<Value> {
     match tok {
         RawToken::String(s) => Ok(Value::String(s.into_owned())),
-        RawToken::Keyword(k) => Ok(Value::String(k.to_string())),
+        RawToken::Keyword(k) => Ok(Value::Keyword(k.to_string())),
         RawToken::Int(i) => Ok(Value::Int64(i)),
         RawToken::Float(f) => Ok(Value::Float64(f)),
         RawToken::Boolean(b) => Ok(Value::Boolean(b)),

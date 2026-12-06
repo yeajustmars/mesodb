@@ -10,11 +10,23 @@ pub enum MesoError {
     #[error("Arrow Error: {0}")]
     Arrow(#[from] datafusion::arrow::error::ArrowError),
 
+    #[error("Corrupted data: {0}")]
+    CorruptedData(String),
+
+    #[error("Database is already locked by another process: {0}")]
+    DatabaseLocked(String),
+
     #[error("DataFusion Execution Error: {0}")]
     DataFusion(#[from] datafusion::error::DataFusionError),
 
     #[error("I/O Error: {0}")]
     Io(#[from] io::Error),
+
+    #[error("Invalid Query: {0}")]
+    InvalidQuery(String),
+
+    #[error("Invalid wire payload: {0}")]
+    InvalidWirePayload(String),
 
     #[error("Parse Error: {0}")]
     ParseError(String),
@@ -42,9 +54,6 @@ pub enum MesoError {
         value: String,
         owner: u64,
     },
-
-    #[error("Invalid Query: {0}")]
-    InvalidQuery(String),
 }
 
 impl MesoError {

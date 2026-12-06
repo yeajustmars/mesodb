@@ -10,8 +10,37 @@ use std::sync::Arc;
 use crate::{
     error::MesoError,
     transactor::Fact,
-    types::{Result, Value},
+    types::{Result, Value, canonicalize_f64, decode_decimal_bytes, encode_decimal_bytes},
 };
+
+pub const WIRE_COL_E: usize = 0;
+pub const WIRE_COL_IDENT: usize = 1;
+pub const WIRE_COL_OP: usize = 2;
+pub const WIRE_COL_VALID_TIME: usize = 3;
+
+pub const WIRE_COL_V_BOOL: usize = 4;
+pub const WIRE_COL_V_INT: usize = 5;
+pub const WIRE_COL_V_FLOAT: usize = 6;
+pub const WIRE_COL_V_STR: usize = 7;
+pub const WIRE_COL_V_REF: usize = 8;
+pub const WIRE_COL_V_TIME: usize = 9;
+pub const WIRE_COL_V_UUID: usize = 10;
+pub const WIRE_COL_V_KW: usize = 11;
+pub const WIRE_COL_V_DEC: usize = 12;
+pub const WIRE_COL_V_BYTES: usize = 13;
+
+pub const WIRE_COL_CAS_BOOL: usize = 14;
+pub const WIRE_COL_CAS_INT: usize = 15;
+pub const WIRE_COL_CAS_FLOAT: usize = 16;
+pub const WIRE_COL_CAS_STR: usize = 17;
+pub const WIRE_COL_CAS_REF: usize = 18;
+pub const WIRE_COL_CAS_TIME: usize = 19;
+pub const WIRE_COL_CAS_UUID: usize = 20;
+pub const WIRE_COL_CAS_KW: usize = 21;
+pub const WIRE_COL_CAS_DEC: usize = 22;
+pub const WIRE_COL_CAS_BYTES: usize = 23;
+
+pub const WIRE_COL_COUNT: usize = 24;
 
 /// The WireBatchBuilder acts as the columnar packer for outbound network payloads.
 pub struct WireBatchBuilder {
@@ -29,6 +58,9 @@ pub struct WireBatchBuilder {
     v_ref: UInt64Builder,
     v_time: TimestampMicrosecondBuilder,
     v_uuid: FixedSizeBinaryBuilder,
+    v_kw: StringBuilder,
+    v_dec: FixedSizeBinaryBuilder,
+    v_bytes: BinaryBuilder,
 
     // Compare-And-Swap (CAS) Columns
     cas_bool: BooleanBuilder,
@@ -38,6 +70,9 @@ pub struct WireBatchBuilder {
     cas_ref: UInt64Builder,
     cas_time: TimestampMicrosecondBuilder,
     cas_uuid: FixedSizeBinaryBuilder,
+    cas_kw: StringBuilder,
+    cas_dec: FixedSizeBinaryBuilder,
+    cas_bytes: BinaryBuilder,
 
     row_count: usize,
 }
@@ -64,6 +99,9 @@ impl WireBatchBuilder {
                 true,
             ),
             Field::new("v_uuid", DataType::FixedSizeBinary(16), true),
+            Field::new("v_kw", DataType::Utf8, true),
+            Field::new("v_dec", DataType::FixedSizeBinary(17), true),
+            Field::new("v_bytes", DataType::Binary, true),
             Field::new("cas_bool", DataType::Boolean, true),
             Field::new("cas_int", DataType::Int64, true),
             Field::new("cas_float", DataType::Float64, true),
@@ -75,6 +113,9 @@ impl WireBatchBuilder {
                 true,
             ),
             Field::new("cas_uuid", DataType::FixedSizeBinary(16), true),
+            Field::new("cas_kw", DataType::Utf8, true),
+            Field::new("cas_dec", DataType::FixedSizeBinary(17), true),
+            Field::new("cas_bytes", DataType::Binary, true),
         ]));
 
         Self {
@@ -90,6 +131,9 @@ impl WireBatchBuilder {
             v_ref: UInt64Builder::with_capacity(capacity),
             v_time: TimestampMicrosecondBuilder::with_capacity(capacity),
             v_uuid: FixedSizeBinaryBuilder::with_capacity(capacity, 16),
+            v_kw: StringBuilder::with_capacity(capacity, capacity * 16),
+            v_dec: FixedSizeBinaryBuilder::with_capacity(capacity, 17),
+            v_bytes: BinaryBuilder::with_capacity(capacity, capacity * 16),
             cas_bool: BooleanBuilder::with_capacity(capacity),
             cas_int: Int64Builder::with_capacity(capacity),
             cas_float: Float64Builder::with_capacity(capacity),
@@ -97,6 +141,9 @@ impl WireBatchBuilder {
             cas_ref: UInt64Builder::with_capacity(capacity),
             cas_time: TimestampMicrosecondBuilder::with_capacity(capacity),
             cas_uuid: FixedSizeBinaryBuilder::with_capacity(capacity, 16),
+            cas_kw: StringBuilder::with_capacity(capacity, capacity * 16),
+            cas_dec: FixedSizeBinaryBuilder::with_capacity(capacity, 17),
+            cas_bytes: BinaryBuilder::with_capacity(capacity, capacity * 16),
             row_count: 0,
         }
     }
@@ -121,6 +168,9 @@ impl WireBatchBuilder {
             &mut self.v_ref,
             &mut self.v_time,
             &mut self.v_uuid,
+            &mut self.v_kw,
+            &mut self.v_dec,
+            &mut self.v_bytes,
         )?;
 
         if let Some(cas_v) = &fact.cas_old_v {
@@ -133,6 +183,9 @@ impl WireBatchBuilder {
                 &mut self.cas_ref,
                 &mut self.cas_time,
                 &mut self.cas_uuid,
+                &mut self.cas_kw,
+                &mut self.cas_dec,
+                &mut self.cas_bytes,
             )?;
         } else {
             self.cas_bool.append_null();
@@ -142,6 +195,9 @@ impl WireBatchBuilder {
             self.cas_ref.append_null();
             self.cas_time.append_null();
             self.cas_uuid.append_null();
+            self.cas_kw.append_null();
+            self.cas_dec.append_null();
+            self.cas_bytes.append_null();
         }
 
         self.row_count += 1;
@@ -158,8 +214,10 @@ impl WireBatchBuilder {
         b_ref: &mut UInt64Builder,
         b_time: &mut TimestampMicrosecondBuilder,
         b_uuid: &mut FixedSizeBinaryBuilder,
+        b_kw: &mut StringBuilder,
+        b_dec: &mut FixedSizeBinaryBuilder,
+        b_bytes: &mut BinaryBuilder,
     ) -> Result<()> {
-        // Append the active value and return its structural index
         let active_idx = match v {
             Value::Boolean(val) => {
                 b_bool.append_value(*val);
@@ -170,7 +228,7 @@ impl WireBatchBuilder {
                 1
             }
             Value::Float64(val) => {
-                b_float.append_value(*val);
+                b_float.append_value(canonicalize_f64(*val));
                 2
             }
             Value::String(val) => {
@@ -189,9 +247,21 @@ impl WireBatchBuilder {
                 b_uuid.append_value(val).map_err(MesoError::Arrow)?;
                 6
             }
+            Value::Keyword(val) => {
+                b_kw.append_value(val);
+                7
+            }
+            Value::Decimal { mantissa, scale } => {
+                let encoded = encode_decimal_bytes(*mantissa, *scale);
+                b_dec.append_value(encoded).map_err(MesoError::Arrow)?;
+                8
+            }
+            Value::Bytes(val) => {
+                b_bytes.append_value(val);
+                9
+            }
         };
 
-        // Fill the parallel columns with nulls to maintain strict row alignment
         if active_idx != 0 {
             b_bool.append_null();
         }
@@ -213,6 +283,15 @@ impl WireBatchBuilder {
         if active_idx != 6 {
             b_uuid.append_null();
         }
+        if active_idx != 7 {
+            b_kw.append_null();
+        }
+        if active_idx != 8 {
+            b_dec.append_null();
+        }
+        if active_idx != 9 {
+            b_bytes.append_null();
+        }
 
         Ok(())
     }
@@ -232,6 +311,9 @@ impl WireBatchBuilder {
                 Arc::new(self.v_ref.finish()),
                 Arc::new(self.v_time.finish()),
                 Arc::new(self.v_uuid.finish()),
+                Arc::new(self.v_kw.finish()),
+                Arc::new(self.v_dec.finish()),
+                Arc::new(self.v_bytes.finish()),
                 Arc::new(self.cas_bool.finish()),
                 Arc::new(self.cas_int.finish()),
                 Arc::new(self.cas_float.finish()),
@@ -239,117 +321,102 @@ impl WireBatchBuilder {
                 Arc::new(self.cas_ref.finish()),
                 Arc::new(self.cas_time.finish()),
                 Arc::new(self.cas_uuid.finish()),
+                Arc::new(self.cas_kw.finish()),
+                Arc::new(self.cas_dec.finish()),
+                Arc::new(self.cas_bytes.finish()),
             ],
         )
         .map_err(MesoError::Arrow)
     }
 }
 
+fn downcast_col<'a, T: 'static>(batch: &'a RecordBatch, idx: usize, name: &str) -> Result<&'a T> {
+    let col = batch.columns().get(idx).ok_or_else(|| {
+        MesoError::InvalidWirePayload(format!("Missing column {} ('{}')", idx, name))
+    })?;
+    col.as_any().downcast_ref::<T>().ok_or_else(|| {
+        MesoError::InvalidWirePayload(format!(
+            "Column {} ('{}') has unexpected Arrow DataType {:?}",
+            idx,
+            name,
+            col.data_type()
+        ))
+    })
+}
+
 /// Decodes an inbound Arrow RecordBatch from the wire back into discrete Fact structs for the Transactor.
 pub fn parse_wire_batch(batch: &RecordBatch) -> Result<Vec<Fact>> {
+    if batch.num_columns() != WIRE_COL_COUNT {
+        return Err(MesoError::InvalidWirePayload(format!(
+            "Expected {} columns in wire batch, got {}",
+            WIRE_COL_COUNT,
+            batch.num_columns()
+        )));
+    }
+
     let num_rows = batch.num_rows();
     let mut facts = Vec::with_capacity(num_rows);
 
-    let e_col = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .unwrap();
-    let ident_col = batch
-        .column(1)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    let op_col = batch
-        .column(2)
-        .as_any()
-        .downcast_ref::<BooleanArray>()
-        .unwrap();
-    let valid_time_col = batch
-        .column(3)
-        .as_any()
-        .downcast_ref::<TimestampMicrosecondArray>()
-        .unwrap();
+    let e_col: &UInt64Array = downcast_col(batch, WIRE_COL_E, "e")?;
+    let ident_col: &StringArray = downcast_col(batch, WIRE_COL_IDENT, "ident")?;
+    let op_col: &BooleanArray = downcast_col(batch, WIRE_COL_OP, "op")?;
+    let valid_time_col: &TimestampMicrosecondArray =
+        downcast_col(batch, WIRE_COL_VALID_TIME, "valid_time")?;
 
-    // Value Columns
-    let v_bool = batch
-        .column(4)
-        .as_any()
-        .downcast_ref::<BooleanArray>()
-        .unwrap();
-    let v_int = batch
-        .column(5)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap();
-    let v_float = batch
-        .column(6)
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .unwrap();
-    let v_str = batch
-        .column(7)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    let v_ref = batch
-        .column(8)
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .unwrap();
-    let v_time = batch
-        .column(9)
-        .as_any()
-        .downcast_ref::<TimestampMicrosecondArray>()
-        .unwrap();
-    let v_uuid = batch
-        .column(10)
-        .as_any()
-        .downcast_ref::<FixedSizeBinaryArray>()
-        .unwrap();
+    // Primary Value Columns
+    let v_bool: &BooleanArray = downcast_col(batch, WIRE_COL_V_BOOL, "v_bool")?;
+    let v_int: &Int64Array = downcast_col(batch, WIRE_COL_V_INT, "v_int")?;
+    let v_float: &Float64Array = downcast_col(batch, WIRE_COL_V_FLOAT, "v_float")?;
+    let v_str: &StringArray = downcast_col(batch, WIRE_COL_V_STR, "v_str")?;
+    let v_ref: &UInt64Array = downcast_col(batch, WIRE_COL_V_REF, "v_ref")?;
+    let v_time: &TimestampMicrosecondArray = downcast_col(batch, WIRE_COL_V_TIME, "v_time")?;
+    let v_uuid: &FixedSizeBinaryArray = downcast_col(batch, WIRE_COL_V_UUID, "v_uuid")?;
+    let v_kw: &StringArray = downcast_col(batch, WIRE_COL_V_KW, "v_kw")?;
+    let v_dec: &FixedSizeBinaryArray = downcast_col(batch, WIRE_COL_V_DEC, "v_dec")?;
+    let v_bytes: &BinaryArray = downcast_col(batch, WIRE_COL_V_BYTES, "v_bytes")?;
 
     // CAS Columns
-    let c_bool = batch
-        .column(11)
-        .as_any()
-        .downcast_ref::<BooleanArray>()
-        .unwrap();
-    let c_int = batch
-        .column(12)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap();
-    let c_float = batch
-        .column(13)
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .unwrap();
-    let c_str = batch
-        .column(14)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    let c_ref = batch
-        .column(15)
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .unwrap();
-    let c_time = batch
-        .column(16)
-        .as_any()
-        .downcast_ref::<TimestampMicrosecondArray>()
-        .unwrap();
-    let c_uuid = batch
-        .column(17)
-        .as_any()
-        .downcast_ref::<FixedSizeBinaryArray>()
-        .unwrap();
+    let c_bool: &BooleanArray = downcast_col(batch, WIRE_COL_CAS_BOOL, "cas_bool")?;
+    let c_int: &Int64Array = downcast_col(batch, WIRE_COL_CAS_INT, "cas_int")?;
+    let c_float: &Float64Array = downcast_col(batch, WIRE_COL_CAS_FLOAT, "cas_float")?;
+    let c_str: &StringArray = downcast_col(batch, WIRE_COL_CAS_STR, "cas_str")?;
+    let c_ref: &UInt64Array = downcast_col(batch, WIRE_COL_CAS_REF, "cas_ref")?;
+    let c_time: &TimestampMicrosecondArray = downcast_col(batch, WIRE_COL_CAS_TIME, "cas_time")?;
+    let c_uuid: &FixedSizeBinaryArray = downcast_col(batch, WIRE_COL_CAS_UUID, "cas_uuid")?;
+    let c_kw: &StringArray = downcast_col(batch, WIRE_COL_CAS_KW, "cas_kw")?;
+    let c_dec: &FixedSizeBinaryArray = downcast_col(batch, WIRE_COL_CAS_DEC, "cas_dec")?;
+    let c_bytes: &BinaryArray = downcast_col(batch, WIRE_COL_CAS_BYTES, "cas_bytes")?;
 
     for row in 0..num_rows {
-        let v = extract_value(row, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid)
-            .ok_or_else(|| MesoError::Serialization("Wire batch missing primary value".into()))?;
+        if e_col.is_null(row) {
+            return Err(MesoError::InvalidWirePayload(format!(
+                "Row {}: non-nullable column 'e' is null",
+                row
+            )));
+        }
+        if ident_col.is_null(row) {
+            return Err(MesoError::InvalidWirePayload(format!(
+                "Row {}: non-nullable column 'ident' is null",
+                row
+            )));
+        }
+        if op_col.is_null(row) {
+            return Err(MesoError::InvalidWirePayload(format!(
+                "Row {}: non-nullable column 'op' is null",
+                row
+            )));
+        }
 
-        let cas_old_v = extract_value(row, c_bool, c_int, c_float, c_str, c_ref, c_time, c_uuid);
+        let v = extract_value(
+            row, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, v_kw, v_dec, v_bytes,
+        )?
+        .ok_or_else(|| {
+            MesoError::InvalidWirePayload(format!("Row {}: wire batch missing primary value", row))
+        })?;
+
+        let cas_old_v = extract_value(
+            row, c_bool, c_int, c_float, c_str, c_ref, c_time, c_uuid, c_kw, c_dec, c_bytes,
+        )?;
 
         let valid_time = if valid_time_col.is_null(row) {
             None
@@ -380,26 +447,73 @@ fn extract_value(
     b_ref: &UInt64Array,
     b_time: &TimestampMicrosecondArray,
     b_uuid: &FixedSizeBinaryArray,
-) -> Option<Value> {
+    b_kw: &StringArray,
+    b_dec: &FixedSizeBinaryArray,
+    b_bytes: &BinaryArray,
+) -> Result<Option<Value>> {
+    let mut found: Option<Value> = None;
+    let mut count = 0usize;
+
     if !b_bool.is_null(row) {
-        Some(Value::Boolean(b_bool.value(row)))
-    } else if !b_int.is_null(row) {
-        Some(Value::Int64(b_int.value(row)))
-    } else if !b_float.is_null(row) {
-        Some(Value::Float64(b_float.value(row)))
-    } else if !b_str.is_null(row) {
-        Some(Value::String(b_str.value(row).to_string()))
-    } else if !b_ref.is_null(row) {
-        Some(Value::Ref(b_ref.value(row)))
-    } else if !b_time.is_null(row) {
-        Some(Value::Timestamp(b_time.value(row)))
-    } else if !b_uuid.is_null(row) {
-        let mut uuid = [0u8; 16];
-        uuid.copy_from_slice(b_uuid.value(row));
-        Some(Value::Uuid(uuid))
-    } else {
-        None
+        found = Some(Value::Boolean(b_bool.value(row)));
+        count += 1;
     }
+    if !b_int.is_null(row) {
+        found = Some(Value::Int64(b_int.value(row)));
+        count += 1;
+    }
+    if !b_float.is_null(row) {
+        found = Some(Value::Float64(canonicalize_f64(b_float.value(row))));
+        count += 1;
+    }
+    if !b_str.is_null(row) {
+        found = Some(Value::String(b_str.value(row).to_string()));
+        count += 1;
+    }
+    if !b_ref.is_null(row) {
+        found = Some(Value::Ref(b_ref.value(row)));
+        count += 1;
+    }
+    if !b_time.is_null(row) {
+        found = Some(Value::Timestamp(b_time.value(row)));
+        count += 1;
+    }
+    if !b_uuid.is_null(row) {
+        let slice = b_uuid.value(row);
+        let uuid: [u8; 16] = slice.try_into().map_err(|_| {
+            MesoError::InvalidWirePayload(format!(
+                "Row {}: UUID byte length expected 16, got {}",
+                row,
+                slice.len()
+            ))
+        })?;
+        found = Some(Value::Uuid(uuid));
+        count += 1;
+    }
+    if !b_kw.is_null(row) {
+        found = Some(Value::Keyword(b_kw.value(row).to_string()));
+        count += 1;
+    }
+    if !b_dec.is_null(row) {
+        let slice = b_dec.value(row);
+        let (mantissa, scale) = decode_decimal_bytes(slice)
+            .map_err(|e| MesoError::InvalidWirePayload(format!("Row {}: {}", row, e)))?;
+        found = Some(Value::Decimal { mantissa, scale });
+        count += 1;
+    }
+    if !b_bytes.is_null(row) {
+        found = Some(Value::Bytes(b_bytes.value(row).to_vec()));
+        count += 1;
+    }
+
+    if count > 1 {
+        return Err(MesoError::InvalidWirePayload(format!(
+            "Row {}: expected at most one non-null value column, found {}",
+            row, count
+        )));
+    }
+
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -433,11 +547,11 @@ mod tests {
 
         let batch = builder.finish().unwrap();
         assert_eq!(batch.num_rows(), 2);
+        assert_eq!(batch.num_columns(), WIRE_COL_COUNT);
 
         let decoded_facts = parse_wire_batch(&batch).unwrap();
         assert_eq!(decoded_facts.len(), 2);
 
-        // Verify Fact 1 Mapping
         assert_eq!(decoded_facts[0].e, 42);
         assert_eq!(decoded_facts[0].ident, ":user/name");
         assert_eq!(decoded_facts[0].v, Value::String("Alice".into()));
@@ -448,7 +562,6 @@ mod tests {
         );
         assert_eq!(decoded_facts[0].valid_time, None);
 
-        // Verify Fact 2 Mapping
         assert_eq!(decoded_facts[1].e, 99);
         assert_eq!(decoded_facts[1].ident, ":user/age");
         assert_eq!(decoded_facts[1].v, Value::Int64(30));
@@ -459,7 +572,7 @@ mod tests {
 
     #[test]
     fn test_wire_batch_all_value_variants() {
-        let mut builder = WireBatchBuilder::new(10);
+        let mut builder = WireBatchBuilder::new(12);
         let uuid_bytes = [8u8; 16];
 
         let facts = vec![
@@ -482,7 +595,7 @@ mod tests {
             Fact {
                 e: 3,
                 ident: ":type/float".into(),
-                v: Value::Float64(9.14159),
+                v: Value::Float64(-0.0),
                 op: true,
                 cas_old_v: None,
                 valid_time: None,
@@ -519,6 +632,30 @@ mod tests {
                 cas_old_v: None,
                 valid_time: None,
             },
+            Fact {
+                e: 8,
+                ident: ":type/kw".into(),
+                v: Value::Keyword(":status/active".into()),
+                op: true,
+                cas_old_v: Some(Value::Keyword(":status/pending".into())),
+                valid_time: None,
+            },
+            Fact {
+                e: 9,
+                ident: ":type/dec".into(),
+                v: Value::decimal(12350, 2),
+                op: true,
+                cas_old_v: Some(Value::decimal(10000, 2)),
+                valid_time: None,
+            },
+            Fact {
+                e: 10,
+                ident: ":type/bytes".into(),
+                v: Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef]),
+                op: true,
+                cas_old_v: Some(Value::Bytes(vec![0x01, 0x02])),
+                valid_time: None,
+            },
         ];
 
         for fact in &facts {
@@ -526,12 +663,11 @@ mod tests {
         }
 
         let batch = builder.finish().unwrap();
-        assert_eq!(batch.num_rows(), 7);
+        assert_eq!(batch.num_rows(), 10);
 
         let decoded = parse_wire_batch(&batch).unwrap();
-        assert_eq!(decoded.len(), 7);
+        assert_eq!(decoded.len(), 10);
 
-        // Verify exact round-trip fidelity for every single native Value type
         for (i, original) in facts.iter().enumerate() {
             assert_eq!(decoded[i].e, original.e);
             assert_eq!(decoded[i].ident, original.ident);
@@ -540,33 +676,30 @@ mod tests {
                 "Mismatch on value variant index {}",
                 i
             );
+            assert_eq!(decoded[i].cas_old_v, original.cas_old_v);
+        }
+
+        // Verify -0.0 was canonicalized to +0.0
+        if let Value::Float64(f) = decoded[2].v {
+            assert_eq!(f.to_bits(), 0.0_f64.to_bits());
+        } else {
+            panic!("Expected Float64");
         }
     }
 
     #[test]
     fn test_wire_batch_empty_payload() {
-        // Guarantee that creating a batch with 0 facts doesn't panic on finish() or parse()
         let mut builder = WireBatchBuilder::new(10);
 
         let batch = builder.finish().unwrap();
-        assert_eq!(
-            batch.num_rows(),
-            0,
-            "Empty builder must yield a 0-row RecordBatch"
-        );
+        assert_eq!(batch.num_rows(), 0);
 
         let decoded = parse_wire_batch(&batch).unwrap();
-        assert!(
-            decoded.is_empty(),
-            "Parsing a 0-row batch must yield an empty Vec<Fact>"
-        );
+        assert!(decoded.is_empty());
     }
 
     #[test]
     fn test_wire_batch_mixed_cas_alignment() {
-        // This is the crucible for our manual `null_all_except` logic.
-        // If we fail to append nulls to inactive columns, the Arrow arrays will desynchronize,
-        // causing panics or shifting data to the wrong row.
         let mut builder = WireBatchBuilder::new(10);
 
         let facts = vec![
@@ -585,7 +718,7 @@ mod tests {
                 op: true,
                 cas_old_v: None,
                 valid_time: None,
-            }, // CAS is entirely absent
+            },
             Fact {
                 e: 3,
                 ident: ":test/c".into(),
@@ -605,17 +738,12 @@ mod tests {
 
         assert_eq!(decoded.len(), 3);
         assert_eq!(decoded[0].cas_old_v, Some(Value::Int64(0)));
-        assert_eq!(
-            decoded[1].cas_old_v, None,
-            "Row 2 CAS must safely resolve to None without shifting Row 3's data"
-        );
+        assert_eq!(decoded[1].cas_old_v, None);
         assert_eq!(decoded[2].cas_old_v, Some(Value::Ref(99)));
     }
 
     #[test]
     fn test_wire_batch_auto_expansion() {
-        // Force the Arrow builders to exceed their initial capacity allocation.
-        // This ensures our logic plays nicely with Arrow's internal memory re-allocation.
         let initial_capacity = 2;
         let target_rows = 100;
         let mut builder = WireBatchBuilder::new(initial_capacity);
@@ -637,10 +765,33 @@ mod tests {
 
         let decoded = parse_wire_batch(&batch).unwrap();
         assert_eq!(decoded.len(), target_rows as usize);
-
-        // Spot check the boundaries
         assert_eq!(decoded[0].e, 0);
         assert_eq!(decoded[99].e, 99);
         assert_eq!(decoded[99].v, Value::Int64(99));
+    }
+
+    #[test]
+    fn test_wire_batch_malformed_column_count_no_panic() {
+        let schema = Arc::new(Schema::new(vec![Field::new("e", DataType::UInt64, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(UInt64Array::from(vec![1u64]))]).unwrap();
+
+        let res = parse_wire_batch(&batch);
+        assert!(matches!(res, Err(MesoError::InvalidWirePayload(_))));
+    }
+
+    #[test]
+    fn test_wire_batch_malformed_column_type_no_panic() {
+        // 24 columns, but column 0 ('e') has Int64 instead of UInt64
+        let mut fields = Vec::with_capacity(WIRE_COL_COUNT);
+        let mut cols: Vec<ArrayRef> = Vec::with_capacity(WIRE_COL_COUNT);
+        for i in 0..WIRE_COL_COUNT {
+            fields.push(Field::new(format!("c{}", i), DataType::Int64, true));
+            cols.push(Arc::new(Int64Array::from(vec![Some(1i64)])));
+        }
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap();
+
+        let res = parse_wire_batch(&batch);
+        assert!(matches!(res, Err(MesoError::InvalidWirePayload(_))));
     }
 }

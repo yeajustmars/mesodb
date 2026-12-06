@@ -143,6 +143,9 @@ impl<'a> QueryPlanner<'a> {
                                     ValueType::Ref => "v_ref",
                                     ValueType::Timestamp => "v_time",
                                     ValueType::Uuid => "v_uuid",
+                                    ValueType::Keyword => "v_kw",
+                                    ValueType::Decimal => "v_dec",
+                                    ValueType::Bytes => "v_bytes",
                                 };
                                 format!("{}.{}", alias, col_type)
                             } else {
@@ -782,6 +785,59 @@ impl<'a> QueryPlanner<'a> {
                     let arr = arrow::array::FixedSizeBinaryArray::try_from_iter(vals.iter())
                         .map_err(MesoError::Arrow)?;
                     arrays.push(Arc::new(arr));
+                }
+                Value::Keyword(_) => {
+                    let mut vals = Vec::with_capacity(col_vals.len());
+                    for v in col_vals {
+                        match v {
+                            Value::Keyword(k) => vals.push(k.clone()),
+                            _ => {
+                                return Err(MesoError::InvalidQuery(
+                                    "Mixed types in :in collection/relation column".into(),
+                                ));
+                            }
+                        }
+                    }
+                    fields.push(ArrowField::new(&col_name, ArrowDataType::Utf8, true));
+                    arrays.push(Arc::new(arrow::array::StringArray::from(vals)));
+                }
+                Value::Decimal { .. } => {
+                    let mut vals = Vec::with_capacity(col_vals.len());
+                    for v in col_vals {
+                        match v {
+                            Value::Decimal { mantissa, scale } => {
+                                vals.push(crate::types::encode_decimal_bytes(*mantissa, *scale));
+                            }
+                            _ => {
+                                return Err(MesoError::InvalidQuery(
+                                    "Mixed types in :in collection/relation column".into(),
+                                ));
+                            }
+                        }
+                    }
+                    fields.push(ArrowField::new(
+                        &col_name,
+                        ArrowDataType::FixedSizeBinary(17),
+                        true,
+                    ));
+                    let arr = arrow::array::FixedSizeBinaryArray::try_from_iter(vals.iter())
+                        .map_err(MesoError::Arrow)?;
+                    arrays.push(Arc::new(arr));
+                }
+                Value::Bytes(_) => {
+                    let mut vals = Vec::with_capacity(col_vals.len());
+                    for v in col_vals {
+                        match v {
+                            Value::Bytes(b) => vals.push(b.as_slice()),
+                            _ => {
+                                return Err(MesoError::InvalidQuery(
+                                    "Mixed types in :in collection/relation column".into(),
+                                ));
+                            }
+                        }
+                    }
+                    fields.push(ArrowField::new(&col_name, ArrowDataType::Binary, true));
+                    arrays.push(Arc::new(arrow::array::BinaryArray::from_vec(vals)));
                 }
             }
         }

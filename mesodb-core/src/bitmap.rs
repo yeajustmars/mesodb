@@ -46,13 +46,16 @@ pub fn hash_value(value: &Value) -> u128 {
         Value::Boolean(b) => (0, [u8::from(*b), 0, 0, 0, 0, 0, 0, 0]),
         Value::Int64(i) => (1, i.to_le_bytes()),
         Value::Float64(f) => {
-            let canonical_bits = if *f == 0.0 { 0u64 } else { f.to_bits() };
+            let canonical_bits = crate::types::canonicalize_f64(*f).to_bits();
             (2, canonical_bits.to_le_bytes())
         }
         Value::String(_) => (3, [0; 8]),
         Value::Ref(r) => (4, r.to_le_bytes()),
         Value::Timestamp(t) => (5, t.to_le_bytes()),
         Value::Uuid(_) => (6, [0; 8]),
+        Value::Keyword(_) => (7, [0; 8]),
+        Value::Decimal { .. } => (8, [0; 8]),
+        Value::Bytes(_) => (9, [0; 8]),
     };
 
     let mut lo = fnv1a_update(OFFSET_LO, PRIME_LO, &[tag]);
@@ -67,7 +70,7 @@ pub fn hash_value(value: &Value) -> u128 {
             lo = fnv1a_update(lo, PRIME_LO, &bytes_storage);
             hi = fnv1a_update(hi, PRIME_HI, &bytes_storage);
         }
-        Value::String(s) => {
+        Value::String(s) | Value::Keyword(s) => {
             let len_bytes = (s.len() as u64).to_le_bytes();
             lo = fnv1a_update(lo, PRIME_LO, &len_bytes);
             hi = fnv1a_update(hi, PRIME_HI, &len_bytes);
@@ -77,6 +80,18 @@ pub fn hash_value(value: &Value) -> u128 {
         Value::Uuid(u) => {
             lo = fnv1a_update(lo, PRIME_LO, u);
             hi = fnv1a_update(hi, PRIME_HI, u);
+        }
+        Value::Decimal { mantissa, scale } => {
+            let dec_bytes = crate::types::encode_decimal_bytes(*mantissa, *scale);
+            lo = fnv1a_update(lo, PRIME_LO, &dec_bytes);
+            hi = fnv1a_update(hi, PRIME_HI, &dec_bytes);
+        }
+        Value::Bytes(b) => {
+            let len_bytes = (b.len() as u64).to_le_bytes();
+            lo = fnv1a_update(lo, PRIME_LO, &len_bytes);
+            hi = fnv1a_update(hi, PRIME_HI, &len_bytes);
+            lo = fnv1a_update(lo, PRIME_LO, b);
+            hi = fnv1a_update(hi, PRIME_HI, b);
         }
     }
 
@@ -370,5 +385,25 @@ mod tests {
         let ref_map = snap.get(10, &Value::Ref(42)).unwrap().unwrap();
         assert_eq!(ref_map.len(), 1);
         assert!(ref_map.contains(200));
+    }
+
+    #[test]
+    fn test_hash_value_canonical_nan_decimal_and_keyword_separation() {
+        let nan_a = Value::Float64(f64::from_bits(0x7ff8_0000_0000_0001));
+        let nan_b = Value::Float64(f64::from_bits(0xfff8_0000_0000_0042));
+        assert_eq!(hash_value(&nan_a), hash_value(&nan_b));
+
+        assert_eq!(
+            hash_value(&Value::decimal(150, 2)),
+            hash_value(&Value::decimal(15, 1))
+        );
+        assert_ne!(
+            hash_value(&Value::Keyword(":a".into())),
+            hash_value(&Value::String(":a".into()))
+        );
+        assert_ne!(
+            hash_value(&Value::Bytes(b":a".to_vec())),
+            hash_value(&Value::String(":a".into()))
+        );
     }
 }

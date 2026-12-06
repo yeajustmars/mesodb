@@ -134,7 +134,7 @@ pub fn decode_i64(v: u64) -> i64 {
 /// This perfectly aligns IEEE 754 floats to a contiguous u64 sort order.
 #[inline(always)]
 pub fn encode_f64(v: f64) -> u64 {
-    let bits = v.to_bits();
+    let bits = crate::types::canonicalize_f64(v).to_bits();
     if (bits & 0x8000_0000_0000_0000) == 0 {
         // Positive: flip the sign bit
         bits ^ 0x8000_0000_0000_0000
@@ -243,5 +243,13 @@ mod tests {
         assert_eq!(decode_f64(enc_nl), neg_large);
         assert_eq!(decode_f64(enc_ns), neg_small);
         assert_eq!(decode_f64(enc_pl), pos_large);
+    }
+
+    #[test]
+    fn test_encode_f64_canonical_zero_and_nan() {
+        assert_eq!(encode_f64(-0.0), encode_f64(0.0));
+        let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);
+        let nan_b = f64::from_bits(0xfff8_0000_0000_0042);
+        assert_eq!(encode_f64(nan_a), encode_f64(nan_b));
     }
 }

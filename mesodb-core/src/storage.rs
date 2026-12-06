@@ -89,7 +89,7 @@ impl BackgroundCompactor {
                 FROM raw_fragments
             )
             SELECT
-                e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, t, op, valid_from,
+                e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, v_kw, v_dec, v_bytes, t, tx_time, op, valid_from,
                 COALESCE(next_from, valid_to) as valid_to
             FROM bounds
             WHERE op = true
@@ -107,7 +107,7 @@ impl BackgroundCompactor {
                     SELECT *,
                         CASE WHEN a IN ({in_list}) THEN
                             LEAD(valid_from) OVER (
-                                PARTITION BY e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid
+                                PARTITION BY e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, v_kw, v_dec, v_bytes
                                 ORDER BY valid_from ASC, t ASC, op ASC
                             )
                         ELSE
@@ -119,7 +119,7 @@ impl BackgroundCompactor {
                     FROM raw_fragments
                 )
                 SELECT
-                    e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, t, op, valid_from,
+                    e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, v_kw, v_dec, v_bytes, t, tx_time, op, valid_from,
                     COALESCE(next_from, valid_to) as valid_to
                 FROM bounds
                 WHERE op = true
@@ -169,11 +169,11 @@ mod tests {
 
         // 1. Create two separate memory batches
         let mut mt1 = MemTable::new(10);
-        mt1.append(Datom::assert(1, 10, Value::Int64(100), 1, 1000));
+        mt1.append(Datom::assert(1, 10, Value::Int64(100), 1, 1000, 1000));
         let batch1 = mt1.finish().unwrap();
 
         let mut mt2 = MemTable::new(10);
-        mt2.append(Datom::assert(2, 10, Value::Int64(200), 2, 2000));
+        mt2.append(Datom::assert(2, 10, Value::Int64(200), 2, 2000, 2000));
         let batch2 = mt2.finish().unwrap();
 
         // 2. Flush them to disk independently
@@ -218,17 +218,32 @@ mod tests {
 
         // 1. T=100: Assert Alice
         let mut mt1 = MemTable::new(10);
-        mt1.append(Datom::assert(1, 10, Value::String("Alice".into()), 1, 100));
+        mt1.append(Datom::assert(
+            1,
+            10,
+            Value::String("Alice".into()),
+            1,
+            100,
+            100,
+        ));
         let batch1 = mt1.finish().unwrap();
 
         // 2. T=200: Overwrite with Alice-Revised (Emits a Retract + Assert)
         let mut mt2 = MemTable::new(10);
-        mt2.append(Datom::retract(1, 10, Value::String("Alice".into()), 2, 200));
+        mt2.append(Datom::retract(
+            1,
+            10,
+            Value::String("Alice".into()),
+            2,
+            200,
+            200,
+        ));
         mt2.append(Datom::assert(
             1,
             10,
             Value::String("Alice-Revised".into()),
             2,
+            200,
             200,
         ));
         let batch2 = mt2.finish().unwrap();

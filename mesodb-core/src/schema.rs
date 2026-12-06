@@ -16,6 +16,9 @@ pub enum ValueType {
     Ref,
     Timestamp,
     Uuid,
+    Keyword,
+    Decimal,
+    Bytes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Archive, Serialize, Deserialize)]
@@ -25,13 +28,30 @@ pub enum Cardinality {
     Many,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Archive, Serialize, Deserialize)]
+pub enum UniqueMode {
+    #[default]
+    None,
+    Value,    // :db.unique/value (error on conflict)
+    Identity, // :db.unique/identity (upsert in Phase 5)
+}
+
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 pub struct Attribute {
     pub id: AttributeId,
     pub ident: String,
     pub value_type: ValueType,
     pub is_unique: bool,
+    pub unique: UniqueMode,
     pub cardinality: Cardinality,
+    pub is_component: bool,
+    pub no_history: bool,
+}
+
+impl Attribute {
+    pub fn is_unique(&self) -> bool {
+        self.is_unique || self.unique != UniqueMode::None
+    }
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
@@ -139,6 +159,23 @@ impl SchemaMap {
         is_unique: bool,
         cardinality: Cardinality,
     ) -> Arc<Attribute> {
+        let unique = if is_unique {
+            UniqueMode::Value
+        } else {
+            UniqueMode::None
+        };
+        self.add_attribute_full(ident, value_type, unique, cardinality, false, false)
+    }
+
+    pub fn add_attribute_full(
+        &mut self,
+        ident: &str,
+        value_type: ValueType,
+        unique: UniqueMode,
+        cardinality: Cardinality,
+        is_component: bool,
+        no_history: bool,
+    ) -> Arc<Attribute> {
         let id = self.next_id;
         self.next_id += 1;
 
@@ -146,8 +183,11 @@ impl SchemaMap {
             id,
             ident: ident.to_string(),
             value_type,
-            is_unique,
+            is_unique: unique != UniqueMode::None,
+            unique,
             cardinality,
+            is_component,
+            no_history,
         });
 
         self.by_ident.insert(ident.to_string(), attr.clone());
@@ -197,6 +237,9 @@ impl SchemaMap {
             (ValueType::Uuid, Value::Uuid(_)) => Ok(()),
             (ValueType::Ref, Value::Ref(_)) => Ok(()),
             (ValueType::Timestamp, Value::Timestamp(_)) => Ok(()),
+            (ValueType::Keyword, Value::Keyword(_)) => Ok(()),
+            (ValueType::Decimal, Value::Decimal { .. }) => Ok(()),
+            (ValueType::Bytes, Value::Bytes(_)) => Ok(()),
             (expected, found) => Err(MesoError::Serialization(format!(
                 "Type mismatch for {}: expected {:?}, found {:?}",
                 ident, expected, found
@@ -228,10 +271,14 @@ mod tests {
         assert_eq!(email_attr.id, 100);
         assert_eq!(email_attr.ident, ":user/email");
         assert!(email_attr.is_unique);
+        assert_eq!(email_attr.unique, UniqueMode::Value);
         assert_eq!(email_attr.cardinality, Cardinality::One);
+        assert!(!email_attr.is_component);
+        assert!(!email_attr.no_history);
 
         let age_attr = schema.add_attribute(":user/age", ValueType::Int64, false);
         assert_eq!(age_attr.id, 101);
+        assert_eq!(age_attr.unique, UniqueMode::None);
 
         let lookup_by_ident = schema.get_by_ident(":user/email").unwrap();
         assert_eq!(lookup_by_ident.id, 100);
@@ -245,10 +292,33 @@ mod tests {
     fn test_schema_validation_success_and_failure() {
         let mut schema = SchemaMap::new();
         schema.add_attribute(":user/age", ValueType::Int64, false);
+        schema.add_attribute(":user/role", ValueType::Keyword, false);
+        schema.add_attribute(":user/balance", ValueType::Decimal, false);
+        schema.add_attribute(":user/avatar", ValueType::Bytes, false);
 
         assert!(
             schema
                 .validate_value(":user/age", &Value::Int64(30))
+                .is_ok()
+        );
+        assert!(
+            schema
+                .validate_value(":user/role", &Value::Keyword(":role/admin".into()))
+                .is_ok()
+        );
+        assert!(
+            schema
+                .validate_value(":user/role", &Value::String(":role/admin".into()))
+                .is_err()
+        );
+        assert!(
+            schema
+                .validate_value(":user/balance", &Value::decimal(1250, 2))
+                .is_ok()
+        );
+        assert!(
+            schema
+                .validate_value(":user/avatar", &Value::Bytes(vec![0xde, 0xad]))
                 .is_ok()
         );
         assert!(

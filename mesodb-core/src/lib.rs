@@ -8,6 +8,7 @@ pub mod edn;
 pub mod error;
 pub mod formatter;
 pub mod index;
+pub mod lock;
 pub mod memtable;
 pub mod page;
 pub mod pager;
