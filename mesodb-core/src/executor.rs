@@ -1,0 +1,1928 @@
+// mesodb-core/src/executor.rs
+
+use ahash::{AHashMap, AHashSet};
+use arrow::{
+    array::{
+        ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, FixedSizeBinaryBuilder,
+        Float64Array, Int64Array, StringArray, TimestampMicrosecondArray, UInt64Array,
+    },
+    datatypes::{DataType, Field, Schema, TimeUnit},
+    record_batch::RecordBatch,
+};
+use std::{cmp::Ordering, sync::Arc};
+
+use crate::{
+    ast::{Binding, FindSpec, Term},
+    db::{OutputFormat, WorldView},
+    error::MesoError,
+    pull::PullEngine,
+    schema::SchemaMap,
+    types::{
+        EntityId, MAX_DECIMAL_SCALE, Value, canonicalize_f64, encode_decimal_bytes, format_decimal,
+        normalize_decimal,
+    },
+};
+
+pub type VarId = u16;
+
+/// Maps Datalog variable names (e.g. `"?e"`) to compact `VarId`s.
+#[derive(Debug, Clone, Default)]
+pub struct VarInterner {
+    to_id: AHashMap<String, VarId>,
+    names: Vec<String>,
+}
+
+impl VarInterner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_or_intern(&mut self, name: &str) -> Result<VarId, MesoError> {
+        if let Some(&id) = self.to_id.get(name) {
+            return Ok(id);
+        }
+        let id = VarId::try_from(self.names.len())
+            .map_err(|_| MesoError::PlanError("Query exceeded u16 variable limit".into()))?;
+        let owned = name.to_string();
+        self.names.push(owned.clone());
+        self.to_id.insert(owned, id);
+        Ok(id)
+    }
+
+    #[inline]
+    pub fn lookup(&self, name: &str) -> Option<VarId> {
+        self.to_id.get(name).copied()
+    }
+
+    #[inline]
+    pub fn name(&self, id: VarId) -> Option<&str> {
+        self.names.get(usize::from(id)).map(String::as_str)
+    }
+}
+
+/// Flat contiguous Datalog relation (zero per-row heap allocations).
+#[derive(Clone, Debug)]
+pub struct Relation {
+    pub vars: Vec<VarId>, // width = vars.len()
+    pub data: Vec<Value>, // row r, col c => data[r * width + c]
+    pub rows: usize,
+}
+
+impl Relation {
+    /// Single 0-column unit tuple representing an unconstrained starting state.
+    pub fn unit() -> Self {
+        Self {
+            vars: Vec::new(),
+            data: Vec::new(),
+            rows: 1,
+        }
+    }
+
+    pub fn empty(vars: Vec<VarId>) -> Self {
+        Self {
+            vars,
+            data: Vec::new(),
+            rows: 0,
+        }
+    }
+
+    pub fn with_capacity(vars: Vec<VarId>, row_cap: usize) -> Self {
+        let width = vars.len();
+        Self {
+            vars,
+            data: Vec::with_capacity(row_cap.saturating_mul(width)),
+            rows: 0,
+        }
+    }
+
+    #[inline]
+    pub fn width(&self) -> usize {
+        self.vars.len()
+    }
+
+    #[inline]
+    pub fn num_rows(&self) -> usize {
+        self.rows
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.rows == 0
+    }
+
+    #[inline]
+    pub fn col_index(&self, var: VarId) -> Option<usize> {
+        self.vars.iter().position(|&v| v == var)
+    }
+
+    #[inline]
+    pub fn row(&self, r: usize) -> &[Value] {
+        let w = self.vars.len();
+        if w == 0 {
+            &[]
+        } else {
+            let start = r * w;
+            &self.data[start..start + w]
+        }
+    }
+
+    #[inline]
+    pub fn push_row_slice(&mut self, vals: &[Value]) {
+        debug_assert_eq!(vals.len(), self.vars.len());
+        if !vals.is_empty() {
+            self.data.extend_from_slice(vals);
+        }
+        self.rows += 1;
+    }
+
+    /// Deduplicates all rows across `self.vars` using set semantics.
+    pub fn deduplicate(&self) -> Self {
+        if self.rows <= 1 {
+            return self.clone();
+        }
+        if self.vars.is_empty() {
+            return Self::unit();
+        }
+        let mut seen: AHashSet<Vec<Value>> = AHashSet::with_capacity(self.rows);
+        let mut out = Self::with_capacity(self.vars.clone(), self.rows);
+        for r in 0..self.rows {
+            let slice = self.row(r);
+            if seen.insert(slice.to_vec()) {
+                out.push_row_slice(slice);
+            }
+        }
+        out
+    }
+
+    /// Projects `proj_vars` in exact order and deduplicates the resulting tuples.
+    pub fn project_and_dedup(&self, proj_vars: &[VarId]) -> Result<Self, MesoError> {
+        if self.rows == 0 {
+            return Ok(Self::empty(proj_vars.to_vec()));
+        }
+        if proj_vars.is_empty() {
+            return Ok(Self::unit());
+        }
+
+        let mut col_indices = Vec::with_capacity(proj_vars.len());
+        for &v in proj_vars {
+            let idx = self.col_index(v).ok_or_else(|| {
+                MesoError::PlanError(format!("Projected variable id {} is unbound", v))
+            })?;
+            col_indices.push(idx);
+        }
+
+        let mut seen: AHashSet<Vec<Value>> = AHashSet::with_capacity(self.rows);
+        let mut out = Self::with_capacity(proj_vars.to_vec(), self.rows);
+        let mut scratch = Vec::with_capacity(proj_vars.len());
+
+        for r in 0..self.rows {
+            let row = self.row(r);
+            scratch.clear();
+            for &ci in &col_indices {
+                scratch.push(row[ci].clone());
+            }
+            if seen.insert(scratch.clone()) {
+                out.push_row_slice(&scratch);
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+// =============================================================================
+// Cross-Variant Coercion & Canonical Join Keys
+// =============================================================================
+
+/// Extracts a valid `u64` EntityId / TxId from `Value::Ref(u)` or non-negative `Value::Int64(i)`.
+/// Negative `Int64` values match nothing and return `None`.
+#[inline]
+pub fn value_as_entity_id(v: &Value) -> Option<EntityId> {
+    match v {
+        Value::Ref(u) => Some(*u),
+        Value::Int64(i) if *i >= 0 => Some(*i as u64),
+        _ => None,
+    }
+}
+
+/// Join equality: exact `Value` equality PLUS `Value::Ref(u) == Value::Int64(i)` for `i >= 0`.
+#[inline]
+pub fn values_join_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Ref(u), Value::Int64(i)) | (Value::Int64(i), Value::Ref(u)) => {
+            *i >= 0 && (*i as u64) == *u
+        }
+        _ => a == b,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum JoinScalar {
+    NonNegInt(u64),
+    NegInt(i64),
+    Other(Value),
+}
+
+impl JoinScalar {
+    #[inline]
+    pub fn from_value(v: &Value) -> Self {
+        match v {
+            Value::Ref(u) => JoinScalar::NonNegInt(*u),
+            Value::Int64(i) if *i >= 0 => JoinScalar::NonNegInt(*i as u64),
+            Value::Int64(i) => JoinScalar::NegInt(*i),
+            other => JoinScalar::Other(other.clone()),
+        }
+    }
+}
+
+pub type JoinKey = Vec<JoinScalar>;
+
+#[inline]
+pub fn extract_join_key(row: &[Value], indices: &[usize]) -> JoinKey {
+    let mut key = Vec::with_capacity(indices.len());
+    for &idx in indices {
+        key.push(JoinScalar::from_value(&row[idx]));
+    }
+    key
+}
+
+/// Predicate equality (`=`, `!=`): coerces across `(Ref, Int64)` via `i128`,
+/// `(Int64/Ref, Float64)` via `f64` (returning `false` for `NaN`), and `(Decimal, Int64/Float64)`.
+pub fn values_pred_equal(lhs: &Value, rhs: &Value) -> bool {
+    if let (Value::Float64(a), Value::Float64(b)) = (lhs, rhs) {
+        if a.is_nan() || b.is_nan() {
+            return false;
+        }
+        return canonicalize_f64(*a) == canonicalize_f64(*b);
+    }
+    match (lhs, rhs) {
+        (Value::Ref(_), Value::Int64(_))
+        | (Value::Int64(_), Value::Ref(_))
+        | (Value::Int64(_), Value::Float64(_))
+        | (Value::Float64(_), Value::Int64(_))
+        | (Value::Ref(_), Value::Float64(_))
+        | (Value::Float64(_), Value::Ref(_))
+        | (Value::Decimal { .. }, Value::Int64(_))
+        | (Value::Int64(_), Value::Decimal { .. })
+        | (Value::Decimal { .. }, Value::Float64(_))
+        | (Value::Float64(_), Value::Decimal { .. }) => {
+            compare_values_pred(lhs, rhs) == Some(Ordering::Equal)
+        }
+        _ => lhs == rhs,
+    }
+}
+
+/// Ordered comparison for `<`, `<=`, `>`, `>=` with cross-variant numeric coercion.
+/// Returns `None` if types are incomparable or involve `NaN`.
+pub fn compare_values_pred(lhs: &Value, rhs: &Value) -> Option<Ordering> {
+    match (lhs, rhs) {
+        (Value::Boolean(a), Value::Boolean(b)) => Some(a.cmp(b)),
+        (Value::Int64(a), Value::Int64(b)) => Some(a.cmp(b)),
+        (Value::Ref(a), Value::Ref(b)) => Some(a.cmp(b)),
+        (Value::Ref(u), Value::Int64(i)) => Some(i128::from(*u).cmp(&i128::from(*i))),
+        (Value::Int64(i), Value::Ref(u)) => Some(i128::from(*i).cmp(&i128::from(*u))),
+        (Value::Float64(a), Value::Float64(b)) => a.partial_cmp(b),
+        (Value::Int64(i), Value::Float64(f)) => (*i as f64).partial_cmp(f),
+        (Value::Float64(f), Value::Int64(i)) => f.partial_cmp(&(*i as f64)),
+        (Value::Ref(u), Value::Float64(f)) => (*u as f64).partial_cmp(f),
+        (Value::Float64(f), Value::Ref(u)) => f.partial_cmp(&(*u as f64)),
+        (Value::Decimal { .. }, Value::Decimal { .. }) => Some(lhs.cmp(rhs)),
+        (Value::Decimal { mantissa, scale }, Value::Int64(i)) => {
+            Some(Value::decimal(*mantissa, *scale).cmp(&Value::decimal(i128::from(*i), 0)))
+        }
+        (Value::Int64(i), Value::Decimal { mantissa, scale }) => {
+            Some(Value::decimal(i128::from(*i), 0).cmp(&Value::decimal(*mantissa, *scale)))
+        }
+        (Value::Decimal { mantissa, scale }, Value::Float64(f)) => {
+            decimal_to_f64(*mantissa, *scale).partial_cmp(f)
+        }
+        (Value::Float64(f), Value::Decimal { mantissa, scale }) => {
+            f.partial_cmp(&decimal_to_f64(*mantissa, *scale))
+        }
+        (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
+        (Value::Keyword(a), Value::Keyword(b)) => Some(a.cmp(b)),
+        (Value::Timestamp(a), Value::Timestamp(b)) => Some(a.cmp(b)),
+        (Value::Uuid(a), Value::Uuid(b)) => Some(a.cmp(b)),
+        (Value::Bytes(a), Value::Bytes(b)) => Some(a.cmp(b)),
+        _ => None,
+    }
+}
+
+#[inline]
+pub fn decimal_to_f64(mantissa: i128, scale: u8) -> f64 {
+    let (m, s) = normalize_decimal(mantissa, scale);
+    (m as f64) / 10_f64.powi(i32::from(s))
+}
+
+/// Plain unquoted string representation for `str` concatenation and heterogeneous Utf8 columns.
+pub fn value_to_plain_string(v: &Value) -> String {
+    match v {
+        Value::Boolean(b) => b.to_string(),
+        Value::Int64(i) => i.to_string(),
+        Value::Float64(f) => canonicalize_f64(*f).to_string(),
+        Value::String(s) => s.clone(),
+        Value::Ref(r) => r.to_string(),
+        Value::Timestamp(t) => t.to_string(),
+        Value::Uuid(u) => format_uuid_string(u),
+        Value::Keyword(k) => k.clone(),
+        Value::Decimal { mantissa, scale } => format_decimal(*mantissa, *scale),
+        Value::Bytes(b) => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut s = String::with_capacity(b.len() * 2);
+            for &byte in b {
+                s.push(HEX[(byte >> 4) as usize] as char);
+                s.push(HEX[(byte & 0x0F) as usize] as char);
+            }
+            s
+        }
+    }
+}
+
+#[inline]
+pub fn format_uuid_string(u: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        u[0],
+        u[1],
+        u[2],
+        u[3],
+        u[4],
+        u[5],
+        u[6],
+        u[7],
+        u[8],
+        u[9],
+        u[10],
+        u[11],
+        u[12],
+        u[13],
+        u[14],
+        u[15]
+    )
+}
+
+// =============================================================================
+// Relational Join, Anti-Join & Set Union
+// =============================================================================
+
+pub fn hash_join(left: &Relation, right: &Relation) -> Relation {
+    // Identify shared join columns and right-only extension columns
+    let mut shared_left_idx = Vec::new();
+    let mut shared_right_idx = Vec::new();
+    let mut right_only_idx = Vec::new();
+    let mut out_vars = left.vars.clone();
+
+    for (r_idx, &r_var) in right.vars.iter().enumerate() {
+        if let Some(l_idx) = left.col_index(r_var) {
+            shared_left_idx.push(l_idx);
+            shared_right_idx.push(r_idx);
+        } else {
+            right_only_idx.push(r_idx);
+            out_vars.push(r_var);
+        }
+    }
+
+    if left.is_empty() || right.is_empty() {
+        return Relation::empty(out_vars);
+    }
+
+    // Fast path for 0-column unit relations
+    if left.vars.is_empty() && left.rows == 1 {
+        return right.clone();
+    }
+    if right.vars.is_empty() && right.rows == 1 {
+        return left.clone();
+    }
+
+    let out_width = out_vars.len();
+
+    // Cartesian product if no shared variables exist
+    if shared_left_idx.is_empty() {
+        let total = left.rows.saturating_mul(right.rows);
+        let mut out = Relation::with_capacity(out_vars, total);
+        let mut row_buf = Vec::with_capacity(out_width);
+        for lr in 0..left.rows {
+            let l_slice = left.row(lr);
+            for rr in 0..right.rows {
+                let r_slice = right.row(rr);
+                row_buf.clear();
+                row_buf.extend_from_slice(l_slice);
+                for &ri in &right_only_idx {
+                    row_buf.push(r_slice[ri].clone());
+                }
+                out.push_row_slice(&row_buf);
+            }
+        }
+        return out;
+    }
+
+    // Build hash table on the smaller side, probe with the larger side,
+    // while always emitting columns in `[left.vars..., right_only_vars...]` order.
+    let mut out = Relation::with_capacity(out_vars, left.rows.max(right.rows));
+    let mut row_buf = Vec::with_capacity(out_width);
+
+    if left.rows <= right.rows {
+        let mut map: AHashMap<JoinKey, Vec<usize>> = AHashMap::with_capacity(left.rows);
+        for lr in 0..left.rows {
+            let key = extract_join_key(left.row(lr), &shared_left_idx);
+            map.entry(key).or_default().push(lr);
+        }
+
+        for rr in 0..right.rows {
+            let r_slice = right.row(rr);
+            let key = extract_join_key(r_slice, &shared_right_idx);
+            if let Some(left_matches) = map.get(&key) {
+                for &lr in left_matches {
+                    row_buf.clear();
+                    row_buf.extend_from_slice(left.row(lr));
+                    for &ri in &right_only_idx {
+                        row_buf.push(r_slice[ri].clone());
+                    }
+                    out.push_row_slice(&row_buf);
+                }
+            }
+        }
+    } else {
+        let mut map: AHashMap<JoinKey, Vec<usize>> = AHashMap::with_capacity(right.rows);
+        for rr in 0..right.rows {
+            let key = extract_join_key(right.row(rr), &shared_right_idx);
+            map.entry(key).or_default().push(rr);
+        }
+
+        for lr in 0..left.rows {
+            let l_slice = left.row(lr);
+            let key = extract_join_key(l_slice, &shared_left_idx);
+            if let Some(right_matches) = map.get(&key) {
+                for &rr in right_matches {
+                    let r_slice = right.row(rr);
+                    row_buf.clear();
+                    row_buf.extend_from_slice(l_slice);
+                    for &ri in &right_only_idx {
+                        row_buf.push(r_slice[ri].clone());
+                    }
+                    out.push_row_slice(&row_buf);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Anti-join (`not` / `not-join`): filters out rows from `outer` whose `corr_vars` match `inner`.
+pub fn anti_join(
+    outer: &Relation,
+    inner: &Relation,
+    corr_vars: &[VarId],
+) -> Result<Relation, MesoError> {
+    if outer.is_empty() || inner.is_empty() {
+        return Ok(outer.clone());
+    }
+
+    if corr_vars.is_empty() {
+        // Uncorrelated `not` with non-empty inner relation eliminates all outer rows
+        return Ok(Relation::empty(outer.vars.clone()));
+    }
+
+    let mut outer_indices = Vec::with_capacity(corr_vars.len());
+    let mut inner_indices = Vec::with_capacity(corr_vars.len());
+
+    for &v in corr_vars {
+        let oi = outer.col_index(v).ok_or_else(|| {
+            MesoError::PlanError("Anti-join correlation variable missing in outer relation".into())
+        })?;
+        let ii = inner.col_index(v).ok_or_else(|| {
+            MesoError::PlanError("Anti-join correlation variable missing in inner relation".into())
+        })?;
+        outer_indices.push(oi);
+        inner_indices.push(ii);
+    }
+
+    let mut excluded: AHashSet<JoinKey> = AHashSet::with_capacity(inner.rows);
+    for ir in 0..inner.rows {
+        excluded.insert(extract_join_key(inner.row(ir), &inner_indices));
+    }
+
+    let mut out = Relation::with_capacity(outer.vars.clone(), outer.rows);
+    for orow in 0..outer.rows {
+        let slice = outer.row(orow);
+        let key = extract_join_key(slice, &outer_indices);
+        if !excluded.contains(&key) {
+            out.push_row_slice(slice);
+        }
+    }
+
+    Ok(out)
+}
+
+/// Unions multiple branch relations projected onto `target_vars` (filling missing columns in
+/// non-`or-join` branches if any) and deduplicates as a set.
+pub fn union_relations_dedup(branches: &[Relation], target_vars: &[VarId]) -> Relation {
+    if target_vars.is_empty() {
+        let any_non_empty = branches.iter().any(|b| !b.is_empty());
+        return if any_non_empty {
+            Relation::unit()
+        } else {
+            Relation::empty(Vec::new())
+        };
+    }
+
+    let total_est: usize = branches.iter().map(Relation::num_rows).sum();
+    let mut seen: AHashSet<Vec<Value>> = AHashSet::with_capacity(total_est);
+    let mut out = Relation::with_capacity(target_vars.to_vec(), total_est);
+    let mut scratch = Vec::with_capacity(target_vars.len());
+
+    for branch in branches {
+        if branch.is_empty() {
+            continue;
+        }
+        let col_map: Vec<Option<usize>> =
+            target_vars.iter().map(|&v| branch.col_index(v)).collect();
+        if col_map.iter().any(Option::is_none) {
+            // Skip rows where a projected variable wasn't bound in a permissive `or` branch
+            continue;
+        }
+
+        for r in 0..branch.rows {
+            let row = branch.row(r);
+            scratch.clear();
+            for ci in &col_map {
+                scratch.push(row[ci.unwrap()].clone());
+            }
+            if seen.insert(scratch.clone()) {
+                out.push_row_slice(&scratch);
+            }
+        }
+    }
+
+    out
+}
+
+// =============================================================================
+// Built-In Predicates & Scalar / Tuple / Relation Functions
+// =============================================================================
+
+pub fn is_known_function(fn_name: &str) -> bool {
+    matches!(
+        fn_name,
+        "=" | "=="
+            | "!="
+            | "not="
+            | "<>"
+            | "<"
+            | "<="
+            | ">"
+            | ">="
+            | "starts-with?"
+            | "starts_with"
+            | "ends-with?"
+            | "ends_with"
+            | "contains?"
+            | "includes?"
+            | "contains"
+            | "+"
+            | "-"
+            | "*"
+            | "/"
+            | "str"
+            | "upper"
+            | "upper-case"
+            | "lower"
+            | "lower-case"
+            | "trim"
+            | "length"
+            | "abs"
+            | "coalesce"
+            | "ground"
+            | "tuple"
+            | "vector"
+            | "split"
+            | "range"
+    )
+}
+
+#[inline]
+pub fn is_predicate_function(fn_name: &str) -> bool {
+    matches!(
+        fn_name,
+        "=" | "=="
+            | "!="
+            | "not="
+            | "<>"
+            | "<"
+            | "<="
+            | ">"
+            | ">="
+            | "starts-with?"
+            | "starts_with"
+            | "ends-with?"
+            | "ends_with"
+            | "contains?"
+            | "includes?"
+            | "contains"
+    )
+}
+
+enum ResolvedArg {
+    Const(Value),
+    Col(usize),
+    Unbound,
+}
+
+pub fn eval_function_clause(
+    rel: &Relation,
+    fn_name: &str,
+    args: &[Term],
+    binding: Option<&Binding>,
+    interner: &mut VarInterner,
+) -> Result<Relation, MesoError> {
+    if !is_known_function(fn_name) {
+        return Err(MesoError::PlanError(format!(
+            "Unknown function: {}",
+            fn_name
+        )));
+    }
+
+    let mut resolved_args = Vec::with_capacity(args.len());
+    for term in args {
+        match term {
+            Term::Variable(v) => {
+                if let Some(vid) = interner.lookup(v)
+                    && let Some(ci) = rel.col_index(vid)
+                {
+                    resolved_args.push(ResolvedArg::Col(ci));
+                } else if fn_name == "coalesce" {
+                    resolved_args.push(ResolvedArg::Unbound);
+                } else {
+                    return Err(MesoError::PlanError(format!(
+                        "Unbound variable {} in function {}",
+                        v, fn_name
+                    )));
+                }
+            }
+            Term::Integer(i) => resolved_args.push(ResolvedArg::Const(Value::Int64(*i))),
+            Term::Float(f) => resolved_args.push(ResolvedArg::Const(Value::Float64(*f))),
+            Term::String(s) => resolved_args.push(ResolvedArg::Const(Value::String(s.clone()))),
+            Term::Boolean(b) => resolved_args.push(ResolvedArg::Const(Value::Boolean(*b))),
+            Term::Keyword(k) => resolved_args.push(ResolvedArg::Const(Value::Keyword(k.clone()))),
+            Term::Blank | Term::DataSource(_) => resolved_args.push(ResolvedArg::Unbound),
+        }
+    }
+
+    match binding {
+        None => {
+            if rel.is_empty() {
+                return Ok(rel.clone());
+            }
+            let mut out = Relation::with_capacity(rel.vars.clone(), rel.rows);
+            let mut arg_vals: Vec<Option<Value>> = Vec::with_capacity(resolved_args.len());
+
+            for r in 0..rel.rows {
+                let row = rel.row(r);
+                fill_row_args(row, &resolved_args, &mut arg_vals);
+                let passed = if is_predicate_function(fn_name) {
+                    eval_predicate(fn_name, &arg_vals)
+                } else {
+                    matches!(eval_scalar(fn_name, &arg_vals), Some(Value::Boolean(true)))
+                };
+                if passed {
+                    out.push_row_slice(row);
+                }
+            }
+            Ok(out)
+        }
+        Some(Binding::Scalar(var_name)) => {
+            let target_vid = interner.get_or_intern(var_name)?;
+            let existing_col = rel.col_index(target_vid);
+
+            let mut out_vars = rel.vars.clone();
+            if existing_col.is_none() {
+                out_vars.push(target_vid);
+            }
+
+            if rel.is_empty() {
+                return Ok(Relation::empty(out_vars));
+            }
+
+            let mut out = Relation::with_capacity(out_vars.clone(), rel.rows);
+            let mut arg_vals: Vec<Option<Value>> = Vec::with_capacity(resolved_args.len());
+            let mut row_buf = Vec::with_capacity(out_vars.len());
+
+            for r in 0..rel.rows {
+                let row = rel.row(r);
+                fill_row_args(row, &resolved_args, &mut arg_vals);
+                let computed = if is_predicate_function(fn_name) {
+                    Some(Value::Boolean(eval_predicate(fn_name, &arg_vals)))
+                } else {
+                    eval_scalar(fn_name, &arg_vals)
+                };
+
+                if let Some(val) = computed {
+                    if let Some(existing_idx) = existing_col {
+                        if values_pred_equal(&row[existing_idx], &val) {
+                            out.push_row_slice(row);
+                        }
+                    } else {
+                        row_buf.clear();
+                        row_buf.extend_from_slice(row);
+                        row_buf.push(val);
+                        out.push_row_slice(&row_buf);
+                    }
+                }
+            }
+
+            Ok(out)
+        }
+        Some(Binding::Tuple(var_names)) => {
+            let mut target_cols: Vec<(VarId, Option<usize>)> = Vec::with_capacity(var_names.len());
+            let mut out_vars = rel.vars.clone();
+            for vname in var_names {
+                let vid = interner.get_or_intern(vname)?;
+                let existing = out_vars.iter().position(|&v| v == vid);
+                if existing.is_none() {
+                    out_vars.push(vid);
+                }
+                target_cols.push((vid, existing));
+            }
+
+            if rel.is_empty() {
+                return Ok(Relation::empty(out_vars));
+            }
+
+            let mut out = Relation::with_capacity(out_vars.clone(), rel.rows);
+            let mut arg_vals: Vec<Option<Value>> = Vec::with_capacity(resolved_args.len());
+            let mut row_buf = Vec::with_capacity(out_vars.len());
+
+            for r in 0..rel.rows {
+                let row = rel.row(r);
+                fill_row_args(row, &resolved_args, &mut arg_vals);
+                if let Some(tuple_vals) = eval_tuple_fn(fn_name, &arg_vals, var_names.len()) {
+                    row_buf.clear();
+                    row_buf.extend_from_slice(row);
+                    let mut matches_existing = true;
+                    for ((_, existing), val) in target_cols.iter().zip(tuple_vals.into_iter()) {
+                        if let Some(idx) = existing {
+                            if !values_pred_equal(&row_buf[*idx], &val) {
+                                matches_existing = false;
+                                break;
+                            }
+                        } else {
+                            row_buf.push(val);
+                        }
+                    }
+                    if matches_existing {
+                        out.push_row_slice(&row_buf);
+                    }
+                }
+            }
+
+            Ok(out)
+        }
+        Some(Binding::Relation(var_names)) => {
+            let mut target_cols: Vec<(VarId, Option<usize>)> = Vec::with_capacity(var_names.len());
+            let mut out_vars = rel.vars.clone();
+            for vname in var_names {
+                let vid = interner.get_or_intern(vname)?;
+                let existing = out_vars.iter().position(|&v| v == vid);
+                if existing.is_none() {
+                    out_vars.push(vid);
+                }
+                target_cols.push((vid, existing));
+            }
+
+            if rel.is_empty() {
+                return Ok(Relation::empty(out_vars));
+            }
+
+            let mut out = Relation::with_capacity(out_vars.clone(), rel.rows);
+            let mut arg_vals: Vec<Option<Value>> = Vec::with_capacity(resolved_args.len());
+            let mut row_buf = Vec::with_capacity(out_vars.len());
+
+            for r in 0..rel.rows {
+                let row = rel.row(r);
+                fill_row_args(row, &resolved_args, &mut arg_vals);
+                let produced_rows = eval_relation_fn(fn_name, &arg_vals, var_names.len());
+                for tuple_vals in produced_rows {
+                    row_buf.clear();
+                    row_buf.extend_from_slice(row);
+                    let mut matches_existing = true;
+                    for ((_, existing), val) in target_cols.iter().zip(tuple_vals.into_iter()) {
+                        if let Some(idx) = existing {
+                            if !values_pred_equal(&row_buf[*idx], &val) {
+                                matches_existing = false;
+                                break;
+                            }
+                        } else {
+                            row_buf.push(val);
+                        }
+                    }
+                    if matches_existing {
+                        out.push_row_slice(&row_buf);
+                    }
+                }
+            }
+
+            Ok(out)
+        }
+    }
+}
+
+#[inline]
+fn fill_row_args(row: &[Value], specs: &[ResolvedArg], out: &mut Vec<Option<Value>>) {
+    out.clear();
+    for spec in specs {
+        match spec {
+            ResolvedArg::Const(v) => out.push(Some(v.clone())),
+            ResolvedArg::Col(idx) => out.push(Some(row[*idx].clone())),
+            ResolvedArg::Unbound => out.push(None),
+        }
+    }
+}
+
+fn eval_predicate(fn_name: &str, args: &[Option<Value>]) -> bool {
+    if args.len() != 2 {
+        return false;
+    }
+    let (Some(lhs), Some(rhs)) = (&args[0], &args[1]) else {
+        return false;
+    };
+
+    match fn_name {
+        "=" | "==" => values_pred_equal(lhs, rhs),
+        "!=" | "not=" | "<>" => {
+            if let (Value::Float64(a), Value::Float64(b)) = (lhs, rhs)
+                && (a.is_nan() || b.is_nan())
+            {
+                return false;
+            }
+            !values_pred_equal(lhs, rhs)
+        }
+        "<" => compare_values_pred(lhs, rhs) == Some(Ordering::Less),
+        "<=" => matches!(
+            compare_values_pred(lhs, rhs),
+            Some(Ordering::Less | Ordering::Equal)
+        ),
+        ">" => compare_values_pred(lhs, rhs) == Some(Ordering::Greater),
+        ">=" => matches!(
+            compare_values_pred(lhs, rhs),
+            Some(Ordering::Greater | Ordering::Equal)
+        ),
+        "starts-with?" | "starts_with" => match (lhs, rhs) {
+            (Value::String(s), Value::String(pat)) | (Value::Keyword(s), Value::String(pat)) => {
+                s.starts_with(pat)
+            }
+            _ => false,
+        },
+        "ends-with?" | "ends_with" => match (lhs, rhs) {
+            (Value::String(s), Value::String(pat)) | (Value::Keyword(s), Value::String(pat)) => {
+                s.ends_with(pat)
+            }
+            _ => false,
+        },
+        "contains?" | "includes?" | "contains" => match (lhs, rhs) {
+            (Value::String(s), Value::String(pat)) | (Value::Keyword(s), Value::String(pat)) => {
+                s.contains(pat)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn eval_scalar(fn_name: &str, args: &[Option<Value>]) -> Option<Value> {
+    match fn_name {
+        "coalesce" => args.iter().flatten().next().cloned(),
+        "ground" => {
+            if args.len() == 1 {
+                args[0].clone()
+            } else {
+                None
+            }
+        }
+        "str" => {
+            let mut out = String::new();
+            for opt in args {
+                if let Some(v) = opt {
+                    out.push_str(&value_to_plain_string(v));
+                }
+            }
+            Some(Value::String(out))
+        }
+        "upper" | "upper-case" => match args.first()?.as_ref()? {
+            Value::String(s) => Some(Value::String(s.to_uppercase())),
+            Value::Keyword(k) => Some(Value::String(k.to_uppercase())),
+            _ => None,
+        },
+        "lower" | "lower-case" => match args.first()?.as_ref()? {
+            Value::String(s) => Some(Value::String(s.to_lowercase())),
+            Value::Keyword(k) => Some(Value::String(k.to_lowercase())),
+            _ => None,
+        },
+        "trim" => match args.first()?.as_ref()? {
+            Value::String(s) => Some(Value::String(s.trim().to_string())),
+            _ => None,
+        },
+        "length" => match args.first()?.as_ref()? {
+            Value::String(s) => Some(Value::Int64(s.chars().count() as i64)),
+            Value::Keyword(k) => Some(Value::Int64(k.chars().count() as i64)),
+            Value::Bytes(b) => Some(Value::Int64(b.len() as i64)),
+            _ => None,
+        },
+        "abs" => match args.first()?.as_ref()? {
+            Value::Int64(i) => i.checked_abs().map(Value::Int64),
+            Value::Ref(u) => i64::try_from(*u).ok().map(Value::Int64),
+            Value::Float64(f) => Some(Value::Float64(canonicalize_f64(f.abs()))),
+            Value::Decimal { mantissa, scale } => {
+                mantissa.checked_abs().map(|m| Value::decimal(m, *scale))
+            }
+            _ => None,
+        },
+        "-" if args.len() == 1 => match args[0].as_ref()? {
+            Value::Int64(i) => i.checked_neg().map(Value::Int64),
+            Value::Ref(u) => i64::try_from(*u)
+                .ok()
+                .and_then(i64::checked_neg)
+                .map(Value::Int64),
+            Value::Float64(f) => Some(Value::Float64(canonicalize_f64(-*f))),
+            Value::Decimal { mantissa, scale } => {
+                mantissa.checked_neg().map(|m| Value::decimal(m, *scale))
+            }
+            _ => None,
+        },
+        "+" | "-" | "*" | "/" => {
+            if args.len() < 2 {
+                return None;
+            }
+            let mut acc = args[0].clone()?;
+            for next_opt in &args[1..] {
+                let rhs = next_opt.as_ref()?;
+                acc = eval_binary_math(fn_name, &acc, rhs)?;
+            }
+            Some(acc)
+        }
+        _ => None,
+    }
+}
+
+fn coerce_ref_numeric(v: &Value) -> Value {
+    match v {
+        Value::Ref(u) => {
+            if let Ok(i) = i64::try_from(*u) {
+                Value::Int64(i)
+            } else {
+                Value::Float64(*u as f64)
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn eval_binary_math(op: &str, lhs_raw: &Value, rhs_raw: &Value) -> Option<Value> {
+    let lhs = coerce_ref_numeric(lhs_raw);
+    let rhs = coerce_ref_numeric(rhs_raw);
+
+    match (&lhs, &rhs) {
+        (Value::Int64(a), Value::Int64(b)) => match op {
+            "+" => a.checked_add(*b).map(Value::Int64),
+            "-" => a.checked_sub(*b).map(Value::Int64),
+            "*" => a.checked_mul(*b).map(Value::Int64),
+            "/" => {
+                if *b == 0 {
+                    None
+                } else {
+                    a.checked_div(*b).map(Value::Int64)
+                }
+            }
+            _ => None,
+        },
+        (Value::Float64(a), Value::Float64(b)) => eval_f64_math(op, *a, *b),
+        (Value::Int64(a), Value::Float64(b)) => eval_f64_math(op, *a as f64, *b),
+        (Value::Float64(a), Value::Int64(b)) => eval_f64_math(op, *a, *b as f64),
+        (
+            Value::Decimal {
+                mantissa: m1,
+                scale: s1,
+            },
+            Value::Decimal {
+                mantissa: m2,
+                scale: s2,
+            },
+        ) => eval_decimal_math(op, *m1, *s1, *m2, *s2),
+        (Value::Decimal { mantissa, scale }, Value::Int64(b)) => {
+            eval_decimal_math(op, *mantissa, *scale, i128::from(*b), 0)
+        }
+        (Value::Int64(a), Value::Decimal { mantissa, scale }) => {
+            eval_decimal_math(op, i128::from(*a), 0, *mantissa, *scale)
+        }
+        (Value::Decimal { mantissa, scale }, Value::Float64(b)) => {
+            eval_f64_math(op, decimal_to_f64(*mantissa, *scale), *b)
+        }
+        (Value::Float64(a), Value::Decimal { mantissa, scale }) => {
+            eval_f64_math(op, *a, decimal_to_f64(*mantissa, *scale))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn eval_f64_math(op: &str, a: f64, b: f64) -> Option<Value> {
+    match op {
+        "+" => Some(Value::Float64(canonicalize_f64(a + b))),
+        "-" => Some(Value::Float64(canonicalize_f64(a - b))),
+        "*" => Some(Value::Float64(canonicalize_f64(a * b))),
+        "/" => {
+            if b == 0.0 {
+                None
+            } else {
+                Some(Value::Float64(canonicalize_f64(a / b)))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn eval_decimal_math(op: &str, m1: i128, s1: u8, m2: i128, s2: u8) -> Option<Value> {
+    let (m1, s1) = normalize_decimal(m1, s1);
+    let (m2, s2) = normalize_decimal(m2, s2);
+
+    match op {
+        "+" | "-" => {
+            let target_s = s1.max(s2);
+            let f1 = 10_i128.checked_pow(u32::from(target_s - s1))?;
+            let f2 = 10_i128.checked_pow(u32::from(target_s - s2))?;
+            let lhs = m1.checked_mul(f1)?;
+            let rhs = m2.checked_mul(f2)?;
+            let res = if op == "+" {
+                lhs.checked_add(rhs)?
+            } else {
+                lhs.checked_sub(rhs)?
+            };
+            Some(Value::decimal(res, target_s))
+        }
+        "*" => {
+            let sum_s = s1.checked_add(s2)?;
+            if sum_s <= MAX_DECIMAL_SCALE
+                && let Some(prod) = m1.checked_mul(m2)
+            {
+                Some(Value::decimal(prod, sum_s))
+            } else {
+                eval_f64_math("*", decimal_to_f64(m1, s1), decimal_to_f64(m2, s2))
+            }
+        }
+        "/" => {
+            if m2 == 0 {
+                return None;
+            }
+            let extra_scale: u8 = 6;
+            let num_scale = s1
+                .saturating_add(s2)
+                .saturating_add(extra_scale)
+                .min(MAX_DECIMAL_SCALE);
+            let shift = num_scale.saturating_sub(s1);
+            if let Some(factor) = 10_i128.checked_pow(u32::from(shift))
+                && let Some(scaled_m1) = m1.checked_mul(factor)
+            {
+                let out_scale = num_scale.saturating_sub(s2);
+                Some(Value::decimal(scaled_m1 / m2, out_scale))
+            } else {
+                eval_f64_math("/", decimal_to_f64(m1, s1), decimal_to_f64(m2, s2))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn eval_tuple_fn(fn_name: &str, args: &[Option<Value>], arity: usize) -> Option<Vec<Value>> {
+    match fn_name {
+        "tuple" | "vector" | "ground" => {
+            if args.len() != arity {
+                return None;
+            }
+            let mut out = Vec::with_capacity(arity);
+            for a in args {
+                out.push(a.clone()?);
+            }
+            Some(out)
+        }
+        "split" => {
+            if args.len() != 2 {
+                return None;
+            }
+            let (Some(Value::String(s)), Some(Value::String(delim))) = (&args[0], &args[1]) else {
+                return None;
+            };
+            let parts: Vec<Value> = s
+                .split(delim.as_str())
+                .map(|p| Value::String(p.to_string()))
+                .collect();
+            if parts.len() == arity {
+                Some(parts)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn eval_relation_fn(fn_name: &str, args: &[Option<Value>], arity: usize) -> Vec<Vec<Value>> {
+    match fn_name {
+        "split" if arity == 1 && args.len() == 2 => {
+            let (Some(Value::String(s)), Some(Value::String(delim))) = (&args[0], &args[1]) else {
+                return Vec::new();
+            };
+            s.split(delim.as_str())
+                .map(|p| vec![Value::String(p.to_string())])
+                .collect()
+        }
+        "range" if arity == 1 && args.len() == 2 => {
+            let (Some(Value::Int64(start)), Some(Value::Int64(end))) = (&args[0], &args[1]) else {
+                return Vec::new();
+            };
+            if start >= end {
+                return Vec::new();
+            }
+            let cap = (*end - *start).min(100_000) as usize;
+            let mut rows = Vec::with_capacity(cap);
+            for v in *start..*end {
+                rows.push(vec![Value::Int64(v)]);
+                if rows.len() >= 1_000_000 {
+                    break;
+                }
+            }
+            rows
+        }
+        _ => Vec::new(),
+    }
+}
+
+// =============================================================================
+// Aggregations & Arrow RecordBatch Materialization
+// =============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggKind {
+    Count,
+    CountDistinct,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+impl AggKind {
+    pub fn parse(func: &str) -> Result<Self, MesoError> {
+        match func.to_ascii_lowercase().as_str() {
+            "count" => Ok(AggKind::Count),
+            "count-distinct" | "count_distinct" => Ok(AggKind::CountDistinct),
+            "sum" => Ok(AggKind::Sum),
+            "min" => Ok(AggKind::Min),
+            "max" => Ok(AggKind::Max),
+            "avg" => Ok(AggKind::Avg),
+            _ => Err(MesoError::PlanError(format!(
+                "Unknown aggregate function: {}",
+                func
+            ))),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum SumState {
+    Empty,
+    Int(i64),
+    Float(f64),
+    Decimal { mantissa: i128, scale: u8 },
+}
+
+#[derive(Clone, Debug)]
+pub enum AggAccumulator {
+    Count(i64),
+    CountDistinct(AHashSet<JoinScalar>),
+    Sum(SumState),
+    Min(Option<Value>),
+    Max(Option<Value>),
+    Avg { sum: f64, count: u64 },
+}
+
+impl AggAccumulator {
+    pub fn new(kind: AggKind) -> Self {
+        match kind {
+            AggKind::Count => AggAccumulator::Count(0),
+            AggKind::CountDistinct => AggAccumulator::CountDistinct(AHashSet::new()),
+            AggKind::Sum => AggAccumulator::Sum(SumState::Empty),
+            AggKind::Min => AggAccumulator::Min(None),
+            AggKind::Max => AggAccumulator::Max(None),
+            AggKind::Avg => AggAccumulator::Avg { sum: 0.0, count: 0 },
+        }
+    }
+
+    pub fn update(&mut self, val: &Value) {
+        match self {
+            AggAccumulator::Count(n) => {
+                *n += 1;
+            }
+            AggAccumulator::CountDistinct(set) => {
+                set.insert(JoinScalar::from_value(val));
+            }
+            AggAccumulator::Sum(state) => {
+                let next = match (&*state, val) {
+                    (SumState::Empty, Value::Int64(i)) => SumState::Int(*i),
+                    (SumState::Empty, Value::Ref(u)) => {
+                        if let Ok(i) = i64::try_from(*u) {
+                            SumState::Int(i)
+                        } else {
+                            SumState::Float(*u as f64)
+                        }
+                    }
+                    (SumState::Empty, Value::Float64(f)) => SumState::Float(*f),
+                    (SumState::Empty, Value::Decimal { mantissa, scale }) => {
+                        let (m, s) = normalize_decimal(*mantissa, *scale);
+                        SumState::Decimal {
+                            mantissa: m,
+                            scale: s,
+                        }
+                    }
+                    (SumState::Int(acc), Value::Int64(i)) => {
+                        if let Some(s) = acc.checked_add(*i) {
+                            SumState::Int(s)
+                        } else {
+                            SumState::Float((*acc as f64) + (*i as f64))
+                        }
+                    }
+                    (SumState::Int(acc), Value::Ref(u)) => {
+                        if let Ok(i) = i64::try_from(*u)
+                            && let Some(s) = acc.checked_add(i)
+                        {
+                            SumState::Int(s)
+                        } else {
+                            SumState::Float((*acc as f64) + (*u as f64))
+                        }
+                    }
+                    (SumState::Int(acc), Value::Float64(f)) => SumState::Float((*acc as f64) + *f),
+                    (SumState::Float(acc), Value::Int64(i)) => SumState::Float(*acc + (*i as f64)),
+                    (SumState::Float(acc), Value::Ref(u)) => SumState::Float(*acc + (*u as f64)),
+                    (SumState::Float(acc), Value::Float64(f)) => SumState::Float(*acc + *f),
+                    (
+                        SumState::Decimal {
+                            mantissa: m1,
+                            scale: s1,
+                        },
+                        Value::Decimal {
+                            mantissa: m2,
+                            scale: s2,
+                        },
+                    ) => {
+                        if let Some(Value::Decimal { mantissa, scale }) =
+                            eval_decimal_math("+", *m1, *s1, *m2, *s2)
+                        {
+                            SumState::Decimal { mantissa, scale }
+                        } else {
+                            SumState::Float(decimal_to_f64(*m1, *s1) + decimal_to_f64(*m2, *s2))
+                        }
+                    }
+                    (
+                        SumState::Decimal {
+                            mantissa: m1,
+                            scale: s1,
+                        },
+                        Value::Int64(i),
+                    ) => {
+                        if let Some(Value::Decimal { mantissa, scale }) =
+                            eval_decimal_math("+", *m1, *s1, i128::from(*i), 0)
+                        {
+                            SumState::Decimal { mantissa, scale }
+                        } else {
+                            SumState::Float(decimal_to_f64(*m1, *s1) + (*i as f64))
+                        }
+                    }
+                    (SumState::Int(acc), Value::Decimal { mantissa, scale }) => {
+                        if let Some(Value::Decimal {
+                            mantissa: m_out,
+                            scale: s_out,
+                        }) = eval_decimal_math("+", i128::from(*acc), 0, *mantissa, *scale)
+                        {
+                            SumState::Decimal {
+                                mantissa: m_out,
+                                scale: s_out,
+                            }
+                        } else {
+                            SumState::Float((*acc as f64) + decimal_to_f64(*mantissa, *scale))
+                        }
+                    }
+                    (other, _) => other.clone(),
+                };
+                *state = next;
+            }
+            AggAccumulator::Min(cur) => {
+                if let Value::Float64(f) = val
+                    && f.is_nan()
+                {
+                    return;
+                }
+                match cur {
+                    None => *cur = Some(val.clone()),
+                    Some(existing) => {
+                        if compare_values_pred(val, existing) == Some(Ordering::Less) {
+                            *cur = Some(val.clone());
+                        }
+                    }
+                }
+            }
+            AggAccumulator::Max(cur) => {
+                if let Value::Float64(f) = val
+                    && f.is_nan()
+                {
+                    return;
+                }
+                match cur {
+                    None => *cur = Some(val.clone()),
+                    Some(existing) => {
+                        if compare_values_pred(val, existing) == Some(Ordering::Greater) {
+                            *cur = Some(val.clone());
+                        }
+                    }
+                }
+            }
+            AggAccumulator::Avg { sum, count } => {
+                let numeric = match val {
+                    Value::Int64(i) => Some(*i as f64),
+                    Value::Ref(u) => Some(*u as f64),
+                    Value::Float64(f) if !f.is_nan() => Some(*f),
+                    Value::Decimal { mantissa, scale } => Some(decimal_to_f64(*mantissa, *scale)),
+                    _ => None,
+                };
+                if let Some(n) = numeric {
+                    *sum += n;
+                    *count += 1;
+                }
+            }
+        }
+    }
+
+    pub fn finalize(&self) -> Option<Value> {
+        match self {
+            AggAccumulator::Count(n) => Some(Value::Int64(*n)),
+            AggAccumulator::CountDistinct(set) => Some(Value::Int64(set.len() as i64)),
+            AggAccumulator::Sum(state) => match state {
+                SumState::Empty => None,
+                SumState::Int(i) => Some(Value::Int64(*i)),
+                SumState::Float(f) => Some(Value::Float64(canonicalize_f64(*f))),
+                SumState::Decimal { mantissa, scale } => Some(Value::decimal(*mantissa, *scale)),
+            },
+            AggAccumulator::Min(opt) | AggAccumulator::Max(opt) => opt.clone(),
+            AggAccumulator::Avg { sum, count } => {
+                if *count == 0 {
+                    None
+                } else {
+                    Some(Value::Float64(canonicalize_f64(*sum / (*count as f64))))
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn materialize_query_output(
+    find_specs: &[FindSpec],
+    rel: &Relation,
+    interner: &VarInterner,
+    view: &WorldView,
+    active_schema: &SchemaMap,
+    format: &OutputFormat,
+    as_of: Option<i64>,
+    as_of_tx: Option<u64>,
+) -> Result<Vec<RecordBatch>, MesoError> {
+    if find_specs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let has_pull = find_specs
+        .iter()
+        .any(|fs| matches!(fs, FindSpec::Pull(_, _)));
+    if has_pull && *format == OutputFormat::Tabular {
+        return Err(MesoError::InvalidQuery(
+            "Cannot return nested 'pull' data in Tabular format.".into(),
+        ));
+    }
+
+    let has_agg = find_specs
+        .iter()
+        .any(|fs| matches!(fs, FindSpec::Aggregate(_, _)));
+
+    // Validate all `:find` and `Aggregate` variables are bound in `rel` upfront
+    enum ResolvedFind<'a> {
+        Var {
+            col_name: String,
+            col_idx: usize,
+        },
+        PullVar {
+            col_name: String,
+            col_idx: usize,
+            pattern: &'a crate::ast::PullPattern,
+        },
+        PullConst {
+            col_name: String,
+            entity_id: u64,
+            pattern: &'a crate::ast::PullPattern,
+        },
+        Agg {
+            col_name: String,
+            kind: AggKind,
+            col_idx: usize,
+        },
+    }
+
+    let mut resolved_finds = Vec::with_capacity(find_specs.len());
+    for spec in find_specs {
+        match spec {
+            FindSpec::Variable(v) => {
+                let vid = interner.lookup(v).ok_or_else(|| {
+                    MesoError::PlanError(format!("Unbound variable in find: {}", v))
+                })?;
+                let ci = rel.col_index(vid).ok_or_else(|| {
+                    MesoError::PlanError(format!("Unbound variable in find: {}", v))
+                })?;
+                resolved_finds.push(ResolvedFind::Var {
+                    col_name: v.replace('?', ""),
+                    col_idx: ci,
+                });
+            }
+            FindSpec::Pull(target, pattern) => {
+                if !target.starts_with('?')
+                    && let Ok(eid) = target.parse::<u64>()
+                {
+                    resolved_finds.push(ResolvedFind::PullConst {
+                        col_name: target.clone(),
+                        entity_id: eid,
+                        pattern,
+                    });
+                } else {
+                    let vid = interner.lookup(target).ok_or_else(|| {
+                        MesoError::PlanError(format!("Unbound variable in find: {}", target))
+                    })?;
+                    let ci = rel.col_index(vid).ok_or_else(|| {
+                        MesoError::PlanError(format!("Unbound variable in find: {}", target))
+                    })?;
+                    resolved_finds.push(ResolvedFind::PullVar {
+                        col_name: target.replace('?', ""),
+                        col_idx: ci,
+                        pattern,
+                    });
+                }
+            }
+            FindSpec::Aggregate(func, v) => {
+                let kind = AggKind::parse(func)?;
+                let vid = interner.lookup(v).ok_or_else(|| {
+                    MesoError::PlanError(format!("Unbound aggregate variable: {}", v))
+                })?;
+                let ci = rel.col_index(vid).ok_or_else(|| {
+                    MesoError::PlanError(format!("Unbound aggregate variable: {}", v))
+                })?;
+                resolved_finds.push(ResolvedFind::Agg {
+                    col_name: format!("{}_{}", func, v.replace('?', "")),
+                    kind,
+                    col_idx: ci,
+                });
+            }
+        }
+    }
+
+    if !has_agg {
+        if rel.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Collect non-aggregate projection columns in order to deduplicate output tuples as a set
+        let mut key_col_indices = Vec::new();
+        for rf in &resolved_finds {
+            match rf {
+                ResolvedFind::Var { col_idx, .. } | ResolvedFind::PullVar { col_idx, .. } => {
+                    key_col_indices.push(*col_idx);
+                }
+                ResolvedFind::PullConst { .. } | ResolvedFind::Agg { .. } => {}
+            }
+        }
+
+        let mut unique_rows: Vec<usize> = Vec::with_capacity(rel.rows);
+        if key_col_indices.is_empty() {
+            unique_rows.push(0);
+        } else {
+            let mut seen: AHashSet<Vec<Value>> = AHashSet::with_capacity(rel.rows);
+            let mut key_buf = Vec::with_capacity(key_col_indices.len());
+            for r in 0..rel.rows {
+                let row = rel.row(r);
+                key_buf.clear();
+                for &ci in &key_col_indices {
+                    key_buf.push(row[ci].clone());
+                }
+                if seen.insert(key_buf.clone()) {
+                    unique_rows.push(r);
+                }
+            }
+        }
+
+        if unique_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut fields = Vec::with_capacity(resolved_finds.len());
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(resolved_finds.len());
+
+        for rf in &resolved_finds {
+            match rf {
+                ResolvedFind::Var { col_name, col_idx } => {
+                    let mut col_vals = Vec::with_capacity(unique_rows.len());
+                    for &r in &unique_rows {
+                        col_vals.push(rel.row(r)[*col_idx].clone());
+                    }
+                    let (field, arr) = values_to_arrow_column(col_name, &col_vals)?;
+                    fields.push(field);
+                    arrays.push(arr);
+                }
+                ResolvedFind::PullVar {
+                    col_name,
+                    col_idx,
+                    pattern,
+                } => {
+                    let mut e_ids = Vec::with_capacity(unique_rows.len());
+                    for &r in &unique_rows {
+                        let e_id = value_as_entity_id(&rel.row(r)[*col_idx]).unwrap_or(0);
+                        e_ids.push(e_id);
+                    }
+                    let pull_engine = PullEngine::new(view, active_schema, format, as_of, as_of_tx);
+                    let arr = pull_engine.execute_pull_sync(&e_ids, pattern)?;
+                    fields.push(Field::new(col_name, DataType::Utf8, true));
+                    arrays.push(Arc::new(arr));
+                }
+                ResolvedFind::PullConst {
+                    col_name,
+                    entity_id,
+                    pattern,
+                } => {
+                    let e_ids = vec![*entity_id; unique_rows.len()];
+                    let pull_engine = PullEngine::new(view, active_schema, format, as_of, as_of_tx);
+                    let arr = pull_engine.execute_pull_sync(&e_ids, pattern)?;
+                    fields.push(Field::new(col_name, DataType::Utf8, true));
+                    arrays.push(Arc::new(arr));
+                }
+                ResolvedFind::Agg { .. } => unreachable!(),
+            }
+        }
+
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(schema, arrays).map_err(MesoError::Arrow)?;
+        return Ok(vec![batch]);
+    }
+
+    // --- Aggregation Path ---
+    let dedup_rel = rel.deduplicate();
+
+    let mut group_col_indices: Vec<usize> = Vec::new();
+    let mut agg_specs: Vec<(AggKind, usize)> = Vec::new();
+
+    for rf in &resolved_finds {
+        match rf {
+            ResolvedFind::Var { col_idx, .. } | ResolvedFind::PullVar { col_idx, .. } => {
+                group_col_indices.push(*col_idx);
+            }
+            ResolvedFind::PullConst { .. } => {}
+            ResolvedFind::Agg { kind, col_idx, .. } => {
+                agg_specs.push((*kind, *col_idx));
+            }
+        }
+    }
+
+    let has_grouping = resolved_finds.iter().any(|rf| {
+        matches!(
+            rf,
+            ResolvedFind::Var { .. }
+                | ResolvedFind::PullVar { .. }
+                | ResolvedFind::PullConst { .. }
+        )
+    });
+
+    if dedup_rel.is_empty() {
+        if has_grouping {
+            return Ok(Vec::new());
+        }
+        let all_counts = agg_specs
+            .iter()
+            .all(|(k, _)| matches!(k, AggKind::Count | AggKind::CountDistinct));
+        if !all_counts {
+            return Ok(Vec::new());
+        }
+
+        let mut fields = Vec::with_capacity(resolved_finds.len());
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(resolved_finds.len());
+        for rf in &resolved_finds {
+            if let ResolvedFind::Agg { col_name, .. } = rf {
+                fields.push(Field::new(col_name, DataType::Int64, true));
+                arrays.push(Arc::new(Int64Array::from(vec![0i64])));
+            }
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(schema, arrays).map_err(MesoError::Arrow)?;
+        return Ok(vec![batch]);
+    }
+
+    let mut groups: AHashMap<Vec<Value>, Vec<AggAccumulator>> = AHashMap::new();
+    let mut group_order: Vec<Vec<Value>> = Vec::new();
+    let mut key_buf = Vec::with_capacity(group_col_indices.len());
+
+    for r in 0..dedup_rel.rows {
+        let row = dedup_rel.row(r);
+        key_buf.clear();
+        for &ci in &group_col_indices {
+            key_buf.push(row[ci].clone());
+        }
+
+        let accs = if let Some(existing) = groups.get_mut(&key_buf) {
+            existing
+        } else {
+            let init_accs: Vec<AggAccumulator> = agg_specs
+                .iter()
+                .map(|(k, _)| AggAccumulator::new(*k))
+                .collect();
+            group_order.push(key_buf.clone());
+            groups.entry(key_buf.clone()).or_insert(init_accs)
+        };
+
+        for (acc, &(_, val_ci)) in accs.iter_mut().zip(agg_specs.iter()) {
+            acc.update(&row[val_ci]);
+        }
+    }
+
+    // Filter out groups whose finalized aggregates produced `None` (e.g., sum/avg over non-numeric)
+    let mut valid_groups: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(group_order.len());
+    for gkey in group_order {
+        if let Some(accs) = groups.remove(&gkey) {
+            let mut finalized = Vec::with_capacity(accs.len());
+            let mut all_present = true;
+            for acc in &accs {
+                if let Some(v) = acc.finalize() {
+                    finalized.push(v);
+                } else {
+                    all_present = false;
+                    break;
+                }
+            }
+            if all_present {
+                valid_groups.push((gkey, finalized));
+            }
+        }
+    }
+
+    if valid_groups.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let num_out_rows = valid_groups.len();
+    let mut fields = Vec::with_capacity(resolved_finds.len());
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(resolved_finds.len());
+
+    let mut grp_cursor = 0usize;
+    let mut agg_cursor = 0usize;
+
+    for rf in &resolved_finds {
+        match rf {
+            ResolvedFind::Var { col_name, .. } => {
+                let mut col_vals = Vec::with_capacity(num_out_rows);
+                for (gkey, _) in &valid_groups {
+                    col_vals.push(gkey[grp_cursor].clone());
+                }
+                grp_cursor += 1;
+                let (field, arr) = values_to_arrow_column(col_name, &col_vals)?;
+                fields.push(field);
+                arrays.push(arr);
+            }
+            ResolvedFind::PullVar {
+                col_name, pattern, ..
+            } => {
+                let mut e_ids = Vec::with_capacity(num_out_rows);
+                for (gkey, _) in &valid_groups {
+                    e_ids.push(value_as_entity_id(&gkey[grp_cursor]).unwrap_or(0));
+                }
+                grp_cursor += 1;
+                let pull_engine = PullEngine::new(view, active_schema, format, as_of, as_of_tx);
+                let arr = pull_engine.execute_pull_sync(&e_ids, pattern)?;
+                fields.push(Field::new(col_name, DataType::Utf8, true));
+                arrays.push(Arc::new(arr));
+            }
+            ResolvedFind::PullConst {
+                col_name,
+                entity_id,
+                pattern,
+            } => {
+                let e_ids = vec![*entity_id; num_out_rows];
+                let pull_engine = PullEngine::new(view, active_schema, format, as_of, as_of_tx);
+                let arr = pull_engine.execute_pull_sync(&e_ids, pattern)?;
+                fields.push(Field::new(col_name, DataType::Utf8, true));
+                arrays.push(Arc::new(arr));
+            }
+            ResolvedFind::Agg { col_name, kind, .. } => {
+                let mut col_vals = Vec::with_capacity(num_out_rows);
+                for (_, aggs) in &valid_groups {
+                    col_vals.push(aggs[agg_cursor].clone());
+                }
+                agg_cursor += 1;
+
+                // Ensure mixed Int64/Float64 across groups in `sum` coerces to Float64
+                if *kind == AggKind::Sum
+                    && col_vals.iter().any(|v| matches!(v, Value::Float64(_)))
+                    && col_vals
+                        .iter()
+                        .all(|v| matches!(v, Value::Float64(_) | Value::Int64(_)))
+                {
+                    let floats: Vec<f64> = col_vals
+                        .iter()
+                        .map(|v| match v {
+                            Value::Float64(f) => *f,
+                            Value::Int64(i) => *i as f64,
+                            _ => 0.0,
+                        })
+                        .collect();
+                    fields.push(Field::new(col_name, DataType::Float64, true));
+                    arrays.push(Arc::new(Float64Array::from(floats)));
+                } else {
+                    let (field, arr) = values_to_arrow_column(col_name, &col_vals)?;
+                    fields.push(field);
+                    arrays.push(arr);
+                }
+            }
+        }
+    }
+
+    let schema = Arc::new(Schema::new(fields));
+    let batch = RecordBatch::try_new(schema, arrays).map_err(MesoError::Arrow)?;
+    Ok(vec![batch])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColKind {
+    Bool,
+    Int64,
+    Float64,
+    Utf8,
+    RefU64,
+    Timestamp,
+    Uuid,
+    Decimal,
+    Bytes,
+}
+
+impl ColKind {
+    #[inline]
+    fn of(v: &Value) -> Self {
+        match v {
+            Value::Boolean(_) => ColKind::Bool,
+            Value::Int64(_) => ColKind::Int64,
+            Value::Float64(_) => ColKind::Float64,
+            Value::String(_) | Value::Keyword(_) => ColKind::Utf8,
+            Value::Ref(_) => ColKind::RefU64,
+            Value::Timestamp(_) => ColKind::Timestamp,
+            Value::Uuid(_) => ColKind::Uuid,
+            Value::Decimal { .. } => ColKind::Decimal,
+            Value::Bytes(_) => ColKind::Bytes,
+        }
+    }
+}
+
+/// Converts a slice of `Value`s into an Arrow `(Field, ArrayRef)`:
+/// - Homogeneous columns map to their exact native Arrow type.
+/// - Heterogeneous columns coerce cleanly to `DataType::Utf8` (`StringArray`).
+pub fn values_to_arrow_column(name: &str, vals: &[Value]) -> Result<(Field, ArrayRef), MesoError> {
+    let Some(first) = vals.first() else {
+        return Ok((
+            Field::new(name, DataType::Utf8, true),
+            Arc::new(StringArray::from(Vec::<String>::new())),
+        ));
+    };
+
+    let first_kind = ColKind::of(first);
+    let homogeneous = vals.iter().all(|v| ColKind::of(v) == first_kind);
+
+    if !homogeneous {
+        let strs: Vec<String> = vals.iter().map(value_to_plain_string).collect();
+        return Ok((
+            Field::new(name, DataType::Utf8, true),
+            Arc::new(StringArray::from(strs)),
+        ));
+    }
+
+    match first_kind {
+        ColKind::Bool => {
+            let mut out = Vec::with_capacity(vals.len());
+            for v in vals {
+                if let Value::Boolean(b) = v {
+                    out.push(*b);
+                }
+            }
+            Ok((
+                Field::new(name, DataType::Boolean, true),
+                Arc::new(BooleanArray::from(out)),
+            ))
+        }
+        ColKind::Int64 => {
+            let mut out = Vec::with_capacity(vals.len());
+            for v in vals {
+                if let Value::Int64(i) = v {
+                    out.push(*i);
+                }
+            }
+            Ok((
+                Field::new(name, DataType::Int64, true),
+                Arc::new(Int64Array::from(out)),
+            ))
+        }
+        ColKind::Float64 => {
+            let mut out = Vec::with_capacity(vals.len());
+            for v in vals {
+                if let Value::Float64(f) = v {
+                    out.push(canonicalize_f64(*f));
+                }
+            }
+            Ok((
+                Field::new(name, DataType::Float64, true),
+                Arc::new(Float64Array::from(out)),
+            ))
+        }
+        ColKind::Utf8 => {
+            let mut out = Vec::with_capacity(vals.len());
+            for v in vals {
+                match v {
+                    Value::String(s) => out.push(s.as_str()),
+                    Value::Keyword(k) => out.push(k.as_str()),
+                    _ => {}
+                }
+            }
+            Ok((
+                Field::new(name, DataType::Utf8, true),
+                Arc::new(StringArray::from(out)),
+            ))
+        }
+        ColKind::RefU64 => {
+            let mut out = Vec::with_capacity(vals.len());
+            for v in vals {
+                if let Value::Ref(r) = v {
+                    out.push(*r);
+                }
+            }
+            Ok((
+                Field::new(name, DataType::UInt64, true),
+                Arc::new(UInt64Array::from(out)),
+            ))
+        }
+        ColKind::Timestamp => {
+            let mut out = Vec::with_capacity(vals.len());
+            for v in vals {
+                if let Value::Timestamp(t) = v {
+                    out.push(*t);
+                }
+            }
+            Ok((
+                Field::new(name, DataType::Timestamp(TimeUnit::Microsecond, None), true),
+                Arc::new(TimestampMicrosecondArray::from(out)),
+            ))
+        }
+        ColKind::Uuid => {
+            let mut builder = FixedSizeBinaryBuilder::with_capacity(vals.len(), 16);
+            for v in vals {
+                if let Value::Uuid(u) = v {
+                    builder.append_value(u).map_err(MesoError::Arrow)?;
+                }
+            }
+            let arr: FixedSizeBinaryArray = builder.finish();
+            Ok((
+                Field::new(name, DataType::FixedSizeBinary(16), true),
+                Arc::new(arr),
+            ))
+        }
+        ColKind::Decimal => {
+            let mut builder = FixedSizeBinaryBuilder::with_capacity(vals.len(), 17);
+            for v in vals {
+                if let Value::Decimal { mantissa, scale } = v {
+                    let encoded = encode_decimal_bytes(*mantissa, *scale);
+                    builder.append_value(encoded).map_err(MesoError::Arrow)?;
+                }
+            }
+            let arr: FixedSizeBinaryArray = builder.finish();
+            Ok((
+                Field::new(name, DataType::FixedSizeBinary(17), true),
+                Arc::new(arr),
+            ))
+        }
+        ColKind::Bytes => {
+            let mut slices = Vec::with_capacity(vals.len());
+            for v in vals {
+                if let Value::Bytes(b) = v {
+                    slices.push(b.as_slice());
+                }
+            }
+            Ok((
+                Field::new(name, DataType::Binary, true),
+                Arc::new(BinaryArray::from_vec(slices)),
+            ))
+        }
+    }
+}

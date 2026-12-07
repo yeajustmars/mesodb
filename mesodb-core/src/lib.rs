@@ -8,6 +8,7 @@ pub mod datom;
 pub mod db;
 pub mod edn;
 pub mod error;
+pub mod executor;
 pub mod formatter;
 pub mod index;
 pub mod lock;

@@ -1,899 +1,365 @@
 // mesodb-core/src/planner.rs
 
-use arrow::{
-    array::{Array as ArrowArray, UInt64Array as ArrowUInt64Array},
-    datatypes::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema},
-    record_batch::RecordBatch,
+use ahash::{AHashMap, AHashSet};
+use arrow::{array::ArrayRef, datatypes::Schema, record_batch::RecordBatch};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
-use datafusion::{datasource::memory::MemTable as DataFusionMemTable, prelude::*};
-use std::{collections::HashMap, sync::Arc, time::SystemTime};
 
 use crate::{
-    ast::{Binding, FindSpec, Query, RuleDef, RuleSet, Term, WhereClause},
-    bitmap,
-    db::{OutputFormat, WorldView},
+    ast::{FindSpec, InSpec, Query, RuleDef, RuleSet, Term, WhereClause},
+    bitmap::hash_value,
+    db::{OutputFormat, QueryInput, WorldView},
     error::MesoError,
-    pull::PullEngine,
-    schema::ValueType,
-    types::Value,
-    udf,
+    executor::{
+        AggAccumulator, AggKind, Relation, VarId, VarInterner, anti_join, compare_values_pred,
+        eval_function_clause, hash_join, materialize_query_output, union_relations_dedup,
+        value_as_entity_id, values_join_equal, values_to_arrow_column,
+    },
+    page::{AevtKey, EavtKey, encode_value_sort_key},
+    schema::{Attribute, Cardinality, SchemaMap, ValueType},
+    temporal::{self, ScanFilter},
+    types::{AttributeId, EntityId, Value, canonicalize_f64},
 };
 
-type PlanPartFroms = Vec<String>;
-type PlanPartWheres = Vec<String>;
-type PlanPartVars = HashMap<String, String>;
-type PlanParts = (PlanPartFroms, PlanPartWheres, PlanPartVars);
+pub const MAX_RULE_ITERATIONS: usize = 10_000;
+const INDEX_PROBE_ROW_THRESHOLD: usize = 4_096;
+
+#[derive(Clone)]
+struct CompiledRuleTable {
+    arity: usize,
+    rows: Vec<Vec<Value>>,
+}
+
+impl CompiledRuleTable {
+    fn to_relation(
+        &self,
+        vars: &[VarId],
+        col_map: &[usize],
+        row_filter: &[(usize, Value)],
+    ) -> Relation {
+        let mut out = Relation::with_capacity(vars.to_vec(), self.rows.len());
+        let mut buf = Vec::with_capacity(vars.len());
+
+        'row_loop: for tuple in &self.rows {
+            for &(col_i, ref expected) in row_filter {
+                if !values_join_equal(&tuple[col_i], expected) {
+                    continue 'row_loop;
+                }
+            }
+            // Check repeated variables inside the same RuleExpr (e.g. `(same ?x ?x)`)
+            buf.clear();
+            for &ci in col_map {
+                buf.push(tuple[ci].clone());
+            }
+            out.push_row_slice(&buf);
+        }
+        out
+    }
+}
+
+type RuleStore = AHashMap<String, CompiledRuleTable>;
+
+#[derive(Clone, Debug)]
+struct RangeBound {
+    op: &'static str, // ">", ">=", "<", "<="
+    val: Value,
+}
 
 pub struct QueryPlanner<'a> {
-    ctx: &'a SessionContext,
-    view: &'a WorldView,
-    table_name: &'a str,
-    format: OutputFormat,
-    as_of: Option<i64>,
-    ruleset: Option<RuleSet>,
-    inputs: &'a [crate::db::QueryInput],
+    pub view: &'a WorldView,
+    pub format: OutputFormat,
+    pub as_of: Option<i64>,
+    pub as_of_tx: Option<u64>,
+    pub history: bool,
+    pub ruleset: Option<RuleSet>,
+    pub inputs: &'a [QueryInput],
 }
 
 impl<'a> QueryPlanner<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        ctx: &'a SessionContext,
         view: &'a WorldView,
-        table_name: &'a str,
         format: OutputFormat,
         as_of: Option<i64>,
+        as_of_tx: Option<u64>,
+        history: bool,
         ruleset: Option<RuleSet>,
-        inputs: &'a [crate::db::QueryInput],
+        inputs: &'a [QueryInput],
     ) -> Self {
         Self {
-            ctx,
             view,
-            table_name,
             format,
             as_of,
+            as_of_tx,
+            history,
             ruleset,
             inputs,
         }
     }
 
-    fn build_logical_plan(
-        &self,
-        clauses: &[WhereClause],
-        initial_vars: PlanPartVars,
-    ) -> Result<PlanParts, MesoError> {
-        let target_tx = if let Some(t) = self.as_of {
-            self.view.timeline.tx_for_timestamp(t)
+    pub async fn execute(&self, query: &Query) -> Result<Vec<RecordBatch>, MesoError> {
+        self.execute_sync(query)
+    }
+
+    pub fn execute_sync(&self, query: &Query) -> Result<Vec<RecordBatch>, MesoError> {
+        let active_schema = self.resolve_active_schema();
+        let use_now_indexes = !self.history
+            && self.as_of.is_none()
+            && self.as_of_tx.is_none()
+            && !query_uses_tx_or_op(query, self.ruleset.as_ref());
+
+        let many_attrs: AHashSet<AttributeId> = if use_now_indexes {
+            AHashSet::new()
         } else {
-            self.view.timeline.latest_tx()
+            self.view.schema.many_attribute_ids().into_iter().collect()
         };
-        let active_schema = self.view.timeline.get_schema_at(target_tx);
 
-        let mut from_tables = Vec::new();
-        let mut where_conditions = Vec::new();
-        let mut var_to_column = initial_vars;
-        let mut alias_counter = 0;
-
-        let prefix = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-
-        for clause in clauses {
-            match clause {
-                WhereClause::DataPattern { e, a, v, tx, op } => {
-                    let alias = format!("t{}_{}", prefix, alias_counter);
-                    from_tables.push(format!("{} AS {}", self.table_name, alias));
-                    alias_counter += 1;
-
-                    if self.format != OutputFormat::Edn {
-                        where_conditions.push(format!("{}.next_from IS NULL", alias));
-                    }
-
-                    match e {
-                        Term::Variable(var_name) => {
-                            let col_ref = format!("{}.e", alias);
-                            if let Some(existing_col) = var_to_column.get(var_name) {
-                                where_conditions.push(format!("{} = {}", existing_col, col_ref));
-                            } else {
-                                var_to_column.insert(var_name.clone(), col_ref);
-                            }
-                        }
-                        Term::Integer(id) => {
-                            // Treat literals as pseudo-variables to enforce DataFusion HashJoins
-                            let col_ref = format!("{}.e", alias);
-                            let lit_key = format!("__lit_e_{}", id);
-                            if let Some(existing_col) = var_to_column.get(&lit_key) {
-                                where_conditions.push(format!("{} = {}", existing_col, col_ref));
-                            } else {
-                                var_to_column.insert(lit_key, col_ref.clone());
-                            }
-                            where_conditions.push(format!("{} = {}", col_ref, id));
-                        }
-                        _ => {}
-                    }
-
-                    let mut current_attr = None;
-                    match a {
-                        Term::Keyword(kw) => {
-                            let attr_id = active_schema.get_id(kw).ok_or_else(|| {
-                                MesoError::PlanError(format!("Unknown attribute: {}", kw))
-                            })?;
-                            current_attr = active_schema.get_by_id(attr_id);
-                            where_conditions.push(format!("{}.a = {}", alias, attr_id));
-                        }
-                        Term::Variable(var_name) => {
-                            let col_ref = format!("{}.a", alias);
-                            if let Some(existing_col) = var_to_column.get(var_name) {
-                                where_conditions.push(format!("{} = {}", existing_col, col_ref));
-                            } else {
-                                var_to_column.insert(var_name.clone(), col_ref);
-                            }
-                        }
-                        _ => {}
-                    }
-
-                    match v {
-                        Term::Variable(var_name) => {
-                            let col_ref = if let Some(attr) = current_attr {
-                                let col_type = match attr.value_type {
-                                    ValueType::Boolean => "v_bool",
-                                    ValueType::Int64 => "v_int",
-                                    ValueType::Float64 => "v_float",
-                                    ValueType::String => "v_str",
-                                    ValueType::Ref => "v_ref",
-                                    ValueType::Timestamp => "v_time",
-                                    ValueType::Uuid => "v_uuid",
-                                    ValueType::Keyword => "v_kw",
-                                    ValueType::Decimal => "v_dec",
-                                    ValueType::Bytes => "v_bytes",
-                                };
-                                format!("{}.{}", alias, col_type)
-                            } else {
-                                format!(
-                                    "COALESCE({a}.v_str, CAST({a}.v_int AS VARCHAR), CAST({a}.v_float AS VARCHAR), CAST({a}.v_bool AS VARCHAR), CAST({a}.v_ref AS VARCHAR), CAST({a}.v_time AS VARCHAR), format_uuid({a}.v_uuid))",
-                                    a = alias
-                                )
-                            };
-
-                            if let Some(existing_col) = var_to_column.get(var_name) {
-                                where_conditions.push(format!("{} = {}", existing_col, col_ref));
-                            } else {
-                                var_to_column.insert(var_name.clone(), col_ref);
-                            }
-                        }
-                        Term::String(s) => {
-                            let escaped = s.replace('\'', "''");
-                            where_conditions.push(format!("{}.v_str = '{}'", alias, escaped));
-                        }
-                        Term::Integer(i) => {
-                            where_conditions.push(format!("{}.v_int = {}", alias, i));
-                        }
-                        Term::Boolean(b) => {
-                            where_conditions.push(format!("{}.v_bool = {}", alias, b));
-                        }
-                        Term::Float(f) => {
-                            where_conditions.push(format!("{}.v_float = {}", alias, f));
-                        }
-                        _ => {}
-                    }
-
-                    // --- PHASE 3: VECTORIZED BITMAP PUSHDOWN ---
-                    // Dynamically map literal value terms into their underlying struct representation
-                    let val_literal = match v {
-                        Term::String(s) => Some(Value::String(s.clone())),
-                        Term::Integer(i) => Some(Value::Int64(*i)),
-                        Term::Boolean(b) => Some(Value::Boolean(*b)),
-                        Term::Float(f) => Some(Value::Float64(*f)),
-                        _ => None,
-                    };
-
-                    if let (Term::Keyword(kw), Some(lit)) = (a, val_literal)
-                        && let Some(a_id) = self.view.schema.get_id(kw)
-                        && let Ok(Some(treemap)) = self.view.bitmap_index.get(a_id, &lit)
-                    {
-                        let udf_name =
-                            format!("in_bitmap_{}_{:032x}", a_id, bitmap::hash_value(&lit));
-                        let dirty_for_attr = Arc::new(
-                            self.view
-                                .dirty_entities
-                                .get(&a_id)
-                                .cloned()
-                                .unwrap_or_default(),
-                        );
-
-                        let udf = datafusion::logical_expr::ScalarUDF::from(udf::InBitmapUDF::new(
-                            treemap,
-                            udf_name.clone(),
-                            dirty_for_attr,
-                        ));
-                        self.ctx.register_udf(udf);
-
-                        where_conditions.push(format!("{}({}.e)", udf_name, alias));
-                    }
-
-                    if let Some(tx_term) = tx {
-                        match tx_term {
-                            Term::Variable(var_name) => {
-                                let col_ref = format!("{}.t", alias);
-                                if let Some(existing_col) = var_to_column.get(var_name.as_str()) {
-                                    where_conditions
-                                        .push(format!("{} = {}", existing_col, col_ref));
-                                } else {
-                                    var_to_column.insert(var_name.clone(), col_ref);
-                                }
-                            }
-                            Term::Integer(id) => {
-                                where_conditions.push(format!("{}.t = {}", alias, id))
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(op_term) = op {
-                        match op_term {
-                            Term::Variable(var_name) => {
-                                let col_ref = format!("{}.op", alias);
-                                if let Some(existing_col) = var_to_column.get(var_name.as_str()) {
-                                    where_conditions
-                                        .push(format!("{} = {}", existing_col, col_ref));
-                                } else {
-                                    var_to_column.insert(var_name.clone(), col_ref);
-                                }
-                            }
-                            Term::Boolean(b) => {
-                                where_conditions.push(format!("{}.op = {}", alias, b));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                WhereClause::RuleExpr { rule_name, args } => {
-                    let alias = format!("t{}_{}", prefix, alias_counter);
-                    from_tables.insert(0, format!("{} AS {}", rule_name, alias));
-                    alias_counter += 1;
-
-                    for (i, arg) in args.iter().enumerate() {
-                        match arg {
-                            Term::Variable(var_name) => {
-                                let col_ref = format!("{}.col{}", alias, i);
-                                if let Some(existing_col) = var_to_column.get(var_name) {
-                                    where_conditions
-                                        .push(format!("{} = {}", existing_col, col_ref));
-                                } else {
-                                    var_to_column.insert(var_name.clone(), col_ref);
-                                }
-                            }
-                            Term::Integer(val) => {
-                                where_conditions.push(format!("{}.col{} = {}", alias, i, val))
-                            }
-                            Term::String(val) => {
-                                let escaped = val.replace('\'', "''");
-                                where_conditions
-                                    .push(format!("{}.col{} = '{}'", alias, i, escaped));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                WhereClause::Function {
-                    fn_name,
-                    args,
-                    binding,
-                } => {
-                    let sql_args: Vec<String> = args
-                        .iter()
-                        .map(|arg| match arg {
-                            Term::Variable(v) => var_to_column
-                                .get(v)
-                                .cloned()
-                                .unwrap_or_else(|| "NULL".into()),
-                            Term::Integer(i) => i.to_string(),
-                            Term::Float(f) => f.to_string(),
-                            Term::String(s) => format!("'{}'", s.replace('\'', "''")),
-                            Term::Boolean(b) => b.to_string(),
-                            _ => "NULL".into(),
-                        })
-                        .collect();
-
-                    let sql_expr = match fn_name.as_str() {
-                        "+" | "-" | "*" | "/" => {
-                            if sql_args.len() == 2 {
-                                format!("({} {} {})", sql_args[0], fn_name, sql_args[1])
-                            } else {
-                                "NULL".into()
-                            }
-                        }
-                        "str" => format!("CONCAT({})", sql_args.join(", ")),
-                        "<" | ">" | "<=" | ">=" | "=" | "!=" => {
-                            if sql_args.len() == 2 {
-                                format!("{} {} {}", sql_args[0], fn_name, sql_args[1])
-                            } else {
-                                "FALSE".into()
-                            }
-                        }
-                        _ => format!("{}({})", fn_name.to_uppercase(), sql_args.join(", ")),
-                    };
-
-                    if let Some(b) = binding {
-                        if let Binding::Scalar(var_name) = b {
-                            var_to_column.insert(var_name.clone(), sql_expr);
-                        }
-                    } else {
-                        where_conditions.push(sql_expr);
-                    }
-                }
-                WhereClause::Or {
-                    join_vars,
-                    clauses: or_clauses,
-                } => {
-                    if or_clauses.is_empty() {
-                        continue;
-                    }
-
-                    let alias = format!("or_{}_{}", prefix, alias_counter);
-                    alias_counter += 1;
-
-                    let mut union_branches = Vec::new();
-                    let mut projected_vars: Vec<String> = join_vars.clone().unwrap_or_default();
-
-                    for (idx, clause) in or_clauses.iter().enumerate() {
-                        let (sub_froms, sub_wheres, sub_vars) =
-                            self.build_logical_plan(std::slice::from_ref(clause), HashMap::new())?;
-
-                        if join_vars.is_none() && idx == 0 {
-                            for k in sub_vars.keys() {
-                                if !k.starts_with("__lit") {
-                                    projected_vars.push(k.clone());
-                                }
-                            }
-                        }
-
-                        let mut selects = Vec::new();
-                        for var in &projected_vars {
-                            if let Some(col) = sub_vars.get(var) {
-                                selects.push(format!("{} AS \"{}\"", col, var));
-                            } else if join_vars.is_some() {
-                                return Err(MesoError::PlanError(format!(
-                                    "or-join variable {} is unbound in branch {}",
-                                    var, idx
-                                )));
-                            } else {
-                                selects.push(format!("NULL AS \"{}\"", var));
-                            }
-                        }
-
-                        let mut sub_sql = format!(
-                            "SELECT {} FROM {}",
-                            selects.join(", "),
-                            sub_froms.join(", ")
-                        );
-                        if !sub_wheres.is_empty() {
-                            sub_sql.push_str(" WHERE ");
-                            sub_sql.push_str(&sub_wheres.join(" AND "));
-                        }
-                        union_branches.push(sub_sql);
-                    }
-
-                    // Use standard UNION (Distinct) to prevent exponential graph explosions
-                    // from multi-matching entities across branches.
-                    from_tables.push(format!("({}) AS {}", union_branches.join(" UNION "), alias));
-
-                    for var in projected_vars {
-                        let outer_col_ref = format!("{}.\"{}\"", alias, var);
-                        if let Some(existing_col) = var_to_column.get(&var) {
-                            where_conditions.push(format!("{} = {}", existing_col, outer_col_ref));
-                        } else {
-                            var_to_column.insert(var.clone(), outer_col_ref);
-                        }
-                    }
-                }
-                WhereClause::Not {
-                    join_vars,
-                    clauses: not_clauses,
-                } => {
-                    let (sub_froms, sub_wheres, sub_vars) =
-                        self.build_logical_plan(not_clauses, HashMap::new())?;
-
-                    let mut correlation_links = Vec::new();
-                    if let Some(jvars) = join_vars {
-                        for var in jvars {
-                            let outer_col = var_to_column.get(var).ok_or_else(|| {
-                                MesoError::PlanError(format!(
-                                    "not-join variable {} is unbound in outer query",
-                                    var
-                                ))
-                            })?;
-                            let inner_col = sub_vars.get(var).ok_or_else(|| {
-                                MesoError::PlanError(format!(
-                                    "not-join variable {} is unbound in not-join body",
-                                    var
-                                ))
-                            })?;
-                            correlation_links.push(format!("{} = {}", outer_col, inner_col));
-                        }
-                    } else {
-                        for (var, outer_col) in &var_to_column {
-                            if let Some(inner_col) = sub_vars.get(var) {
-                                correlation_links.push(format!("{} = {}", outer_col, inner_col));
-                            }
-                        }
-                    }
-
-                    let mut sub_sql = format!("SELECT 1 FROM {}", sub_froms.join(", "));
-                    let mut all_sub_wheres = sub_wheres;
-                    all_sub_wheres.extend(correlation_links);
-
-                    if !all_sub_wheres.is_empty() {
-                        sub_sql.push_str(" WHERE ");
-                        sub_sql.push_str(&all_sub_wheres.join(" AND "));
-                    }
-                    where_conditions.push(format!("NOT EXISTS ({})", sub_sql));
-                }
-            }
-        }
-        Ok((from_tables, where_conditions, var_to_column))
-    }
-
-    pub async fn plan(&self, query: &Query) -> Result<DataFrame, MesoError> {
-        self.ctx
-            .register_udf(datafusion::logical_expr::ScalarUDF::from(
-                udf::FormatUuidUDF::new(),
-            ));
-
-        let mut has_pull = false;
-        let mut select_vars = Vec::new();
-        let mut aggregate_vars = Vec::new();
-
-        for find_spec in &query.find {
-            match find_spec {
-                FindSpec::Variable(v) => select_vars.push(v.clone()),
-                FindSpec::Pull(v, _) => {
-                    has_pull = true;
-                    select_vars.push(v.clone());
-                }
-                FindSpec::Aggregate(func, v) => aggregate_vars.push((func.clone(), v.clone())),
-            }
+        // Check single-DataPattern ungrouped aggregate register fast-path first
+        if use_now_indexes
+            && query.in_vars.is_none()
+            && self.inputs.is_empty()
+            && self.ruleset.is_none()
+            && let Some(batches) = self.try_aggregate_scan_fast_path(query, &active_schema)?
+        {
+            return Ok(batches);
         }
 
-        if has_pull && self.format == OutputFormat::Tabular {
-            return Err(MesoError::InvalidQuery(
-                "Cannot return nested 'pull' data in Tabular format.".into(),
-            ));
-        }
+        let mut interner = VarInterner::new();
+        let init_rel = self.bind_in_clause(query, &mut interner)?;
 
-        let mut cte_blocks = Vec::new();
-        if let Some(rs) = &self.ruleset {
-            let mut rules_by_name: HashMap<String, Vec<&RuleDef>> = HashMap::new();
-            for rule in &rs.rules {
-                rules_by_name
-                    .entry(rule.head.name.clone())
-                    .or_default()
-                    .push(rule);
-            }
-
-            for (name, mut defs) in rules_by_name {
-                defs.sort_by_key(|def| {
-                    def.body
-                        .iter()
-                        .any(|clause| matches!(clause, WhereClause::RuleExpr { .. }))
-                        as u8
-                });
-
-                let mut union_selects = Vec::new();
-                let mut col_count = 0;
-                for def in defs {
-                    col_count = def.head.args.len();
-                    let (froms, wheres, var_map) =
-                        self.build_logical_plan(&def.body, HashMap::new())?;
-                    let mut selects = Vec::new();
-
-                    for (i, arg) in def.head.args.iter().enumerate() {
-                        if let Some(col_ref) = var_map.get(arg) {
-                            selects.push(format!("{} AS col{}", col_ref, i));
-                        } else {
-                            return Err(MesoError::PlanError(format!(
-                                "Unbound variable {} in rule {}",
-                                arg, name
-                            )));
-                        }
-                    }
-
-                    let mut sql =
-                        format!("SELECT {} FROM {}", selects.join(", "), froms.join(", "));
-                    if !wheres.is_empty() {
-                        sql.push_str(" WHERE ");
-                        sql.push_str(&wheres.join(" AND "));
-                    }
-                    union_selects.push(sql);
-                }
-                let cols: Vec<String> = (0..col_count).map(|i| format!("col{}", i)).collect();
-                cte_blocks.push(format!(
-                    "{}({}) AS (\n{}\n)",
-                    name,
-                    cols.join(", "),
-                    union_selects.join("\nUNION ALL\n")
-                ));
-            }
-        }
-
-        let (mut from_tables, mut where_conditions, in_var_map) = self.bind_in_clause(query)?;
-        let (clause_froms, clause_wheres, var_to_column) =
-            self.build_logical_plan(&query.where_clauses, in_var_map)?;
-        from_tables.extend(clause_froms);
-        where_conditions.extend(clause_wheres);
-
-        let mut select_clauses = Vec::new();
-        let mut group_by_clauses = Vec::new();
-
-        for var in &select_vars {
-            if let Some(col_ref) = var_to_column.get(var) {
-                let clean_var = var.replace("?", "");
-                select_clauses.push(format!("{} AS \"{}\"", col_ref, clean_var));
-                group_by_clauses.push(col_ref.clone());
-            } else {
-                return Err(MesoError::PlanError(format!(
-                    "Unbound variable in find: {}",
-                    var
-                )));
-            }
-        }
-
-        for (func, var) in &aggregate_vars {
-            if let Some(col_ref) = var_to_column.get(var) {
-                let clean_var = format!("{}_{}", func, var.replace("?", ""));
-                let sql_func = func.to_uppercase();
-                select_clauses.push(format!("{}({}) AS \"{}\"", sql_func, col_ref, clean_var));
-            } else {
-                return Err(MesoError::PlanError(format!(
-                    "Unbound aggregate variable: {}",
-                    var
-                )));
-            }
-        }
-
-        let mut final_sql = String::new();
-        if !cte_blocks.is_empty() {
-            final_sql.push_str("WITH RECURSIVE ");
-            final_sql.push_str(&cte_blocks.join(",\n"));
-            final_sql.push('\n');
-        }
-
-        final_sql.push_str(&format!(
-            "SELECT {} FROM {}",
-            select_clauses.join(", "),
-            from_tables.join(", ")
-        ));
-
-        if !where_conditions.is_empty() {
-            final_sql.push_str(" WHERE ");
-            final_sql.push_str(&where_conditions.join(" AND "));
-        }
-
-        if !aggregate_vars.is_empty() && !group_by_clauses.is_empty() {
-            final_sql.push_str(" GROUP BY ");
-            final_sql.push_str(&group_by_clauses.join(", "));
-        }
-
-        let df = self
-            .ctx
-            .sql(&final_sql)
-            .await
-            .map_err(MesoError::DataFusion)?;
-
-        if has_pull {
-            let batches = df.clone().collect().await.map_err(MesoError::DataFusion)?;
-            if batches.is_empty() {
-                return Ok(df);
-            }
-
-            let mut final_batches = Vec::new();
-            for batch in batches {
-                let mut new_columns: Vec<Arc<dyn ArrowArray>> = Vec::new();
-                let mut new_fields = Vec::new();
-
-                for (i, find_spec) in query.find.iter().enumerate() {
-                    match find_spec {
-                        FindSpec::Variable(v) => {
-                            let clean_var = v.replace("?", "");
-                            new_columns.push(batch.column(i).clone());
-                            new_fields.push(ArrowField::new(
-                                clean_var,
-                                batch.column(i).data_type().clone(),
-                                true,
-                            ));
-                        }
-                        FindSpec::Pull(v, pattern) => {
-                            let clean_var = v.replace("?", "");
-                            let e_col = batch
-                                .column(i)
-                                .as_any()
-                                .downcast_ref::<ArrowUInt64Array>()
-                                .unwrap();
-                            let e_ids: Vec<u64> =
-                                (0..e_col.len()).map(|idx| e_col.value(idx)).collect();
-
-                            let target_tx = if let Some(t) = self.as_of {
-                                self.view.timeline.tx_for_timestamp(t)
-                            } else {
-                                self.view.timeline.latest_tx()
-                            };
-                            let active_schema = self.view.timeline.get_schema_at(target_tx);
-
-                            let pull_engine =
-                                PullEngine::new(self.ctx, &active_schema, &self.format, self.as_of);
-                            let string_arr = pull_engine.execute_pull(&e_ids, pattern).await?;
-
-                            new_columns.push(Arc::new(string_arr));
-                            new_fields.push(ArrowField::new(clean_var, ArrowDataType::Utf8, true));
-                        }
-                        FindSpec::Aggregate(func, v) => {
-                            let clean_var = format!("{}_{}", func, v.replace("?", ""));
-                            new_columns.push(batch.column(i).clone());
-                            new_fields.push(ArrowField::new(
-                                clean_var,
-                                batch.column(i).data_type().clone(),
-                                true,
-                            ));
-                        }
-                    }
-                }
-                let new_schema = Arc::new(ArrowSchema::new(new_fields));
-                let new_batch =
-                    RecordBatch::try_new(new_schema, new_columns).map_err(MesoError::Arrow)?;
-                final_batches.push(new_batch);
-            }
-
-            let mem_table =
-                DataFusionMemTable::try_new(final_batches[0].schema(), vec![final_batches])
-                    .unwrap();
-            let temp_ctx = SessionContext::new();
-            temp_ctx.register_table("pull_results", Arc::new(mem_table))?;
-            temp_ctx
-                .sql("SELECT * FROM pull_results")
-                .await
-                .map_err(MesoError::DataFusion)
+        let rules = if let Some(rs) = &self.ruleset {
+            self.evaluate_ruleset(rs, &active_schema, use_now_indexes, &many_attrs)?
         } else {
-            Ok(df)
-        }
+            AHashMap::new()
+        };
+
+        let final_rel = self.eval_clauses(
+            &query.where_clauses,
+            init_rel,
+            &mut interner,
+            &active_schema,
+            use_now_indexes,
+            &many_attrs,
+            &rules,
+        )?;
+
+        materialize_query_output(
+            &query.find,
+            &final_rel,
+            &interner,
+            self.view,
+            &active_schema,
+            &self.format,
+            self.as_of,
+            self.as_of_tx,
+        )
     }
 
-    fn build_input_memtable(cols: &[Vec<Value>]) -> Result<Arc<DataFusionMemTable>, MesoError> {
-        let mut fields = Vec::with_capacity(cols.len());
-        let mut arrays: Vec<Arc<dyn ArrowArray>> = Vec::with_capacity(cols.len());
-
-        for (idx, col_vals) in cols.iter().enumerate() {
-            let col_name = format!("col{}", idx);
-            if col_vals.is_empty() {
-                fields.push(ArrowField::new(&col_name, ArrowDataType::UInt64, true));
-                arrays.push(Arc::new(ArrowUInt64Array::from(Vec::<u64>::new())));
-                continue;
+    fn resolve_active_schema(&self) -> Arc<SchemaMap> {
+        if let Some(t) = self.as_of {
+            let tx = self.view.timeline.tx_for_timestamp(t);
+            if self.view.timeline.latest_tx() > 0 {
+                return self.view.timeline.get_schema_at(tx);
             }
+        } else if let Some(tx) = self.as_of_tx
+            && self.view.timeline.latest_tx() > 0
+        {
+            return self.view.timeline.get_schema_at(tx);
+        }
+        Arc::clone(&self.view.schema)
+    }
 
-            match &col_vals[0] {
-                Value::Boolean(_) => {
-                    let mut vals = Vec::with_capacity(col_vals.len());
-                    for v in col_vals {
-                        match v {
-                            Value::Boolean(b) => vals.push(*b),
-                            _ => {
-                                return Err(MesoError::InvalidQuery(
-                                    "Mixed types in :in collection/relation column".into(),
-                                ));
-                            }
-                        }
-                    }
-                    fields.push(ArrowField::new(&col_name, ArrowDataType::Boolean, true));
-                    arrays.push(Arc::new(arrow::array::BooleanArray::from(vals)));
-                }
-                Value::Int64(_) => {
-                    let mut vals = Vec::with_capacity(col_vals.len());
-                    for v in col_vals {
-                        match v {
-                            Value::Int64(i) => vals.push(*i),
-                            _ => {
-                                return Err(MesoError::InvalidQuery(
-                                    "Mixed types in :in collection/relation column".into(),
-                                ));
-                            }
-                        }
-                    }
-                    fields.push(ArrowField::new(&col_name, ArrowDataType::Int64, true));
-                    arrays.push(Arc::new(arrow::array::Int64Array::from(vals)));
-                }
-                Value::Float64(_) => {
-                    let mut vals = Vec::with_capacity(col_vals.len());
-                    for v in col_vals {
-                        match v {
-                            Value::Float64(f) => vals.push(*f),
-                            _ => {
-                                return Err(MesoError::InvalidQuery(
-                                    "Mixed types in :in collection/relation column".into(),
-                                ));
-                            }
-                        }
-                    }
-                    fields.push(ArrowField::new(&col_name, ArrowDataType::Float64, true));
-                    arrays.push(Arc::new(arrow::array::Float64Array::from(vals)));
-                }
-                Value::String(_) => {
-                    let mut vals = Vec::with_capacity(col_vals.len());
-                    for v in col_vals {
-                        match v {
-                            Value::String(s) => vals.push(s.clone()),
-                            _ => {
-                                return Err(MesoError::InvalidQuery(
-                                    "Mixed types in :in collection/relation column".into(),
-                                ));
-                            }
-                        }
-                    }
-                    fields.push(ArrowField::new(&col_name, ArrowDataType::Utf8, true));
-                    arrays.push(Arc::new(arrow::array::StringArray::from(vals)));
-                }
-                Value::Ref(_) => {
-                    let mut vals = Vec::with_capacity(col_vals.len());
-                    for v in col_vals {
-                        match v {
-                            Value::Ref(r) => vals.push(*r),
-                            _ => {
-                                return Err(MesoError::InvalidQuery(
-                                    "Mixed types in :in collection/relation column".into(),
-                                ));
-                            }
-                        }
-                    }
-                    fields.push(ArrowField::new(&col_name, ArrowDataType::UInt64, true));
-                    arrays.push(Arc::new(ArrowUInt64Array::from(vals)));
-                }
-                Value::Timestamp(_) => {
-                    let mut vals = Vec::with_capacity(col_vals.len());
-                    for v in col_vals {
-                        match v {
-                            Value::Timestamp(t) => vals.push(*t),
-                            _ => {
-                                return Err(MesoError::InvalidQuery(
-                                    "Mixed types in :in collection/relation column".into(),
-                                ));
-                            }
-                        }
-                    }
-                    fields.push(ArrowField::new(
-                        &col_name,
-                        ArrowDataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None),
-                        true,
-                    ));
-                    arrays.push(Arc::new(arrow::array::TimestampMicrosecondArray::from(
-                        vals,
+    // =========================================================================
+    // Register-Level Aggregate Scan Fast-Path (Zero Relation Materialization)
+    // =========================================================================
+
+    fn try_aggregate_scan_fast_path(
+        &self,
+        query: &Query,
+        active_schema: &SchemaMap,
+    ) -> Result<Option<Vec<RecordBatch>>, MesoError> {
+        if query.find.is_empty()
+            || query.where_clauses.len() != 1
+            || !query
+                .find
+                .iter()
+                .all(|f| matches!(f, FindSpec::Aggregate(_, _)))
+        {
+            return Ok(None);
+        }
+
+        let WhereClause::DataPattern {
+            e: Term::Variable(e_var),
+            a: Term::Keyword(a_kw),
+            v: Term::Variable(v_var),
+            tx: None,
+            op: None,
+        } = &query.where_clauses[0]
+        else {
+            return Ok(None);
+        };
+
+        if e_var == v_var {
+            return Ok(None);
+        }
+
+        let a_id = active_schema
+            .get_id(a_kw)
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", a_kw)))?;
+
+        #[derive(Clone, Copy)]
+        enum SourceSlot {
+            Entity,
+            Value,
+        }
+
+        let mut specs: Vec<(String, AggKind, SourceSlot)> = Vec::with_capacity(query.find.len());
+        let mut needs_val = false;
+        for fs in &query.find {
+            if let FindSpec::Aggregate(func, var) = fs {
+                let kind = AggKind::parse(func)?;
+                let slot = if var == e_var {
+                    SourceSlot::Entity
+                } else if var == v_var {
+                    needs_val = true;
+                    SourceSlot::Value
+                } else {
+                    return Err(MesoError::PlanError(format!(
+                        "Unbound aggregate variable: {}",
+                        var
                     )));
-                }
-                Value::Uuid(_) => {
-                    let mut vals = Vec::with_capacity(col_vals.len());
-                    for v in col_vals {
-                        match v {
-                            Value::Uuid(u) => vals.push(*u),
-                            _ => {
-                                return Err(MesoError::InvalidQuery(
-                                    "Mixed types in :in collection/relation column".into(),
-                                ));
-                            }
-                        }
+                };
+                specs.push((format!("{}_{}", func, var.replace('?', "")), kind, slot));
+            }
+        }
+
+        let has_ram_for_attr = self
+            .view
+            .ram_overlay
+            .aevt
+            .range((a_id, 0, 0)..=(a_id, u64::MAX, u128::MAX))
+            .next()
+            .is_some();
+
+        let mut accs: Vec<AggAccumulator> = specs
+            .iter()
+            .map(|(_, k, _)| AggAccumulator::new(*k))
+            .collect();
+        let row_count: usize;
+
+        if !has_ram_for_attr && !needs_val {
+            // Zero-decode mmap B+Tree leaf scan on AEVT
+            let start = AevtKey {
+                a: a_id,
+                _pad: 0,
+                e: 0,
+                v_hi: 0,
+                v_lo: 0,
+            };
+            let end = AevtKey {
+                a: a_id,
+                _pad: 0,
+                e: u64::MAX,
+                v_hi: u64::MAX,
+                v_lo: u64::MAX,
+            };
+            let kvs = self.view.aevt_index.core.range_scan(start, end)?;
+            row_count = kvs.len();
+
+            if specs.len() == 1 && specs[0].1 == AggKind::Count {
+                accs[0] = AggAccumulator::Count(row_count as i64);
+            } else {
+                for (k, _) in kvs {
+                    let e_val = Value::Ref(k.e);
+                    for acc in &mut accs {
+                        acc.update(&e_val);
                     }
-                    fields.push(ArrowField::new(
-                        &col_name,
-                        ArrowDataType::FixedSizeBinary(16),
-                        true,
-                    ));
-                    let arr = arrow::array::FixedSizeBinaryArray::try_from_iter(vals.iter())
-                        .map_err(MesoError::Arrow)?;
-                    arrays.push(Arc::new(arr));
                 }
-                Value::Keyword(_) => {
-                    let mut vals = Vec::with_capacity(col_vals.len());
-                    for v in col_vals {
-                        match v {
-                            Value::Keyword(k) => vals.push(k.clone()),
-                            _ => {
-                                return Err(MesoError::InvalidQuery(
-                                    "Mixed types in :in collection/relation column".into(),
-                                ));
-                            }
-                        }
+            }
+        } else {
+            let pairs = now_scan_aevt_range(self.view, active_schema, a_id, 0, u64::MAX)?;
+            row_count = pairs.len();
+            for (e_id, val) in pairs {
+                let e_val = Value::Ref(e_id);
+                for (acc, &(_, _, slot)) in accs.iter_mut().zip(specs.iter()) {
+                    match slot {
+                        SourceSlot::Entity => acc.update(&e_val),
+                        SourceSlot::Value => acc.update(&val),
                     }
-                    fields.push(ArrowField::new(&col_name, ArrowDataType::Utf8, true));
-                    arrays.push(Arc::new(arrow::array::StringArray::from(vals)));
-                }
-                Value::Decimal { .. } => {
-                    let mut vals = Vec::with_capacity(col_vals.len());
-                    for v in col_vals {
-                        match v {
-                            Value::Decimal { mantissa, scale } => {
-                                vals.push(crate::types::encode_decimal_bytes(*mantissa, *scale));
-                            }
-                            _ => {
-                                return Err(MesoError::InvalidQuery(
-                                    "Mixed types in :in collection/relation column".into(),
-                                ));
-                            }
-                        }
-                    }
-                    fields.push(ArrowField::new(
-                        &col_name,
-                        ArrowDataType::FixedSizeBinary(17),
-                        true,
-                    ));
-                    let arr = arrow::array::FixedSizeBinaryArray::try_from_iter(vals.iter())
-                        .map_err(MesoError::Arrow)?;
-                    arrays.push(Arc::new(arr));
-                }
-                Value::Bytes(_) => {
-                    let mut vals = Vec::with_capacity(col_vals.len());
-                    for v in col_vals {
-                        match v {
-                            Value::Bytes(b) => vals.push(b.as_slice()),
-                            _ => {
-                                return Err(MesoError::InvalidQuery(
-                                    "Mixed types in :in collection/relation column".into(),
-                                ));
-                            }
-                        }
-                    }
-                    fields.push(ArrowField::new(&col_name, ArrowDataType::Binary, true));
-                    arrays.push(Arc::new(arrow::array::BinaryArray::from_vec(vals)));
                 }
             }
         }
 
-        let schema = Arc::new(ArrowSchema::new(fields));
-        let batch = RecordBatch::try_new(schema.clone(), arrays).map_err(MesoError::Arrow)?;
-        let provider = DataFusionMemTable::try_new(schema, vec![vec![batch]])
-            .map_err(MesoError::DataFusion)?;
-        Ok(Arc::new(provider))
+        if row_count == 0 {
+            let all_counts = specs
+                .iter()
+                .all(|(_, k, _)| matches!(k, AggKind::Count | AggKind::CountDistinct));
+            if !all_counts {
+                return Ok(Some(Vec::new()));
+            }
+        }
+
+        let mut fields = Vec::with_capacity(specs.len());
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(specs.len());
+        for ((col_name, _, _), acc) in specs.iter().zip(accs.iter()) {
+            let Some(final_val) = acc.finalize() else {
+                return Ok(Some(Vec::new()));
+            };
+            let (field, arr) = values_to_arrow_column(col_name, &[final_val])?;
+            fields.push(field);
+            arrays.push(arr);
+        }
+
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(schema, arrays).map_err(MesoError::Arrow)?;
+        Ok(Some(vec![batch]))
     }
 
-    fn bind_in_clause(&self, query: &Query) -> Result<PlanParts, MesoError> {
-        let mut from_tables = Vec::new();
-        let mut where_conditions = Vec::new();
-        let mut var_to_column: PlanPartVars = HashMap::new();
+    // =========================================================================
+    // `:in` Clause Binding & Validation
+    // =========================================================================
 
+    fn bind_in_clause(
+        &self,
+        query: &Query,
+        interner: &mut VarInterner,
+    ) -> Result<Relation, MesoError> {
         let Some(in_specs) = &query.in_vars else {
             if !self.inputs.is_empty() {
                 return Err(MesoError::InvalidQuery(
                     "Inputs were provided for a query without an :in clause".into(),
                 ));
             }
-            return Ok((from_tables, where_conditions, var_to_column));
+            return Ok(Relation::unit());
         };
 
+        let mut rel = Relation::unit();
         let mut input_idx = 0usize;
-        for (spec_idx, spec) in in_specs.iter().enumerate() {
+
+        for spec in in_specs {
             match spec {
-                crate::ast::InSpec::DataSource(_) => {}
-                crate::ast::InSpec::Variable(var) => {
+                InSpec::DataSource(_) => {}
+                InSpec::Variable(var) => {
                     let input = self.inputs.get(input_idx).ok_or_else(|| {
                         MesoError::InvalidQuery(format!("Missing scalar :in argument for {}", var))
                     })?;
                     input_idx += 1;
 
-                    let crate::db::QueryInput::Scalar(val) = input else {
+                    let QueryInput::Scalar(val) = input else {
                         return Err(MesoError::InvalidQuery(format!(
                             "Expected QueryInput::Scalar for {}",
                             var
                         )));
                     };
 
-                    let tbl_name = format!("__in_{}", spec_idx);
-                    let alias = format!("in_{}", spec_idx);
-                    let provider = Self::build_input_memtable(&[vec![val.clone()]])?;
-                    self.ctx.register_table(&tbl_name, provider)?;
-                    from_tables.push(format!("{} AS {}", tbl_name, alias));
-
-                    let col_ref = format!("{}.col0", alias);
-                    if let Some(existing) = var_to_column.get(var) {
-                        where_conditions.push(format!("{} = {}", existing, col_ref));
-                    } else {
-                        var_to_column.insert(var.clone(), col_ref);
-                    }
+                    let vid = interner.get_or_intern(var)?;
+                    let mut single = Relation::with_capacity(vec![vid], 1);
+                    single.push_row_slice(std::slice::from_ref(val));
+                    rel = hash_join(&rel, &single);
                 }
-                crate::ast::InSpec::Collection(var) => {
+                InSpec::Collection(var) => {
                     let input = self.inputs.get(input_idx).ok_or_else(|| {
                         MesoError::InvalidQuery(format!(
                             "Missing collection :in argument for [{} ...]",
@@ -902,33 +368,28 @@ impl<'a> QueryPlanner<'a> {
                     })?;
                     input_idx += 1;
 
-                    let crate::db::QueryInput::Collection(vals) = input else {
+                    let QueryInput::Collection(vals) = input else {
                         return Err(MesoError::InvalidQuery(format!(
                             "Expected QueryInput::Collection for [{} ...]",
                             var
                         )));
                     };
 
-                    let tbl_name = format!("__in_{}", spec_idx);
-                    let alias = format!("in_{}", spec_idx);
-                    let provider = Self::build_input_memtable(std::slice::from_ref(vals))?;
-                    self.ctx.register_table(&tbl_name, provider)?;
-                    from_tables.push(format!("{} AS {}", tbl_name, alias));
-
-                    let col_ref = format!("{}.col0", alias);
-                    if let Some(existing) = var_to_column.get(var) {
-                        where_conditions.push(format!("{} = {}", existing, col_ref));
-                    } else {
-                        var_to_column.insert(var.clone(), col_ref);
+                    validate_homogeneous_column(vals)?;
+                    let vid = interner.get_or_intern(var)?;
+                    let mut coll_rel = Relation::with_capacity(vec![vid], vals.len());
+                    for v in vals {
+                        coll_rel.push_row_slice(std::slice::from_ref(v));
                     }
+                    rel = hash_join(&rel, &coll_rel);
                 }
-                crate::ast::InSpec::Tuple(vars) => {
+                InSpec::Tuple(vars) => {
                     let input = self.inputs.get(input_idx).ok_or_else(|| {
                         MesoError::InvalidQuery("Missing tuple :in argument".into())
                     })?;
                     input_idx += 1;
 
-                    let crate::db::QueryInput::Tuple(vals) = input else {
+                    let QueryInput::Tuple(vals) = input else {
                         return Err(MesoError::InvalidQuery("Expected QueryInput::Tuple".into()));
                     };
                     if vals.len() != vars.len() {
@@ -939,35 +400,22 @@ impl<'a> QueryPlanner<'a> {
                         )));
                     }
 
-                    let cols: Vec<Vec<Value>> = vals.iter().map(|v| vec![v.clone()]).collect();
-                    let tbl_name = format!("__in_{}", spec_idx);
-                    let alias = format!("in_{}", spec_idx);
-                    let provider = Self::build_input_memtable(&cols)?;
-                    self.ctx.register_table(&tbl_name, provider)?;
-                    from_tables.push(format!("{} AS {}", tbl_name, alias));
-
-                    for (col_i, var) in vars.iter().enumerate() {
-                        let col_ref = format!("{}.col{}", alias, col_i);
-                        if let Some(existing) = var_to_column.get(var) {
-                            where_conditions.push(format!("{} = {}", existing, col_ref));
-                        } else {
-                            var_to_column.insert(var.clone(), col_ref);
-                        }
-                    }
+                    let tup_rel =
+                        build_dedup_var_relation(vars, std::slice::from_ref(vals), interner)?;
+                    rel = hash_join(&rel, &tup_rel);
                 }
-                crate::ast::InSpec::Relation(vars) => {
+                InSpec::Relation(vars) => {
                     let input = self.inputs.get(input_idx).ok_or_else(|| {
                         MesoError::InvalidQuery("Missing relation :in argument".into())
                     })?;
                     input_idx += 1;
 
-                    let crate::db::QueryInput::Relation(rows) = input else {
+                    let QueryInput::Relation(rows) = input else {
                         return Err(MesoError::InvalidQuery(
                             "Expected QueryInput::Relation".into(),
                         ));
                     };
 
-                    let mut cols = vec![Vec::with_capacity(rows.len()); vars.len()];
                     for row in rows {
                         if row.len() != vars.len() {
                             return Err(MesoError::InvalidQuery(format!(
@@ -976,25 +424,23 @@ impl<'a> QueryPlanner<'a> {
                                 row.len()
                             )));
                         }
-                        for (col_i, val) in row.iter().enumerate() {
-                            cols[col_i].push(val.clone());
+                    }
+
+                    if rows.len() > 1 {
+                        for col_i in 0..vars.len() {
+                            let first_disc = std::mem::discriminant(&rows[0][col_i]);
+                            for row in &rows[1..] {
+                                if std::mem::discriminant(&row[col_i]) != first_disc {
+                                    return Err(MesoError::InvalidQuery(
+                                        "Mixed types in :in collection/relation column".into(),
+                                    ));
+                                }
+                            }
                         }
                     }
 
-                    let tbl_name = format!("__in_{}", spec_idx);
-                    let alias = format!("in_{}", spec_idx);
-                    let provider = Self::build_input_memtable(&cols)?;
-                    self.ctx.register_table(&tbl_name, provider)?;
-                    from_tables.push(format!("{} AS {}", tbl_name, alias));
-
-                    for (col_i, var) in vars.iter().enumerate() {
-                        let col_ref = format!("{}.col{}", alias, col_i);
-                        if let Some(existing) = var_to_column.get(var) {
-                            where_conditions.push(format!("{} = {}", existing, col_ref));
-                        } else {
-                            var_to_column.insert(var.clone(), col_ref);
-                        }
-                    }
+                    let in_rel = build_dedup_var_relation(vars, rows, interner)?;
+                    rel = hash_join(&rel, &in_rel);
                 }
             }
         }
@@ -1007,6 +453,3181 @@ impl<'a> QueryPlanner<'a> {
             )));
         }
 
-        Ok((from_tables, where_conditions, var_to_column))
+        Ok(rel)
+    }
+
+    // =========================================================================
+    // Cardinality-Driven Clause Optimizer & Block Executor
+    // =========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_clauses(
+        &self,
+        clauses: &[WhereClause],
+        mut current_rel: Relation,
+        interner: &mut VarInterner,
+        active_schema: &SchemaMap,
+        use_now_indexes: bool,
+        many_attrs: &AHashSet<AttributeId>,
+        rules: &RuleStore,
+    ) -> Result<Relation, MesoError> {
+        if clauses.is_empty() {
+            return Ok(current_rel);
+        }
+
+        // Pre-intern all variables mentioned anywhere in this block and validate constant terms
+        let mut positive_vars_per_clause: Vec<AHashSet<VarId>> = Vec::with_capacity(clauses.len());
+        for clause in clauses {
+            let mut pvars = AHashSet::new();
+            collect_positive_vars_in_clause(clause, interner, &mut pvars)?;
+            positive_vars_per_clause.push(pvars);
+        }
+
+        // Collect static range bounds (`>`,`>=`,`<`,`<=` comparing `?var` against a literal)
+        let static_ranges = extract_static_range_bounds(clauses, interner);
+
+        let mut scheduled = vec![false; clauses.len()];
+        let mut remaining_count = clauses.len();
+
+        while remaining_count > 0 {
+            let bound_set: AHashSet<VarId> = current_rel.vars.iter().copied().collect();
+
+            // Union of positive variables produced by remaining unscheduled positive clauses
+            let mut future_positive_vars = AHashSet::new();
+            for (idx, clause) in clauses.iter().enumerate() {
+                if !scheduled[idx] && !matches!(clause, WhereClause::Not { .. }) {
+                    future_positive_vars.extend(positive_vars_per_clause[idx].iter().copied());
+                }
+            }
+
+            let mut best_idx: Option<usize> = None;
+            let mut best_cost = u64::MAX;
+
+            for (idx, clause) in clauses.iter().enumerate() {
+                if scheduled[idx] {
+                    continue;
+                }
+
+                if let Some(cost) = self.score_clause(
+                    clause,
+                    &bound_set,
+                    &future_positive_vars,
+                    &static_ranges,
+                    interner,
+                    active_schema,
+                    use_now_indexes,
+                    rules,
+                )? && cost < best_cost
+                {
+                    best_cost = cost;
+                    best_idx = Some(idx);
+                    if cost == 0 {
+                        break;
+                    }
+                }
+            }
+
+            let Some(chosen_idx) = best_idx else {
+                // Identify the exact unschedulable clause (`not-join` or `Function` with unbound variable)
+                for (idx, clause) in clauses.iter().enumerate() {
+                    if scheduled[idx] {
+                        continue;
+                    }
+                    match clause {
+                        WhereClause::Not {
+                            join_vars: Some(jvars),
+                            ..
+                        } => {
+                            for v in jvars {
+                                let is_bound = interner
+                                    .lookup(v)
+                                    .is_some_and(|vid| bound_set.contains(&vid));
+                                if !is_bound {
+                                    return Err(MesoError::PlanError(format!(
+                                        "not-join variable {} is unbound in outer query",
+                                        v
+                                    )));
+                                }
+                            }
+                        }
+                        WhereClause::Function {
+                            fn_name,
+                            args,
+                            binding,
+                        } => {
+                            // If `coalesce`, execute now (`eval_function_clause` handles unbound args);
+                            // otherwise `eval_function_clause` raises the exact unbound variable PlanError.
+                            current_rel = eval_function_clause(
+                                &current_rel,
+                                fn_name,
+                                args,
+                                binding.as_ref(),
+                                interner,
+                            )?;
+                            scheduled[idx] = true;
+                            remaining_count -= 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            };
+
+            scheduled[chosen_idx] = true;
+            remaining_count -= 1;
+
+            current_rel = self.execute_single_clause(
+                &clauses[chosen_idx],
+                current_rel,
+                &static_ranges,
+                interner,
+                active_schema,
+                use_now_indexes,
+                many_attrs,
+                rules,
+            )?;
+        }
+
+        Ok(current_rel)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_clause(
+        &self,
+        clause: &WhereClause,
+        bound_vars: &AHashSet<VarId>,
+        future_positive_vars: &AHashSet<VarId>,
+        static_ranges: &AHashMap<VarId, Vec<RangeBound>>,
+        interner: &VarInterner,
+        active_schema: &SchemaMap,
+        use_now_indexes: bool,
+        rules: &RuleStore,
+    ) -> Result<Option<u64>, MesoError> {
+        let is_var_bound = |name: &str| -> bool {
+            interner
+                .lookup(name)
+                .is_some_and(|vid| bound_vars.contains(&vid))
+        };
+
+        match clause {
+            WhereClause::Function {
+                fn_name,
+                args,
+                binding,
+            } => {
+                let all_args_ready = args.iter().all(|arg| match arg {
+                    Term::Variable(v) => {
+                        if is_var_bound(v) {
+                            true
+                        } else if fn_name == "coalesce" {
+                            // Ready once no remaining positive clause can still bind `v`
+                            !interner
+                                .lookup(v)
+                                .is_some_and(|vid| future_positive_vars.contains(&vid))
+                        } else {
+                            false
+                        }
+                    }
+                    _ => true,
+                });
+
+                if !all_args_ready {
+                    return Ok(None);
+                }
+                Ok(Some(if binding.is_none() { 0 } else { 1 }))
+            }
+            WhereClause::Not { join_vars, clauses } => {
+                if let Some(jvars) = join_vars {
+                    for v in jvars {
+                        if !is_var_bound(v) {
+                            return Ok(None);
+                        }
+                    }
+                    Ok(Some(5))
+                } else {
+                    let mut inner_names = Vec::new();
+                    collect_all_var_names_in_clauses(clauses, &mut inner_names);
+                    for v in inner_names {
+                        if !is_var_bound(&v)
+                            && interner
+                                .lookup(&v)
+                                .is_some_and(|vid| future_positive_vars.contains(&vid))
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    Ok(Some(5))
+                }
+            }
+            WhereClause::DataPattern { e, a, v, .. } => {
+                let e_bound = match e {
+                    Term::Integer(_) => true,
+                    Term::Variable(var) => is_var_bound(var),
+                    _ => false,
+                };
+
+                let mut resolved_attr: Option<Arc<Attribute>> = None;
+                let a_bound = match a {
+                    Term::Keyword(kw) => {
+                        let a_id = active_schema.get_id(kw).ok_or_else(|| {
+                            MesoError::PlanError(format!("Unknown attribute: {}", kw))
+                        })?;
+                        resolved_attr = active_schema.get_by_id(a_id);
+                        true
+                    }
+                    Term::Variable(var) => is_var_bound(var),
+                    _ => false,
+                };
+
+                let v_is_lit = is_literal_term(v);
+                let v_bound_var = matches!(v, Term::Variable(var) if is_var_bound(var));
+                let v_bound = v_is_lit || v_bound_var;
+
+                if e_bound && a_bound && v_bound {
+                    return Ok(Some(1));
+                }
+                if e_bound && a_bound && !v_bound {
+                    return Ok(Some(2));
+                }
+                if !e_bound
+                    && let Some(ref attr) = resolved_attr
+                    && v_is_lit
+                {
+                    if use_now_indexes {
+                        if let Some(lit_val) = coerce_literal_for_attr(v, &attr.value_type) {
+                            let card = self.view.bitmap_index.cardinality(attr.id, &lit_val);
+                            return Ok(Some(card.max(1)));
+                        } else {
+                            // Incompatible literal type matches 0 rows -> schedule early to short-circuit
+                            return Ok(Some(1));
+                        }
+                    } else {
+                        return Ok(Some(20));
+                    }
+                }
+                if e_bound && !a_bound {
+                    return Ok(Some(8));
+                }
+                if !e_bound
+                    && let Some(ref attr) = resolved_attr
+                    && v_bound_var
+                {
+                    return Ok(Some(if attr.value_type == ValueType::Ref {
+                        10 // Direct VAET reverse reference index lookup
+                    } else {
+                        15 // Direct AVET exact lookup
+                    }));
+                }
+
+                // Check for adjacent range predicates on `?v` or `?e`
+                let has_e_range = matches!(e, Term::Variable(ev) if interner.lookup(ev).is_some_and(|id| static_ranges.contains_key(&id)));
+                let has_v_range = matches!(v, Term::Variable(vv) if interner.lookup(vv).is_some_and(|id| static_ranges.contains_key(&id)));
+                if !e_bound && resolved_attr.is_some() && (has_e_range || has_v_range) {
+                    return Ok(Some(50));
+                }
+
+                if !e_bound && a_bound {
+                    return Ok(Some(10_000));
+                }
+                Ok(Some(1_000_000))
+            }
+            WhereClause::RuleExpr { rule_name, args } => {
+                let table = rules
+                    .get(rule_name)
+                    .ok_or_else(|| MesoError::PlanError(format!("Unknown rule: {}", rule_name)))?;
+                if args.len() != table.arity {
+                    return Err(MesoError::PlanError(format!(
+                        "Rule {} arity mismatch: expected {}, got {}",
+                        rule_name,
+                        table.arity,
+                        args.len()
+                    )));
+                }
+                let n = table.rows.len() as u64;
+                let bound_args = args
+                    .iter()
+                    .filter(|t| match t {
+                        Term::Variable(v) => is_var_bound(v),
+                        Term::Blank => false,
+                        _ => true,
+                    })
+                    .count();
+                let cost = if bound_args == args.len() {
+                    (n / 16).max(2)
+                } else if bound_args > 0 {
+                    (n / 4).max(10)
+                } else {
+                    n.max(20)
+                };
+                Ok(Some(cost))
+            }
+            WhereClause::Or { join_vars, .. } => {
+                let any_bound = join_vars
+                    .as_ref()
+                    .is_some_and(|jvs| jvs.iter().any(|v| is_var_bound(v)));
+                Ok(Some(if any_bound { 100 } else { 5_000 }))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_single_clause(
+        &self,
+        clause: &WhereClause,
+        current_rel: Relation,
+        static_ranges: &AHashMap<VarId, Vec<RangeBound>>,
+        interner: &mut VarInterner,
+        active_schema: &SchemaMap,
+        use_now_indexes: bool,
+        many_attrs: &AHashSet<AttributeId>,
+        rules: &RuleStore,
+    ) -> Result<Relation, MesoError> {
+        match clause {
+            WhereClause::Function {
+                fn_name,
+                args,
+                binding,
+            } => eval_function_clause(&current_rel, fn_name, args, binding.as_ref(), interner),
+
+            WhereClause::DataPattern { e, a, v, tx, op } => self.execute_data_pattern(
+                e,
+                a,
+                v,
+                tx.as_ref(),
+                op.as_ref(),
+                current_rel,
+                static_ranges,
+                interner,
+                active_schema,
+                use_now_indexes,
+                many_attrs,
+            ),
+
+            WhereClause::RuleExpr { rule_name, args } => {
+                let table = rules
+                    .get(rule_name)
+                    .ok_or_else(|| MesoError::PlanError(format!("Unknown rule: {}", rule_name)))?;
+                if args.len() != table.arity {
+                    return Err(MesoError::PlanError(format!(
+                        "Rule {} arity mismatch: expected {}, got {}",
+                        rule_name,
+                        table.arity,
+                        args.len()
+                    )));
+                }
+
+                let mut rel_vars: Vec<VarId> = Vec::new();
+                let mut col_map: Vec<usize> = Vec::new();
+                let mut dup_checks: Vec<(usize, usize)> = Vec::new();
+                let mut const_filters: Vec<(usize, Value)> = Vec::new();
+
+                for (i, arg) in args.iter().enumerate() {
+                    match arg {
+                        Term::Variable(vname) => {
+                            let vid = interner.get_or_intern(vname)?;
+                            if let Some(first_pos) = rel_vars.iter().position(|&v| v == vid) {
+                                dup_checks.push((col_map[first_pos], i));
+                            } else {
+                                rel_vars.push(vid);
+                                col_map.push(i);
+                            }
+                        }
+                        Term::Blank => {}
+                        other => {
+                            if let Some(val) = literal_term_to_value(other) {
+                                const_filters.push((i, val));
+                            } else {
+                                return Err(MesoError::InvalidQuery(format!(
+                                    "Unsupported rule argument in {}: {:?}",
+                                    rule_name, other
+                                )));
+                            }
+                        }
+                    }
+                }
+
+                if current_rel.is_empty() {
+                    let mut out_vars = current_rel.vars;
+                    for vid in rel_vars {
+                        if !out_vars.contains(&vid) {
+                            out_vars.push(vid);
+                        }
+                    }
+                    return Ok(Relation::empty(out_vars));
+                }
+
+                let mut rule_rel = if dup_checks.is_empty() {
+                    table.to_relation(&rel_vars, &col_map, &const_filters)
+                } else {
+                    let mut out = Relation::with_capacity(rel_vars.clone(), table.rows.len());
+                    let mut buf = Vec::with_capacity(rel_vars.len());
+                    'rows: for tuple in &table.rows {
+                        for &(ci, ref expected) in &const_filters {
+                            if !values_join_equal(&tuple[ci], expected) {
+                                continue 'rows;
+                            }
+                        }
+                        for &(c1, c2) in &dup_checks {
+                            if !values_join_equal(&tuple[c1], &tuple[c2]) {
+                                continue 'rows;
+                            }
+                        }
+                        buf.clear();
+                        for &ci in &col_map {
+                            buf.push(tuple[ci].clone());
+                        }
+                        out.push_row_slice(&buf);
+                    }
+                    out
+                };
+
+                rule_rel = rule_rel.deduplicate();
+                Ok(hash_join(&current_rel, &rule_rel))
+            }
+
+            WhereClause::Or {
+                join_vars,
+                clauses: or_clauses,
+            } => {
+                if or_clauses.is_empty() {
+                    return Ok(current_rel);
+                }
+
+                // Determine projected variables & validate `or-join` boundness in every branch
+                let projected_vars: Vec<VarId> = if let Some(jvars) = join_vars {
+                    let mut vids = Vec::with_capacity(jvars.len());
+                    for vname in jvars {
+                        let vid = interner.get_or_intern(vname)?;
+                        if !vids.contains(&vid) {
+                            vids.push(vid);
+                        }
+                    }
+                    for (b_idx, branch_clause) in or_clauses.iter().enumerate() {
+                        let mut branch_var_names = Vec::new();
+                        collect_all_var_names_in_clauses(
+                            std::slice::from_ref(branch_clause),
+                            &mut branch_var_names,
+                        );
+                        let branch_set: AHashSet<&str> =
+                            branch_var_names.iter().map(String::as_str).collect();
+                        for vname in jvars {
+                            if !branch_set.contains(vname.as_str()) {
+                                return Err(MesoError::PlanError(format!(
+                                    "or-join variable {} is unbound in branch {}",
+                                    vname, b_idx
+                                )));
+                            }
+                        }
+                    }
+                    vids
+                } else {
+                    let mut b0_names = Vec::new();
+                    collect_all_var_names_in_clauses(
+                        std::slice::from_ref(&or_clauses[0]),
+                        &mut b0_names,
+                    );
+                    let mut vids = Vec::new();
+                    for name in b0_names {
+                        let vid = interner.get_or_intern(&name)?;
+                        if !vids.contains(&vid) {
+                            vids.push(vid);
+                        }
+                    }
+                    vids
+                };
+
+                if current_rel.is_empty() {
+                    // Still validate every branch on empty seed so schema/unbound errors surface
+                    for branch_clause in or_clauses {
+                        let _ = self.eval_clauses(
+                            std::slice::from_ref(branch_clause),
+                            Relation::empty(current_rel.vars.clone()),
+                            interner,
+                            active_schema,
+                            use_now_indexes,
+                            many_attrs,
+                            rules,
+                        )?;
+                    }
+                    let mut out_vars = current_rel.vars;
+                    for vid in projected_vars {
+                        if !out_vars.contains(&vid) {
+                            out_vars.push(vid);
+                        }
+                    }
+                    return Ok(Relation::empty(out_vars));
+                }
+
+                let mut branch_rels = Vec::with_capacity(or_clauses.len());
+                for (b_idx, branch_clause) in or_clauses.iter().enumerate() {
+                    let needs_outer_seed =
+                        branch_requires_outer_seed(branch_clause, &current_rel, interner)
+                            || (!current_rel.vars.is_empty()
+                                && current_rel.rows <= INDEX_PROBE_ROW_THRESHOLD
+                                && branch_shares_vars_with(branch_clause, &current_rel, interner));
+
+                    let seed = if needs_outer_seed {
+                        current_rel.deduplicate()
+                    } else {
+                        Relation::unit()
+                    };
+
+                    let evaluated = self.eval_clauses(
+                        std::slice::from_ref(branch_clause),
+                        seed,
+                        interner,
+                        active_schema,
+                        use_now_indexes,
+                        many_attrs,
+                        rules,
+                    )?;
+
+                    if join_vars.is_some() {
+                        for &vid in &projected_vars {
+                            if evaluated.col_index(vid).is_none() {
+                                let vname = interner.name(vid).unwrap_or("?");
+                                return Err(MesoError::PlanError(format!(
+                                    "or-join variable {} is unbound in branch {}",
+                                    vname, b_idx
+                                )));
+                            }
+                        }
+                    }
+
+                    branch_rels.push(evaluated);
+                }
+
+                let unioned = union_relations_dedup(&branch_rels, &projected_vars);
+                Ok(hash_join(&current_rel, &unioned))
+            }
+
+            WhereClause::Not {
+                join_vars,
+                clauses: not_clauses,
+            } => {
+                let mut inner_var_names = Vec::new();
+                collect_all_var_names_in_clauses(not_clauses, &mut inner_var_names);
+                let inner_name_set: AHashSet<&str> =
+                    inner_var_names.iter().map(String::as_str).collect();
+
+                let corr_vars: Vec<VarId> = if let Some(jvars) = join_vars {
+                    let mut vids = Vec::with_capacity(jvars.len());
+                    for vname in jvars {
+                        let vid = interner.lookup(vname).ok_or_else(|| {
+                            MesoError::PlanError(format!(
+                                "not-join variable {} is unbound in outer query",
+                                vname
+                            ))
+                        })?;
+                        if current_rel.col_index(vid).is_none() {
+                            return Err(MesoError::PlanError(format!(
+                                "not-join variable {} is unbound in outer query",
+                                vname
+                            )));
+                        }
+                        if !inner_name_set.contains(vname.as_str()) {
+                            return Err(MesoError::PlanError(format!(
+                                "not-join variable {} is unbound in not-join body",
+                                vname
+                            )));
+                        }
+                        if !vids.contains(&vid) {
+                            vids.push(vid);
+                        }
+                    }
+                    vids
+                } else {
+                    let mut vids = Vec::new();
+                    for &vid in &current_rel.vars {
+                        if let Some(name) = interner.name(vid)
+                            && inner_name_set.contains(name)
+                        {
+                            vids.push(vid);
+                        }
+                    }
+                    vids
+                };
+
+                let seed = current_rel.project_and_dedup(&corr_vars)?;
+                let inner_rel = self.eval_clauses(
+                    not_clauses,
+                    seed,
+                    interner,
+                    active_schema,
+                    use_now_indexes,
+                    many_attrs,
+                    rules,
+                )?;
+
+                if let Some(jvars) = join_vars {
+                    for vname in jvars {
+                        if let Some(vid) = interner.lookup(vname)
+                            && inner_rel.col_index(vid).is_none()
+                        {
+                            return Err(MesoError::PlanError(format!(
+                                "not-join variable {} is unbound in not-join body",
+                                vname
+                            )));
+                        }
+                    }
+                }
+
+                anti_join(&current_rel, &inner_rel, &corr_vars)
+            }
+        }
+    }
+
+    // =========================================================================
+    // DataPattern Execution (Index Nested-Loop Probe, Range Scan & Hash Join)
+    // =========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_data_pattern(
+        &self,
+        e_term: &Term,
+        a_term: &Term,
+        v_term: &Term,
+        tx_term: Option<&Term>,
+        op_term: Option<&Term>,
+        current_rel: Relation,
+        static_ranges: &AHashMap<VarId, Vec<RangeBound>>,
+        interner: &mut VarInterner,
+        active_schema: &SchemaMap,
+        use_now_indexes: bool,
+        many_attrs: &AHashSet<AttributeId>,
+    ) -> Result<Relation, MesoError> {
+        // 1. Validate constant terms & resolve schema attribute upfront
+        let e_const: Option<Option<EntityId>> = match e_term {
+            Term::Integer(id) => {
+                if *id < 0 {
+                    Some(None) // Negative entity ID matches 0 rows cleanly
+                } else {
+                    Some(Some(*id as u64))
+                }
+            }
+            Term::Variable(_) | Term::Blank => None,
+            other => {
+                return Err(MesoError::InvalidQuery(format!(
+                    "Invalid entity term in DataPattern: {:?}",
+                    other
+                )));
+            }
+        };
+
+        let a_const: Option<Arc<Attribute>> = match a_term {
+            Term::Keyword(kw) => {
+                let a_id = active_schema
+                    .get_id(kw)
+                    .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", kw)))?;
+                Some(active_schema.get_by_id(a_id).ok_or_else(|| {
+                    MesoError::PlanError(format!("Unknown attribute id: {}", a_id))
+                })?)
+            }
+            Term::Integer(id) => {
+                if *id < 0 {
+                    return Ok(extend_empty_relation(
+                        &current_rel,
+                        &[e_term, a_term, v_term],
+                        tx_term,
+                        op_term,
+                        interner,
+                    )?);
+                }
+                active_schema.get_by_id(*id as u32)
+            }
+            Term::Variable(_) | Term::Blank => None,
+            other => {
+                return Err(MesoError::InvalidQuery(format!(
+                    "Invalid attribute term in DataPattern: {:?}",
+                    other
+                )));
+            }
+        };
+        if matches!(a_term, Term::Integer(_)) && a_const.is_none() {
+            return Ok(extend_empty_relation(
+                &current_rel,
+                &[e_term, a_term, v_term],
+                tx_term,
+                op_term,
+                interner,
+            )?);
+        }
+
+        let tx_const: Option<Option<u64>> = match tx_term {
+            Some(Term::Integer(id)) => {
+                if *id < 0 {
+                    Some(None)
+                } else {
+                    Some(Some(*id as u64))
+                }
+            }
+            Some(Term::Variable(_) | Term::Blank) | None => None,
+            Some(other) => {
+                return Err(MesoError::InvalidQuery(format!(
+                    "Invalid tx term in DataPattern: {:?}",
+                    other
+                )));
+            }
+        };
+
+        let op_const: Option<bool> = match op_term {
+            Some(Term::Boolean(b)) => Some(*b),
+            Some(Term::Variable(_) | Term::Blank) | None => None,
+            Some(other) => {
+                return Err(MesoError::InvalidQuery(format!(
+                    "Invalid op term in DataPattern: {:?}",
+                    other
+                )));
+            }
+        };
+
+        // Short-circuit if negative e/tx literal or current_rel is already empty
+        if matches!(e_const, Some(None)) || matches!(tx_const, Some(None)) || current_rel.is_empty()
+        {
+            return extend_empty_relation(
+                &current_rel,
+                &[e_term, a_term, v_term],
+                tx_term,
+                op_term,
+                interner,
+            );
+        }
+
+        let e_var = match e_term {
+            Term::Variable(s) => Some(interner.get_or_intern(s)?),
+            _ => None,
+        };
+        let a_var = match a_term {
+            Term::Variable(s) => Some(interner.get_or_intern(s)?),
+            _ => None,
+        };
+        let v_var = match v_term {
+            Term::Variable(s) => Some(interner.get_or_intern(s)?),
+            _ => None,
+        };
+        let tx_var = match tx_term {
+            Some(Term::Variable(s)) => Some(interner.get_or_intern(s)?),
+            _ => None,
+        };
+        let op_var = match op_term {
+            Some(Term::Variable(s)) => Some(interner.get_or_intern(s)?),
+            _ => None,
+        };
+
+        // If `a` is a known attribute and `v` is a literal, coerce `v` to the attribute's ValueType
+        let typed_v_lit: Option<Value> = if is_literal_term(v_term) {
+            if let Some(ref attr) = a_const {
+                let Some(coerced) = coerce_literal_for_attr(v_term, &attr.value_type) else {
+                    return extend_empty_relation(
+                        &current_rel,
+                        &[e_term, a_term, v_term],
+                        tx_term,
+                        op_term,
+                        interner,
+                    );
+                };
+                Some(coerced)
+            } else {
+                literal_term_to_value(v_term)
+            }
+        } else {
+            None
+        };
+
+        // --- NOW MODE EXECUTION ---
+        if use_now_indexes {
+            let e_col_in_curr = e_var.and_then(|vid| current_rel.col_index(vid));
+            let a_col_in_curr = a_var.and_then(|vid| current_rel.col_index(vid));
+            let v_col_in_curr = v_var.and_then(|vid| current_rel.col_index(vid));
+
+            // Strategy A: Index Nested-Loop Probe directly against `current_rel`
+            if !current_rel.vars.is_empty()
+                && current_rel.rows <= INDEX_PROBE_ROW_THRESHOLD
+                && (e_col_in_curr.is_some()
+                    || matches!(e_const, Some(Some(_)))
+                    || (a_const.is_some() && (v_col_in_curr.is_some() || typed_v_lit.is_some())))
+            {
+                return self.probe_now_index(
+                    &current_rel,
+                    e_const.flatten(),
+                    e_var,
+                    e_col_in_curr,
+                    a_const.as_deref(),
+                    a_var,
+                    a_col_in_curr,
+                    v_term,
+                    typed_v_lit.as_ref(),
+                    v_var,
+                    v_col_in_curr,
+                    active_schema,
+                );
+            }
+
+            // Strategy B: Materialize standalone pattern `Relation` via optimal Now index & Hash Join
+            let pat_rel = self.scan_now_pattern(
+                e_const.flatten(),
+                e_var,
+                a_const.as_deref(),
+                a_var,
+                v_term,
+                typed_v_lit.as_ref(),
+                v_var,
+                static_ranges,
+                active_schema,
+            )?;
+            return Ok(hash_join(&current_rel, &pat_rel));
+        }
+
+        // --- TEMPORAL / HISTORY MODE EXECUTION ---
+        let pat_rel = self.scan_temporal_pattern(
+            &current_rel,
+            e_const.flatten(),
+            e_var,
+            a_const.as_deref(),
+            a_var,
+            v_term,
+            typed_v_lit.as_ref(),
+            v_var,
+            tx_const.flatten(),
+            tx_var,
+            op_const,
+            op_var,
+            static_ranges,
+            active_schema,
+            many_attrs,
+        )?;
+
+        Ok(hash_join(&current_rel, &pat_rel))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probe_now_index(
+        &self,
+        current_rel: &Relation,
+        e_const: Option<EntityId>,
+        e_var: Option<VarId>,
+        e_col: Option<usize>,
+        a_const: Option<&Attribute>,
+        a_var: Option<VarId>,
+        a_col: Option<usize>,
+        v_term: &Term,
+        typed_v_lit: Option<&Value>,
+        v_var: Option<VarId>,
+        v_col: Option<usize>,
+        active_schema: &SchemaMap,
+    ) -> Result<Relation, MesoError> {
+        let mut out_vars = current_rel.vars.clone();
+        let e_new_pos = append_new_var(&mut out_vars, e_var);
+        let a_new_pos = append_new_var(&mut out_vars, a_var);
+        let v_new_pos = append_new_var(&mut out_vars, v_var);
+
+        let mut out = Relation::with_capacity(out_vars.clone(), current_rel.rows);
+        let mut row_buf = vec![Value::Boolean(false); out_vars.len()];
+
+        for r in 0..current_rel.rows {
+            let base_row = current_rel.row(r);
+
+            let resolved_e: Option<EntityId> = if let Some(eid) = e_const {
+                Some(eid)
+            } else if let Some(ci) = e_col {
+                let Some(eid) = value_as_entity_id(&base_row[ci]) else {
+                    continue; // Negative Int64 or non-ID value matches nothing
+                };
+                Some(eid)
+            } else {
+                None
+            };
+
+            let resolved_a: Option<AttributeId> = if let Some(attr) = a_const {
+                Some(attr.id)
+            } else if let Some(ci) = a_col {
+                let Some(aid_u64) = value_as_entity_id(&base_row[ci]) else {
+                    continue;
+                };
+                let Ok(aid) = AttributeId::try_from(aid_u64) else {
+                    continue;
+                };
+                if active_schema.get_by_id(aid).is_none() {
+                    continue;
+                }
+                Some(aid)
+            } else {
+                None
+            };
+
+            let mut emit = |cand_e: EntityId, cand_a: AttributeId, cand_v: Value| {
+                // Verify repeated / bound variables & literal filters
+                if let Some(ci) = e_col
+                    && !values_join_equal(&base_row[ci], &Value::Ref(cand_e))
+                {
+                    return;
+                }
+                if let Some(ci) = a_col
+                    && !values_join_equal(&base_row[ci], &Value::Int64(i64::from(cand_a)))
+                {
+                    return;
+                }
+                if let Some(ci) = v_col
+                    && !values_join_equal(&base_row[ci], &cand_v)
+                {
+                    return;
+                }
+                if let Some(lit) = typed_v_lit {
+                    if a_const.is_some() {
+                        if &cand_v != lit {
+                            return;
+                        }
+                    } else if !untyped_literal_matches(v_term, &cand_v) {
+                        return;
+                    }
+                }
+
+                // Check same-clause variable repeats (e.g. `[?x :friend ?x]` or `[?x ?x ?v]`)
+                if e_var.is_some()
+                    && e_var == v_var
+                    && !values_join_equal(&Value::Ref(cand_e), &cand_v)
+                {
+                    return;
+                }
+                if e_var.is_some() && e_var == a_var && cand_e != u64::from(cand_a) {
+                    return;
+                }
+                if a_var.is_some()
+                    && a_var == v_var
+                    && !values_join_equal(&Value::Int64(i64::from(cand_a)), &cand_v)
+                {
+                    return;
+                }
+
+                row_buf[..base_row.len()].clone_from_slice(base_row);
+                if let Some(pos) = e_new_pos {
+                    row_buf[pos] = Value::Ref(cand_e);
+                }
+                if let Some(pos) = a_new_pos {
+                    row_buf[pos] = Value::Int64(i64::from(cand_a));
+                }
+                if let Some(pos) = v_new_pos {
+                    row_buf[pos] = cand_v;
+                }
+                out.push_row_slice(&row_buf);
+            };
+
+            if let Some(eid) = resolved_e {
+                if let Some(aid) = resolved_a {
+                    let is_many = active_schema
+                        .get_by_id(aid)
+                        .is_some_and(|m| m.cardinality == Cardinality::Many);
+                    if is_many {
+                        for val in self.view.now_get_many(eid, aid)? {
+                            emit(eid, aid, val);
+                        }
+                    } else if let Some(val) = self.view.now_get_one(eid, aid)? {
+                        emit(eid, aid, val);
+                    }
+                } else {
+                    for (aid, val) in self.view.now_scan_entity(eid)? {
+                        if active_schema.get_by_id(aid).is_some() {
+                            emit(eid, aid, val);
+                        }
+                    }
+                }
+            } else if let Some(attr) = a_const {
+                // `e` is unbound, `a` is known, and `v` is bound via `typed_v_lit` or `v_col`
+                let probe_v: Value = if let Some(lit) = typed_v_lit {
+                    lit.clone()
+                } else if let Some(ci) = v_col {
+                    let raw = &base_row[ci];
+                    if attr.value_type == ValueType::Ref {
+                        let Some(target_id) = value_as_entity_id(raw) else {
+                            continue;
+                        };
+                        Value::Ref(target_id)
+                    } else if attr.value_type == ValueType::Int64
+                        && let Value::Ref(u) = raw
+                    {
+                        let Ok(i) = i64::try_from(*u) else {
+                            continue;
+                        };
+                        Value::Int64(i)
+                    } else {
+                        raw.clone()
+                    }
+                } else {
+                    continue;
+                };
+
+                if !value_matches_schema_type(&probe_v, &attr.value_type) {
+                    continue;
+                }
+
+                if attr.value_type == ValueType::Ref
+                    && let Value::Ref(target_e) = probe_v
+                {
+                    // VAET Reverse Reference Index Lookup
+                    for source_e in now_reverse_refs(self.view, active_schema, target_e, attr.id)? {
+                        emit(source_e, attr.id, Value::Ref(target_e));
+                    }
+                } else {
+                    // AVET Exact Value Lookup
+                    for match_e in self.view.now_get_avet_exact(attr.id, &probe_v)? {
+                        emit(match_e, attr.id, probe_v.clone());
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_now_pattern(
+        &self,
+        e_const: Option<EntityId>,
+        e_var: Option<VarId>,
+        a_const: Option<&Attribute>,
+        a_var: Option<VarId>,
+        v_term: &Term,
+        typed_v_lit: Option<&Value>,
+        v_var: Option<VarId>,
+        static_ranges: &AHashMap<VarId, Vec<RangeBound>>,
+        active_schema: &SchemaMap,
+    ) -> Result<Relation, MesoError> {
+        let mut out_vars = Vec::with_capacity(3);
+        let e_pos = append_new_var(&mut out_vars, e_var);
+        let a_pos = append_new_var(&mut out_vars, a_var);
+        let v_pos = append_new_var(&mut out_vars, v_var);
+
+        let e_bounds = e_var
+            .and_then(|vid| static_ranges.get(&vid))
+            .and_then(|b| compute_entity_id_bounds(b));
+        if let Some((lo, hi)) = e_bounds
+            && lo > hi
+        {
+            return Ok(Relation::empty(out_vars));
+        }
+        let (e_min, e_max) = e_bounds.unwrap_or((0, u64::MAX));
+
+        let mut out = Relation::with_capacity(out_vars.clone(), 16);
+        let mut row_buf = vec![Value::Boolean(false); out_vars.len()];
+
+        let mut emit = |cand_e: EntityId, cand_a: AttributeId, cand_v: Value| {
+            if cand_e < e_min || cand_e > e_max {
+                return;
+            }
+            if let Some(lit) = typed_v_lit {
+                if a_const.is_some() {
+                    if &cand_v != lit {
+                        return;
+                    }
+                } else if !untyped_literal_matches(v_term, &cand_v) {
+                    return;
+                }
+            }
+            if e_var.is_some() && e_var == v_var && !values_join_equal(&Value::Ref(cand_e), &cand_v)
+            {
+                return;
+            }
+            if e_var.is_some() && e_var == a_var && cand_e != u64::from(cand_a) {
+                return;
+            }
+            if a_var.is_some()
+                && a_var == v_var
+                && !values_join_equal(&Value::Int64(i64::from(cand_a)), &cand_v)
+            {
+                return;
+            }
+
+            if let Some(p) = e_pos {
+                row_buf[p] = Value::Ref(cand_e);
+            }
+            if let Some(p) = a_pos {
+                row_buf[p] = Value::Int64(i64::from(cand_a));
+            }
+            if let Some(p) = v_pos {
+                row_buf[p] = cand_v;
+            }
+            out.push_row_slice(&row_buf);
+        };
+
+        if let Some(eid) = e_const {
+            if let Some(attr) = a_const {
+                if attr.cardinality == Cardinality::Many {
+                    for val in self.view.now_get_many(eid, attr.id)? {
+                        emit(eid, attr.id, val);
+                    }
+                } else if let Some(val) = self.view.now_get_one(eid, attr.id)? {
+                    emit(eid, attr.id, val);
+                }
+            } else {
+                for (aid, val) in self.view.now_scan_entity(eid)? {
+                    if active_schema.get_by_id(aid).is_some() {
+                        emit(eid, aid, val);
+                    }
+                }
+            }
+            return Ok(out);
+        }
+
+        if let Some(attr) = a_const {
+            if let Some(lit) = typed_v_lit {
+                if attr.value_type == ValueType::Ref
+                    && let Value::Ref(target_e) = *lit
+                {
+                    for source_e in now_reverse_refs(self.view, active_schema, target_e, attr.id)? {
+                        emit(source_e, attr.id, Value::Ref(target_e));
+                    }
+                } else {
+                    for match_e in self.view.now_get_avet_exact(attr.id, lit)? {
+                        emit(match_e, attr.id, lit.clone());
+                    }
+                }
+                return Ok(out);
+            }
+
+            // Check for AVET value range pushdown on `?v`
+            if let Some(v_vid) = v_var
+                && let Some(v_bounds) = static_ranges.get(&v_vid)
+                && let Some((v_min_sort, v_max_sort)) =
+                    compute_avet_sort_bounds(v_bounds, &attr.value_type)
+            {
+                if v_min_sort > v_max_sort {
+                    return Ok(Relation::empty(out_vars));
+                }
+                for (eid, val) in self
+                    .view
+                    .now_range_scan_avet(attr.id, v_min_sort, v_max_sort)?
+                {
+                    if value_satisfies_bounds(&val, v_bounds) {
+                        emit(eid, attr.id, val);
+                    }
+                }
+                return Ok(out);
+            }
+
+            // Scan attribute via AEVT (+ entity range pushdown if any)
+            for (eid, val) in now_scan_aevt_range(self.view, active_schema, attr.id, e_min, e_max)?
+            {
+                emit(eid, attr.id, val);
+            }
+            return Ok(out);
+        }
+
+        // Unbound `e` and unbound `a`: full EAVT + RamOverlay Now scan
+        for (eid, aid, val) in now_scan_all_datoms(self.view, active_schema, e_min, e_max)? {
+            emit(eid, aid, val);
+        }
+
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_temporal_pattern(
+        &self,
+        current_rel: &Relation,
+        e_const: Option<EntityId>,
+        e_var: Option<VarId>,
+        a_const: Option<&Attribute>,
+        a_var: Option<VarId>,
+        v_term: &Term,
+        typed_v_lit: Option<&Value>,
+        v_var: Option<VarId>,
+        tx_const: Option<u64>,
+        tx_var: Option<VarId>,
+        op_const: Option<bool>,
+        op_var: Option<VarId>,
+        static_ranges: &AHashMap<VarId, Vec<RangeBound>>,
+        active_schema: &SchemaMap,
+        many_attrs: &AHashSet<AttributeId>,
+    ) -> Result<Relation, MesoError> {
+        let mut out_vars = Vec::with_capacity(5);
+        let e_pos = append_new_var(&mut out_vars, e_var);
+        let a_pos = append_new_var(&mut out_vars, a_var);
+        let v_pos = append_new_var(&mut out_vars, v_var);
+        let tx_pos = append_new_var(&mut out_vars, tx_var);
+        let op_pos = append_new_var(&mut out_vars, op_var);
+
+        let e_bounds = e_var
+            .and_then(|vid| static_ranges.get(&vid))
+            .and_then(|b| compute_entity_id_bounds(b));
+        if let Some((lo, hi)) = e_bounds
+            && lo > hi
+        {
+            return Ok(Relation::empty(out_vars));
+        }
+
+        // If `current_rel` already binds `e_var` to a small set of entity IDs, push them down
+        // to `TemporalScanner` so Parquet ZoneMaps and BloomFilters prune irrelevant row groups.
+        let mut bound_e_set: Option<BTreeSet<EntityId>> = None;
+        if e_const.is_none()
+            && let Some(ev) = e_var
+            && let Some(ci) = current_rel.col_index(ev)
+            && current_rel.rows <= INDEX_PROBE_ROW_THRESHOLD
+        {
+            let mut set = BTreeSet::new();
+            for r in 0..current_rel.rows {
+                if let Some(eid) = value_as_entity_id(&current_rel.row(r)[ci]) {
+                    if let Some((lo, hi)) = e_bounds
+                        && (eid < lo || eid > hi)
+                    {
+                        continue;
+                    }
+                    set.insert(eid);
+                }
+            }
+            if set.is_empty() {
+                return Ok(Relation::empty(out_vars));
+            }
+            bound_e_set = Some(set);
+        }
+
+        let mut rows = Vec::new();
+        if let Some(ref eset) = bound_e_set
+            && eset.len() <= 16
+        {
+            for &eid in eset {
+                let filter = ScanFilter {
+                    entity_id: Some(eid),
+                    attr_id: a_const.map(|a| a.id),
+                    valid_at: self.as_of,
+                    as_of_tx: self.as_of_tx,
+                    history: self.history,
+                    ..Default::default()
+                };
+                rows.extend(temporal::scan_temporal(
+                    &self.view.compacted_files,
+                    &self.view.volatile_files,
+                    &self.view.ram_batches,
+                    many_attrs,
+                    &filter,
+                )?);
+            }
+        } else {
+            let entity_range = if let Some(ref eset) = bound_e_set {
+                let lo = *eset.first().unwrap();
+                let hi = *eset.last().unwrap();
+                Some((lo, hi))
+            } else {
+                e_bounds
+            };
+
+            let filter = ScanFilter {
+                entity_id: e_const,
+                entity_range,
+                attr_id: a_const.map(|a| a.id),
+                valid_at: self.as_of,
+                as_of_tx: self.as_of_tx,
+                history: self.history,
+                ..Default::default()
+            };
+            rows = temporal::scan_temporal(
+                &self.view.compacted_files,
+                &self.view.volatile_files,
+                &self.view.ram_batches,
+                many_attrs,
+                &filter,
+            )?;
+        }
+
+        let mut out = Relation::with_capacity(out_vars.clone(), rows.len());
+        let mut row_buf = vec![Value::Boolean(false); out_vars.len()];
+
+        for row in rows {
+            if let Some(ref eset) = bound_e_set
+                && !eset.contains(&row.e)
+            {
+                continue;
+            }
+            if active_schema.get_by_id(row.a).is_none() {
+                continue;
+            }
+            if let Some(expected_tx) = tx_const
+                && row.t != expected_tx
+            {
+                continue;
+            }
+            if let Some(expected_op) = op_const
+                && row.op != expected_op
+            {
+                continue;
+            }
+            if let Some(lit) = typed_v_lit {
+                if a_const.is_some() {
+                    if &row.v != lit {
+                        continue;
+                    }
+                } else if !untyped_literal_matches(v_term, &row.v) {
+                    continue;
+                }
+            }
+
+            // Same-pattern repeated-variable consistency checks
+            let e_val = Value::Ref(row.e);
+            let a_val = Value::Int64(i64::from(row.a));
+            let tx_val = Value::Ref(row.t);
+            let op_val = Value::Boolean(row.op);
+
+            if e_var.is_some() && e_var == v_var && !values_join_equal(&e_val, &row.v) {
+                continue;
+            }
+            if e_var.is_some() && e_var == a_var && row.e != u64::from(row.a) {
+                continue;
+            }
+            if e_var.is_some() && e_var == tx_var && row.e != row.t {
+                continue;
+            }
+            if a_var.is_some() && a_var == v_var && !values_join_equal(&a_val, &row.v) {
+                continue;
+            }
+            if v_var.is_some() && v_var == tx_var && !values_join_equal(&row.v, &tx_val) {
+                continue;
+            }
+            if v_var.is_some() && v_var == op_var && !values_join_equal(&row.v, &op_val) {
+                continue;
+            }
+
+            if let Some(p) = e_pos {
+                row_buf[p] = e_val;
+            }
+            if let Some(p) = a_pos {
+                row_buf[p] = a_val;
+            }
+            if let Some(p) = v_pos {
+                row_buf[p] = row.v;
+            }
+            if let Some(p) = tx_pos {
+                row_buf[p] = tx_val;
+            }
+            if let Some(p) = op_pos {
+                row_buf[p] = op_val;
+            }
+            out.push_row_slice(&row_buf);
+        }
+
+        Ok(out)
+    }
+
+    // =========================================================================
+    // Cycle-Safe Semi-Naive Recursive Rule Engine (`RuleSet`)
+    // =========================================================================
+
+    fn evaluate_ruleset(
+        &self,
+        ruleset: &RuleSet,
+        active_schema: &SchemaMap,
+        use_now_indexes: bool,
+        many_attrs: &AHashSet<AttributeId>,
+    ) -> Result<RuleStore, MesoError> {
+        let mut rules_by_name: AHashMap<String, Vec<&RuleDef>> = AHashMap::new();
+        let mut rule_order: Vec<String> = Vec::new();
+
+        for def in &ruleset.rules {
+            let name = &def.head.name;
+            if let Some(existing) = rules_by_name.get_mut(name) {
+                if existing[0].head.args.len() != def.head.args.len() {
+                    return Err(MesoError::PlanError(format!(
+                        "Inconsistent arity for rule {}: expected {}, got {}",
+                        name,
+                        existing[0].head.args.len(),
+                        def.head.args.len()
+                    )));
+                }
+                existing.push(def);
+            } else {
+                rule_order.push(name.clone());
+                rules_by_name.insert(name.clone(), vec![def]);
+            }
+
+            // Validate every head variable appears in the rule body
+            let mut body_vars = Vec::new();
+            collect_all_var_names_in_clauses(&def.body, &mut body_vars);
+            let body_set: AHashSet<&str> = body_vars.iter().map(String::as_str).collect();
+            for head_arg in &def.head.args {
+                if !body_set.contains(head_arg.as_str()) {
+                    return Err(MesoError::PlanError(format!(
+                        "Unbound variable {} in rule {}",
+                        head_arg, name
+                    )));
+                }
+            }
+        }
+
+        // Compute topological SCC strata so non-recursive / lower-stratum rules complete
+        // before higher strata (including stratified `not` over rules).
+        let strata = compute_rule_strata(&rule_order, &rules_by_name);
+
+        let mut completed_store: RuleStore = AHashMap::with_capacity(rules_by_name.len());
+
+        for stratum in strata {
+            let stratum_set: AHashSet<&str> = stratum.iter().map(String::as_str).collect();
+
+            let mut total_sets: AHashMap<String, AHashSet<Vec<Value>>> = AHashMap::new();
+            let mut total_rows: AHashMap<String, Vec<Vec<Value>>> = AHashMap::new();
+            let mut delta_rows: AHashMap<String, Vec<Vec<Value>>> = AHashMap::new();
+
+            for rname in &stratum {
+                total_sets.insert(rname.clone(), AHashSet::new());
+                total_rows.insert(rname.clone(), Vec::new());
+                delta_rows.insert(rname.clone(), Vec::new());
+            }
+
+            // 1. Evaluate base rule definitions (those that do NOT reference any rule in `stratum_set`)
+            for rname in &stratum {
+                let defs = &rules_by_name[rname];
+                for def in defs {
+                    let stratum_calls = count_stratum_rule_calls(&def.body, &stratum_set);
+                    if stratum_calls > 0 {
+                        continue;
+                    }
+
+                    let derived = self.eval_rule_def_once(
+                        def,
+                        active_schema,
+                        use_now_indexes,
+                        many_attrs,
+                        &completed_store,
+                    )?;
+
+                    let t_set = total_sets.get_mut(rname).unwrap();
+                    let t_vec = total_rows.get_mut(rname).unwrap();
+                    let d_vec = delta_rows.get_mut(rname).unwrap();
+
+                    for tuple in derived {
+                        if t_set.insert(tuple.clone()) {
+                            t_vec.push(tuple.clone());
+                            d_vec.push(tuple);
+                        }
+                    }
+                }
+            }
+
+            // 2. Semi-Naive Iterative Fixed-Point Loop for recursive definitions in this stratum
+            let has_recursive_defs = stratum.iter().any(|rname| {
+                rules_by_name[rname]
+                    .iter()
+                    .any(|def| count_stratum_rule_calls(&def.body, &stratum_set) > 0)
+            });
+
+            if has_recursive_defs {
+                let mut iter = 0usize;
+                loop {
+                    if delta_rows.values().all(Vec::is_empty) {
+                        break;
+                    }
+                    if iter >= MAX_RULE_ITERATIONS {
+                        return Err(MesoError::PlanError(format!(
+                            "Recursive rule exceeded MAX_RULE_ITERATIONS ({})",
+                            MAX_RULE_ITERATIONS
+                        )));
+                    }
+                    iter += 1;
+
+                    let mut next_deltas: AHashMap<String, Vec<Vec<Value>>> =
+                        stratum.iter().map(|n| (n.clone(), Vec::new())).collect();
+
+                    for rname in &stratum {
+                        let defs = &rules_by_name[rname];
+                        for def in defs {
+                            let call_positions =
+                                top_level_stratum_call_indices(&def.body, &stratum_set);
+
+                            if call_positions.is_empty() {
+                                // Stratum call is nested inside `Or`; evaluate with current `total_rows`
+                                let mut env = completed_store.clone();
+                                for sname in &stratum {
+                                    env.insert(
+                                        sname.clone(),
+                                        CompiledRuleTable {
+                                            arity: rules_by_name[sname][0].head.args.len(),
+                                            rows: total_rows[sname].clone(),
+                                        },
+                                    );
+                                }
+                                let derived = self.eval_rule_def_once(
+                                    def,
+                                    active_schema,
+                                    use_now_indexes,
+                                    many_attrs,
+                                    &env,
+                                )?;
+                                let t_set = total_sets.get(rname).unwrap();
+                                let nd = next_deltas.get_mut(rname).unwrap();
+                                for tuple in derived {
+                                    if !t_set.contains(&tuple) {
+                                        nd.push(tuple);
+                                    }
+                                }
+                            } else {
+                                // Standard Semi-Naive: for each top-level stratum call `k`,
+                                // substitute `delta_rows` at `call_positions[k]` and `total_rows` elsewhere!
+                                for &focus_clause_idx in &call_positions {
+                                    let WhereClause::RuleExpr {
+                                        rule_name: ref focus_rule,
+                                        ..
+                                    } = def.body[focus_clause_idx]
+                                    else {
+                                        continue;
+                                    };
+                                    if delta_rows[focus_rule].is_empty() {
+                                        continue;
+                                    }
+
+                                    let mut env = completed_store.clone();
+                                    for sname in &stratum {
+                                        env.insert(
+                                            sname.clone(),
+                                            CompiledRuleTable {
+                                                arity: rules_by_name[sname][0].head.args.len(),
+                                                rows: total_rows[sname].clone(),
+                                            },
+                                        );
+                                    }
+
+                                    // Rewrite the focused RuleExpr to read from a synthetic `__delta` rule entry
+                                    let delta_key =
+                                        format!("__delta_{}_{}", focus_rule, focus_clause_idx);
+                                    env.insert(
+                                        delta_key.clone(),
+                                        CompiledRuleTable {
+                                            arity: rules_by_name[focus_rule][0].head.args.len(),
+                                            rows: delta_rows[focus_rule].clone(),
+                                        },
+                                    );
+
+                                    let mut rewritten_body = def.body.clone();
+                                    if let WhereClause::RuleExpr { rule_name, .. } =
+                                        &mut rewritten_body[focus_clause_idx]
+                                    {
+                                        *rule_name = delta_key;
+                                    }
+                                    let rewritten_def = RuleDef {
+                                        head: def.head.clone(),
+                                        body: rewritten_body,
+                                    };
+
+                                    let derived = self.eval_rule_def_once(
+                                        &rewritten_def,
+                                        active_schema,
+                                        use_now_indexes,
+                                        many_attrs,
+                                        &env,
+                                    )?;
+
+                                    let t_set = total_sets.get(rname).unwrap();
+                                    let nd = next_deltas.get_mut(rname).unwrap();
+                                    for tuple in derived {
+                                        if !t_set.contains(&tuple) {
+                                            nd.push(tuple);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Merge `next_deltas` into `total_sets` / `total_rows` and advance `delta_rows`
+                    for sname in &stratum {
+                        let incoming = next_deltas.remove(sname).unwrap_or_default();
+                        let t_set = total_sets.get_mut(sname).unwrap();
+                        let t_vec = total_rows.get_mut(sname).unwrap();
+                        let mut dedup_delta = Vec::new();
+
+                        for tuple in incoming {
+                            if t_set.insert(tuple.clone()) {
+                                t_vec.push(tuple.clone());
+                                dedup_delta.push(tuple);
+                            }
+                        }
+                        delta_rows.insert(sname.clone(), dedup_delta);
+                    }
+                }
+            }
+
+            for sname in stratum {
+                let arity = rules_by_name[&sname][0].head.args.len();
+                let rows = total_rows.remove(&sname).unwrap_or_default();
+                completed_store.insert(sname, CompiledRuleTable { arity, rows });
+            }
+        }
+
+        Ok(completed_store)
+    }
+
+    fn eval_rule_def_once(
+        &self,
+        def: &RuleDef,
+        active_schema: &SchemaMap,
+        use_now_indexes: bool,
+        many_attrs: &AHashSet<AttributeId>,
+        env: &RuleStore,
+    ) -> Result<Vec<Vec<Value>>, MesoError> {
+        let mut interner = VarInterner::new();
+        let body_rel = self.eval_clauses(
+            &def.body,
+            Relation::unit(),
+            &mut interner,
+            active_schema,
+            use_now_indexes,
+            many_attrs,
+            env,
+        )?;
+
+        let mut head_col_indices = Vec::with_capacity(def.head.args.len());
+        for arg in &def.head.args {
+            let vid = interner.lookup(arg).ok_or_else(|| {
+                MesoError::PlanError(format!(
+                    "Unbound variable {} in rule {}",
+                    arg, def.head.name
+                ))
+            })?;
+            let ci = body_rel.col_index(vid).ok_or_else(|| {
+                MesoError::PlanError(format!(
+                    "Unbound variable {} in rule {}",
+                    arg, def.head.name
+                ))
+            })?;
+            head_col_indices.push(ci);
+        }
+
+        if body_rel.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut seen: AHashSet<Vec<Value>> = AHashSet::with_capacity(body_rel.rows);
+        let mut out = Vec::with_capacity(body_rel.rows);
+
+        for r in 0..body_rel.rows {
+            let row = body_rel.row(r);
+            let mut tuple = Vec::with_capacity(head_col_indices.len());
+            for &ci in &head_col_indices {
+                tuple.push(row[ci].clone());
+            }
+            if seen.insert(tuple.clone()) {
+                out.push(tuple);
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+// =============================================================================
+// Direct Now-Mode Index Helpers (`AEVT`, `VAET`, `EAVT` + `RamOverlay` Merge)
+// =============================================================================
+
+fn now_scan_aevt_range(
+    view: &WorldView,
+    schema: &SchemaMap,
+    a: AttributeId,
+    start_e: EntityId,
+    end_e: EntityId,
+) -> Result<Vec<(EntityId, Value)>, MesoError> {
+    if start_e > end_e {
+        return Ok(Vec::new());
+    }
+
+    let has_ram = view
+        .ram_overlay
+        .aevt
+        .range((a, start_e, 0)..=(a, end_e, u128::MAX))
+        .next()
+        .is_some();
+
+    if !has_ram {
+        return view.aevt_index.range_scan(a, start_e, end_e);
+    }
+
+    let is_many = schema
+        .get_by_id(a)
+        .is_some_and(|attr| attr.cardinality == Cardinality::Many);
+    let mut merged: BTreeMap<(EntityId, u128), Value> = BTreeMap::new();
+
+    for (e, v) in view.aevt_index.range_scan(a, start_e, end_e)? {
+        let h = if is_many { hash_value(&v) } else { 0 };
+        merged.insert((e, h), v);
+    }
+
+    for (&(_, e, h), opt_v) in view
+        .ram_overlay
+        .aevt
+        .range((a, start_e, 0)..=(a, end_e, u128::MAX))
+    {
+        match opt_v {
+            Some(v) => {
+                merged.insert((e, h), v.clone());
+            }
+            None => {
+                merged.remove(&(e, h));
+            }
+        }
+    }
+
+    Ok(merged.into_iter().map(|((e, _), v)| (e, v)).collect())
+}
+
+fn now_reverse_refs(
+    view: &WorldView,
+    schema: &SchemaMap,
+    target_e: EntityId,
+    a: AttributeId,
+) -> Result<Vec<EntityId>, MesoError> {
+    let mut sources = view.now_get_reverse_refs(target_e, a)?;
+    let is_many = schema
+        .get_by_id(a)
+        .is_some_and(|attr| attr.cardinality == Cardinality::Many);
+    if !is_many && !view.ram_overlay.eavt.is_empty() {
+        sources.retain(
+            |&source_e| match view.ram_overlay.eavt.get(&(source_e, a, 0)) {
+                Some(Some(Value::Ref(curr_target))) => *curr_target == target_e,
+                Some(_) => false,
+                None => true,
+            },
+        );
+    }
+    Ok(sources)
+}
+
+fn now_scan_all_datoms(
+    view: &WorldView,
+    active_schema: &SchemaMap,
+    start_e: EntityId,
+    end_e: EntityId,
+) -> Result<Vec<(EntityId, AttributeId, Value)>, MesoError> {
+    if start_e > end_e {
+        return Ok(Vec::new());
+    }
+
+    let start_key = EavtKey {
+        e: start_e,
+        a: 0,
+        _pad: 0,
+        v_hi: 0,
+        v_lo: 0,
+    };
+    let end_key = EavtKey {
+        e: end_e,
+        a: u32::MAX,
+        _pad: 0,
+        v_hi: u64::MAX,
+        v_lo: u64::MAX,
+    };
+
+    let kvs = view.eavt_index.core.range_scan(start_key, end_key)?;
+    let has_ram = view
+        .ram_overlay
+        .eavt
+        .range((start_e, 0, 0)..=(end_e, u32::MAX, u128::MAX))
+        .next()
+        .is_some();
+
+    if !has_ram {
+        let mut out = Vec::with_capacity(kvs.len());
+        for (k, cell) in kvs {
+            if active_schema.get_by_id(k.a).is_some() {
+                out.push((k.e, k.a, view.eavt_index.core.decode_value(&cell)?));
+            }
+        }
+        return Ok(out);
+    }
+
+    let mut merged: BTreeMap<(EntityId, AttributeId, u128), Value> = BTreeMap::new();
+    for (k, cell) in kvs {
+        if let Some(attr) = active_schema.get_by_id(k.a) {
+            let val = view.eavt_index.core.decode_value(&cell)?;
+            let h = if attr.cardinality == Cardinality::Many {
+                hash_value(&val)
+            } else {
+                0
+            };
+            merged.insert((k.e, k.a, h), val);
+        }
+    }
+
+    for (&(e, a, h), opt_v) in view
+        .ram_overlay
+        .eavt
+        .range((start_e, 0, 0)..=(end_e, u32::MAX, u128::MAX))
+    {
+        if active_schema.get_by_id(a).is_none() {
+            continue;
+        }
+        match opt_v {
+            Some(v) => {
+                merged.insert((e, a, h), v.clone());
+            }
+            None => {
+                merged.remove(&(e, a, h));
+            }
+        }
+    }
+
+    Ok(merged.into_iter().map(|((e, a, _), v)| (e, a, v)).collect())
+}
+
+// =============================================================================
+// AST Analysis, Type Coercion, Range Bounds & SCC Stratification Helpers
+// =============================================================================
+
+fn query_uses_tx_or_op(query: &Query, ruleset: Option<&RuleSet>) -> bool {
+    if clauses_use_tx_or_op(&query.where_clauses) {
+        return true;
+    }
+    if let Some(rs) = ruleset {
+        for rule in &rs.rules {
+            if clauses_use_tx_or_op(&rule.body) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn clauses_use_tx_or_op(clauses: &[WhereClause]) -> bool {
+    for clause in clauses {
+        match clause {
+            WhereClause::DataPattern { tx, op, .. } => {
+                if tx.is_some() || op.is_some() {
+                    return true;
+                }
+            }
+            WhereClause::Or { clauses: sub, .. } | WhereClause::Not { clauses: sub, .. } => {
+                if clauses_use_tx_or_op(sub) {
+                    return true;
+                }
+            }
+            WhereClause::RuleExpr { .. } | WhereClause::Function { .. } => {}
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_literal_term(term: &Term) -> bool {
+    matches!(
+        term,
+        Term::String(_) | Term::Integer(_) | Term::Float(_) | Term::Boolean(_) | Term::Keyword(_)
+    )
+}
+
+#[inline]
+fn literal_term_to_value(term: &Term) -> Option<Value> {
+    match term {
+        Term::String(s) => Some(Value::String(s.clone())),
+        Term::Integer(i) => Some(Value::Int64(*i)),
+        Term::Float(f) => Some(Value::Float64(canonicalize_f64(*f))),
+        Term::Boolean(b) => Some(Value::Boolean(*b)),
+        Term::Keyword(k) => Some(Value::Keyword(k.clone())),
+        _ => None,
+    }
+}
+
+fn coerce_literal_for_attr(term: &Term, vt: &ValueType) -> Option<Value> {
+    match (vt, term) {
+        (ValueType::Boolean, Term::Boolean(b)) => Some(Value::Boolean(*b)),
+        (ValueType::Int64, Term::Integer(i)) => Some(Value::Int64(*i)),
+        (ValueType::Float64, Term::Float(f)) => Some(Value::Float64(canonicalize_f64(*f))),
+        (ValueType::Float64, Term::Integer(i)) => Some(Value::Float64(canonicalize_f64(*i as f64))),
+        (ValueType::String, Term::String(s)) => Some(Value::String(s.clone())),
+        (ValueType::Ref, Term::Integer(i)) if *i >= 0 => Some(Value::Ref(*i as u64)),
+        (ValueType::Timestamp, Term::Integer(i)) => Some(Value::Timestamp(*i)),
+        (ValueType::Keyword, Term::Keyword(k)) => Some(Value::Keyword(k.clone())),
+        _ => None,
+    }
+}
+
+fn untyped_literal_matches(term: &Term, val: &Value) -> bool {
+    match term {
+        Term::String(s) => matches!(val, Value::String(vs) if vs == s),
+        Term::Keyword(k) => matches!(val, Value::Keyword(vk) if vk == k),
+        Term::Boolean(b) => matches!(val, Value::Boolean(vb) if vb == b),
+        Term::Float(f) => match val {
+            Value::Float64(vf) => canonicalize_f64(*vf).to_bits() == canonicalize_f64(*f).to_bits(),
+            _ => false,
+        },
+        Term::Integer(i) => match val {
+            Value::Int64(vi) => vi == i,
+            Value::Ref(vr) => *i >= 0 && *vr == (*i as u64),
+            Value::Timestamp(vt) => vt == i,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn value_matches_schema_type(val: &Value, vt: &ValueType) -> bool {
+    matches!(
+        (vt, val),
+        (ValueType::Boolean, Value::Boolean(_))
+            | (ValueType::Int64, Value::Int64(_))
+            | (ValueType::Float64, Value::Float64(_))
+            | (ValueType::String, Value::String(_))
+            | (ValueType::Ref, Value::Ref(_))
+            | (ValueType::Timestamp, Value::Timestamp(_))
+            | (ValueType::Uuid, Value::Uuid(_))
+            | (ValueType::Keyword, Value::Keyword(_))
+            | (ValueType::Decimal, Value::Decimal { .. })
+            | (ValueType::Bytes, Value::Bytes(_))
+    )
+}
+
+fn validate_homogeneous_column(vals: &[Value]) -> Result<(), MesoError> {
+    if vals.len() <= 1 {
+        return Ok(());
+    }
+    let first_disc = std::mem::discriminant(&vals[0]);
+    for v in &vals[1..] {
+        if std::mem::discriminant(v) != first_disc {
+            return Err(MesoError::InvalidQuery(
+                "Mixed types in :in collection/relation column".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn build_dedup_var_relation(
+    var_names: &[String],
+    rows: &[Vec<Value>],
+    interner: &mut VarInterner,
+) -> Result<Relation, MesoError> {
+    let mut unique_vars = Vec::with_capacity(var_names.len());
+    let mut col_map = Vec::with_capacity(var_names.len());
+    let mut dup_checks = Vec::new();
+
+    for (i, vname) in var_names.iter().enumerate() {
+        let vid = interner.get_or_intern(vname)?;
+        if let Some(pos) = unique_vars.iter().position(|&v| v == vid) {
+            dup_checks.push((col_map[pos], i));
+        } else {
+            unique_vars.push(vid);
+            col_map.push(i);
+        }
+    }
+
+    let mut out = Relation::with_capacity(unique_vars.clone(), rows.len());
+    let mut buf = Vec::with_capacity(unique_vars.len());
+    'row_loop: for row in rows {
+        for &(c1, c2) in &dup_checks {
+            if !values_join_equal(&row[c1], &row[c2]) {
+                continue 'row_loop;
+            }
+        }
+        buf.clear();
+        for &ci in &col_map {
+            buf.push(row[ci].clone());
+        }
+        out.push_row_slice(&buf);
+    }
+    Ok(out)
+}
+
+#[inline]
+fn append_new_var(out_vars: &mut Vec<VarId>, var_opt: Option<VarId>) -> Option<usize> {
+    if let Some(vid) = var_opt
+        && !out_vars.contains(&vid)
+    {
+        let pos = out_vars.len();
+        out_vars.push(vid);
+        return Some(pos);
+    }
+    None
+}
+
+fn extend_empty_relation(
+    current_rel: &Relation,
+    terms: &[&Term],
+    tx_term: Option<&Term>,
+    op_term: Option<&Term>,
+    interner: &mut VarInterner,
+) -> Result<Relation, MesoError> {
+    let mut out_vars = current_rel.vars.clone();
+    for term in terms {
+        if let Term::Variable(v) = term {
+            let vid = interner.get_or_intern(v)?;
+            if !out_vars.contains(&vid) {
+                out_vars.push(vid);
+            }
+        }
+    }
+    if let Some(Term::Variable(v)) = tx_term {
+        let vid = interner.get_or_intern(v)?;
+        if !out_vars.contains(&vid) {
+            out_vars.push(vid);
+        }
+    }
+    if let Some(Term::Variable(v)) = op_term {
+        let vid = interner.get_or_intern(v)?;
+        if !out_vars.contains(&vid) {
+            out_vars.push(vid);
+        }
+    }
+    Ok(Relation::empty(out_vars))
+}
+
+fn collect_positive_vars_in_clause(
+    clause: &WhereClause,
+    interner: &mut VarInterner,
+    out: &mut AHashSet<VarId>,
+) -> Result<(), MesoError> {
+    match clause {
+        WhereClause::DataPattern { e, a, v, tx, op } => {
+            for t in [Some(e), Some(a), Some(v), tx.as_ref(), op.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                if let Term::Variable(name) = t {
+                    out.insert(interner.get_or_intern(name)?);
+                }
+            }
+        }
+        WhereClause::RuleExpr { args, .. } => {
+            for arg in args {
+                if let Term::Variable(name) = arg {
+                    out.insert(interner.get_or_intern(name)?);
+                }
+            }
+        }
+        WhereClause::Function { binding, args, .. } => {
+            for arg in args {
+                if let Term::Variable(name) = arg {
+                    let _ = interner.get_or_intern(name)?;
+                }
+            }
+            if let Some(b) = binding {
+                match b {
+                    crate::ast::Binding::Scalar(v) => {
+                        out.insert(interner.get_or_intern(v)?);
+                    }
+                    crate::ast::Binding::Tuple(vs) | crate::ast::Binding::Relation(vs) => {
+                        for v in vs {
+                            out.insert(interner.get_or_intern(v)?);
+                        }
+                    }
+                }
+            }
+        }
+        WhereClause::Or {
+            join_vars,
+            clauses: sub,
+        } => {
+            if let Some(jvars) = join_vars {
+                for v in jvars {
+                    out.insert(interner.get_or_intern(v)?);
+                }
+            } else if let Some(first) = sub.first() {
+                collect_positive_vars_in_clause(first, interner, out)?;
+            }
+            for c in sub {
+                let mut dummy = AHashSet::new();
+                collect_positive_vars_in_clause(c, interner, &mut dummy)?;
+            }
+        }
+        WhereClause::Not {
+            join_vars,
+            clauses: sub,
+        } => {
+            if let Some(jvars) = join_vars {
+                for v in jvars {
+                    let _ = interner.get_or_intern(v)?;
+                }
+            }
+            for c in sub {
+                let mut dummy = AHashSet::new();
+                collect_positive_vars_in_clause(c, interner, &mut dummy)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_all_var_names_in_clauses(clauses: &[WhereClause], out: &mut Vec<String>) {
+    #[inline]
+    fn push_unique(out: &mut Vec<String>, s: &str) {
+        if !out.iter().any(|existing| existing == s) {
+            out.push(s.to_string());
+        }
+    }
+
+    for clause in clauses {
+        match clause {
+            WhereClause::DataPattern { e, a, v, tx, op } => {
+                for t in [Some(e), Some(a), Some(v), tx.as_ref(), op.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Term::Variable(s) = t {
+                        push_unique(out, s);
+                    }
+                }
+            }
+            WhereClause::RuleExpr { args, .. } => {
+                for arg in args {
+                    if let Term::Variable(s) = arg {
+                        push_unique(out, s);
+                    }
+                }
+            }
+            WhereClause::Function { args, binding, .. } => {
+                for arg in args {
+                    if let Term::Variable(s) = arg {
+                        push_unique(out, s);
+                    }
+                }
+                if let Some(b) = binding {
+                    match b {
+                        crate::ast::Binding::Scalar(s) => push_unique(out, s),
+                        crate::ast::Binding::Tuple(vs) | crate::ast::Binding::Relation(vs) => {
+                            for s in vs {
+                                push_unique(out, s);
+                            }
+                        }
+                    }
+                }
+            }
+            WhereClause::Or {
+                join_vars,
+                clauses: sub,
+            }
+            | WhereClause::Not {
+                join_vars,
+                clauses: sub,
+            } => {
+                if let Some(jvars) = join_vars {
+                    for s in jvars {
+                        push_unique(out, s);
+                    }
+                }
+                collect_all_var_names_in_clauses(sub, out);
+            }
+        }
+    }
+}
+
+fn branch_requires_outer_seed(
+    branch_clause: &WhereClause,
+    current_rel: &Relation,
+    interner: &VarInterner,
+) -> bool {
+    match branch_clause {
+        WhereClause::Function { args, .. } => args.iter().any(|a| {
+            if let Term::Variable(v) = a
+                && let Some(vid) = interner.lookup(v)
+            {
+                current_rel.col_index(vid).is_some()
+            } else {
+                false
+            }
+        }),
+        WhereClause::Not { .. } => true,
+        WhereClause::Or { clauses, .. } => clauses
+            .iter()
+            .any(|c| branch_requires_outer_seed(c, current_rel, interner)),
+        _ => false,
+    }
+}
+
+fn branch_shares_vars_with(
+    branch_clause: &WhereClause,
+    current_rel: &Relation,
+    interner: &VarInterner,
+) -> bool {
+    let mut names = Vec::new();
+    collect_all_var_names_in_clauses(std::slice::from_ref(branch_clause), &mut names);
+    names.iter().any(|n| {
+        interner
+            .lookup(n)
+            .is_some_and(|vid| current_rel.col_index(vid).is_some())
+    })
+}
+
+fn extract_static_range_bounds(
+    clauses: &[WhereClause],
+    interner: &VarInterner,
+) -> AHashMap<VarId, Vec<RangeBound>> {
+    let mut map: AHashMap<VarId, Vec<RangeBound>> = AHashMap::new();
+    for clause in clauses {
+        let WhereClause::Function {
+            fn_name,
+            args,
+            binding: None,
+        } = clause
+        else {
+            continue;
+        };
+        if args.len() != 2 {
+            continue;
+        }
+
+        let canonical_op: Option<(&str, &'static str, Value)> = match (&args[0], &args[1]) {
+            (Term::Variable(v), lit) if is_literal_term(lit) => {
+                let op = match fn_name.as_str() {
+                    ">" => Some(">"),
+                    ">=" => Some(">="),
+                    "<" => Some("<"),
+                    "<=" => Some("<="),
+                    _ => None,
+                };
+                op.and_then(|o| literal_term_to_value(lit).map(|val| (v.as_str(), o, val)))
+            }
+            (lit, Term::Variable(v)) if is_literal_term(lit) => {
+                let flipped = match fn_name.as_str() {
+                    ">" => Some("<"),
+                    ">=" => Some("<="),
+                    "<" => Some(">"),
+                    "<=" => Some(">="),
+                    _ => None,
+                };
+                flipped.and_then(|o| literal_term_to_value(lit).map(|val| (v.as_str(), o, val)))
+            }
+            _ => None,
+        };
+
+        if let Some((vname, op, val)) = canonical_op
+            && let Some(vid) = interner.lookup(vname)
+        {
+            map.entry(vid).or_default().push(RangeBound { op, val });
+        }
+    }
+    map
+}
+
+fn compute_entity_id_bounds(bounds: &[RangeBound]) -> Option<(EntityId, EntityId)> {
+    let mut lo = 0u64;
+    let mut hi = u64::MAX;
+    let mut applied = false;
+
+    for b in bounds {
+        let lim_i128 = match b.val {
+            Value::Int64(i) => i128::from(i),
+            Value::Ref(u) => i128::from(u),
+            _ => continue,
+        };
+        applied = true;
+        match b.op {
+            ">" => {
+                if lim_i128 >= i128::from(u64::MAX) {
+                    return Some((1, 0)); // Empty range
+                }
+                if lim_i128 >= 0 {
+                    lo = lo.max((lim_i128 as u64) + 1);
+                }
+            }
+            ">=" => {
+                if lim_i128 > i128::from(u64::MAX) {
+                    return Some((1, 0));
+                }
+                if lim_i128 > 0 {
+                    lo = lo.max(lim_i128 as u64);
+                }
+            }
+            "<" => {
+                if lim_i128 <= 0 {
+                    return Some((1, 0));
+                }
+                if lim_i128 <= i128::from(u64::MAX) {
+                    hi = hi.min((lim_i128 as u64) - 1);
+                }
+            }
+            "<=" => {
+                if lim_i128 < 0 {
+                    return Some((1, 0));
+                }
+                if lim_i128 <= i128::from(u64::MAX) {
+                    hi = hi.min(lim_i128 as u64);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if applied { Some((lo, hi)) } else { None }
+}
+
+fn compute_avet_sort_bounds(bounds: &[RangeBound], vt: &ValueType) -> Option<(u64, u64)> {
+    let mut v_min = 0u64;
+    let mut v_max = u64::MAX;
+    let mut applied = false;
+
+    for b in bounds {
+        let coerced = match (vt, &b.val) {
+            (ValueType::Int64, Value::Int64(i)) => Some(Value::Int64(*i)),
+            (ValueType::Float64, Value::Float64(f)) => Some(Value::Float64(*f)),
+            (ValueType::Float64, Value::Int64(i)) => Some(Value::Float64(*i as f64)),
+            (ValueType::String, Value::String(s)) => Some(Value::String(s.clone())),
+            (ValueType::Keyword, Value::Keyword(k)) => Some(Value::Keyword(k.clone())),
+            (ValueType::Timestamp, Value::Int64(i)) => Some(Value::Timestamp(*i)),
+            (ValueType::Timestamp, Value::Timestamp(t)) => Some(Value::Timestamp(*t)),
+            (ValueType::Ref, Value::Int64(i)) if *i >= 0 => Some(Value::Ref(*i as u64)),
+            (ValueType::Ref, Value::Ref(u)) => Some(Value::Ref(*u)),
+            (ValueType::Decimal, Value::Int64(i)) => Some(Value::decimal(i128::from(*i), 0)),
+            (ValueType::Decimal, Value::Decimal { mantissa, scale }) => {
+                Some(Value::decimal(*mantissa, *scale))
+            }
+            _ => None,
+        };
+
+        let Some(cval) = coerced else {
+            continue;
+        };
+        if let Value::Float64(f) = cval
+            && f.is_nan()
+        {
+            return Some((1, 0));
+        }
+
+        let sort_key = encode_value_sort_key(&cval);
+        // Use inclusive sort-key bounds so prefix ties (`String`, `Keyword`, `Decimal`) are never
+        // skipped; exact comparison filtering runs immediately via `value_satisfies_bounds`.
+        match b.op {
+            ">" | ">=" => {
+                v_min = v_min.max(sort_key);
+                applied = true;
+            }
+            "<" | "<=" => {
+                v_max = v_max.min(sort_key);
+                applied = true;
+            }
+            _ => {}
+        }
+    }
+
+    if applied { Some((v_min, v_max)) } else { None }
+}
+
+fn value_satisfies_bounds(val: &Value, bounds: &[RangeBound]) -> bool {
+    for b in bounds {
+        let ord = compare_values_pred(val, &b.val);
+        let ok = match b.op {
+            ">" => ord == Some(Ordering::Greater),
+            ">=" => matches!(ord, Some(Ordering::Greater | Ordering::Equal)),
+            "<" => ord == Some(Ordering::Less),
+            "<=" => matches!(ord, Some(Ordering::Less | Ordering::Equal)),
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn count_stratum_rule_calls(clauses: &[WhereClause], stratum_set: &AHashSet<&str>) -> usize {
+    let mut count = 0;
+    for c in clauses {
+        match c {
+            WhereClause::RuleExpr { rule_name, .. } => {
+                if stratum_set.contains(rule_name.as_str()) {
+                    count += 1;
+                }
+            }
+            WhereClause::Or { clauses: sub, .. } | WhereClause::Not { clauses: sub, .. } => {
+                count += count_stratum_rule_calls(sub, stratum_set);
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+fn top_level_stratum_call_indices(
+    clauses: &[WhereClause],
+    stratum_set: &AHashSet<&str>,
+) -> Vec<usize> {
+    let mut indices = Vec::new();
+    for (idx, c) in clauses.iter().enumerate() {
+        if let WhereClause::RuleExpr { rule_name, .. } = c
+            && stratum_set.contains(rule_name.as_str())
+        {
+            indices.push(idx);
+        }
+    }
+    indices
+}
+
+fn collect_referenced_rules(clauses: &[WhereClause], out: &mut Vec<String>) {
+    for c in clauses {
+        match c {
+            WhereClause::RuleExpr { rule_name, .. } => {
+                if !out.contains(rule_name) {
+                    out.push(rule_name.clone());
+                }
+            }
+            WhereClause::Or { clauses: sub, .. } | WhereClause::Not { clauses: sub, .. } => {
+                collect_referenced_rules(sub, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Tarjan's Strongly Connected Components algorithm: produces topological strata
+/// (dependencies first, mutually recursive rules grouped into the same stratum).
+fn compute_rule_strata(
+    rule_order: &[String],
+    rules_by_name: &AHashMap<String, Vec<&RuleDef>>,
+) -> Vec<Vec<String>> {
+    struct TarjanState<'a> {
+        index: usize,
+        indices: AHashMap<&'a str, usize>,
+        lowlink: AHashMap<&'a str, usize>,
+        stack: Vec<&'a str>,
+        on_stack: AHashSet<&'a str>,
+        strata: Vec<Vec<String>>,
+    }
+
+    fn strongconnect<'a>(
+        v: &'a str,
+        adj: &AHashMap<&'a str, Vec<&'a str>>,
+        st: &mut TarjanState<'a>,
+    ) {
+        st.indices.insert(v, st.index);
+        st.lowlink.insert(v, st.index);
+        st.index += 1;
+        st.stack.push(v);
+        st.on_stack.insert(v);
+
+        if let Some(neighbors) = adj.get(v) {
+            for &w in neighbors {
+                if !st.indices.contains_key(w) {
+                    strongconnect(w, adj, st);
+                    let low_v = st.lowlink[v];
+                    let low_w = st.lowlink[w];
+                    st.lowlink.insert(v, low_v.min(low_w));
+                } else if st.on_stack.contains(w) {
+                    let low_v = st.lowlink[v];
+                    let idx_w = st.indices[w];
+                    st.lowlink.insert(v, low_v.min(idx_w));
+                }
+            }
+        }
+
+        if st.lowlink[v] == st.indices[v] {
+            let mut scc = Vec::new();
+            while let Some(w) = st.stack.pop() {
+                st.on_stack.remove(w);
+                scc.push(w.to_string());
+                if w == v {
+                    break;
+                }
+            }
+            st.strata.push(scc);
+        }
+    }
+
+    let mut adj: AHashMap<&str, Vec<&str>> = AHashMap::with_capacity(rule_order.len());
+    for name in rule_order {
+        let mut refs = Vec::new();
+        if let Some(defs) = rules_by_name.get(name) {
+            for def in defs {
+                collect_referenced_rules(&def.body, &mut refs);
+            }
+        }
+        let mut valid_refs = Vec::new();
+        for r in &refs {
+            if let Some((k, _)) = rules_by_name.get_key_value(r.as_str()) {
+                valid_refs.push(k.as_str());
+            }
+        }
+        adj.insert(name.as_str(), valid_refs);
+    }
+
+    let mut state = TarjanState {
+        index: 0,
+        indices: AHashMap::new(),
+        lowlink: AHashMap::new(),
+        stack: Vec::new(),
+        on_stack: AHashSet::new(),
+        strata: Vec::new(),
+    };
+
+    for name in rule_order {
+        if !state.indices.contains_key(name.as_str()) {
+            strongconnect(name.as_str(), &adj, &mut state);
+        }
+    }
+
+    state.strata
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        bitmap::BitmapStore,
+        btree::{AevtIndex, AvetIndex, EavtIndex, VaetIndex},
+        formatter,
+        overlay::RamOverlay,
+        parser,
+        schema::SchemaTimeline,
+    };
+    use arrow::array::{Array, Int64Array, StringArray};
+    use std::{collections::BTreeSet, path::PathBuf};
+    use tempfile::tempdir;
+
+    struct TestFixture {
+        _dir: tempfile::TempDir,
+        view: WorldView,
+    }
+
+    fn build_fixture<F>(setup: F) -> TestFixture
+    where
+        F: FnOnce(
+            &mut SchemaMap,
+            &mut EavtIndex,
+            &mut AevtIndex,
+            &mut AvetIndex,
+            &mut VaetIndex,
+            &mut BitmapStore,
+        ),
+    {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+
+        let mut schema = SchemaMap::new();
+        let mut eavt = EavtIndex::open(data_dir.join("eavt.idx")).unwrap();
+        let mut aevt = AevtIndex::open(data_dir.join("aevt.idx")).unwrap();
+        let mut avet = AvetIndex::open(data_dir.join("avet.idx")).unwrap();
+        let mut vaet = VaetIndex::open(data_dir.join("vaet.idx")).unwrap();
+        let mut bmp = BitmapStore::open(data_dir.join("bitmaps.idx")).unwrap();
+
+        setup(
+            &mut schema,
+            &mut eavt,
+            &mut aevt,
+            &mut avet,
+            &mut vaet,
+            &mut bmp,
+        );
+
+        eavt.flush().unwrap();
+        aevt.flush().unwrap();
+        avet.flush().unwrap();
+        vaet.flush().unwrap();
+        bmp.flush().unwrap();
+
+        let mut timeline = SchemaTimeline::new();
+        timeline.append_version(1, 100, schema.clone());
+
+        // Bogus Parquet path proves Now-mode tests perform ZERO Parquet scans!
+        let view = WorldView {
+            ram_batches: Arc::new(Vec::new()),
+            compacted_files: Arc::new(vec![PathBuf::from("__must_never_open_parquet__.parquet")]),
+            volatile_files: Arc::new(Vec::new()),
+            data_dir,
+            schema: Arc::new(schema),
+            timeline: Arc::new(timeline),
+            eavt_index: Arc::new(eavt.snapshot()),
+            aevt_index: Arc::new(aevt.snapshot()),
+            avet_index: Arc::new(avet.snapshot()),
+            vaet_index: Arc::new(vaet.snapshot()),
+            bitmap_index: Arc::new(bmp.snapshot()),
+            ram_overlay: Arc::new(RamOverlay::new()),
+            dirty_entities: Arc::new(AHashMap::new()),
+        };
+
+        TestFixture { _dir: dir, view }
+    }
+
+    fn insert_datom(
+        schema: &SchemaMap,
+        eavt: &mut EavtIndex,
+        aevt: &mut AevtIndex,
+        avet: &mut AvetIndex,
+        vaet: &mut VaetIndex,
+        bmp: &mut BitmapStore,
+        e: EntityId,
+        a: AttributeId,
+        val: Value,
+    ) {
+        let is_many = schema
+            .get_by_id(a)
+            .is_some_and(|m| m.cardinality == Cardinality::Many);
+        if is_many {
+            eavt.put_many(e, a, &val).unwrap();
+            aevt.put_many(a, e, &val).unwrap();
+        } else {
+            eavt.put_one(e, a, &val).unwrap();
+            aevt.put_one(a, e, &val).unwrap();
+        }
+        avet.put(a, &val, e, true).unwrap();
+        bmp.put(a, &val, e, true).unwrap();
+        if let Value::Ref(target) = val {
+            vaet.put(target, a, e, true).unwrap();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Cyclic Recursive Rule Termination Test (`1 -> 2 -> 3 -> 1`)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_1_cyclic_recursive_rule_termination() {
+        let fx = build_fixture(|schema, eavt, aevt, avet, vaet, bmp| {
+            let a_next = schema
+                .add_attribute_with_cardinality(
+                    ":edge/to",
+                    ValueType::Ref,
+                    false,
+                    Cardinality::Many,
+                )
+                .id;
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                1,
+                a_next,
+                Value::Ref(2),
+            );
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                2,
+                a_next,
+                Value::Ref(3),
+            );
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                3,
+                a_next,
+                Value::Ref(1),
+            );
+        });
+
+        let rules_str = r#"
+        [[(reachable ?a ?b)
+          [?a :edge/to ?b]]
+         [(reachable ?a ?b)
+          [?a :edge/to ?mid]
+          (reachable ?mid ?b)]]
+        "#;
+        let ruleset = parser::parse_ruleset(rules_str).unwrap();
+        let query = parser::parse_query("[:find ?a ?b :where (reachable ?a ?b)]").unwrap();
+
+        let planner = QueryPlanner::new(
+            &fx.view,
+            OutputFormat::Arrow,
+            None,
+            None,
+            false,
+            Some(ruleset),
+            &[],
+        );
+
+        let batches = planner.execute_sync(&query).unwrap();
+        let rows = formatter::to_native(&batches).unwrap();
+
+        // Exact 3x3 = 9 pairs in the transitive closure of 1 -> 2 -> 3 -> 1, zero duplicates
+        assert_eq!(rows.len(), 9);
+        let mut pairs = BTreeSet::new();
+        for row in rows {
+            let (Some(Value::Ref(a)), Some(Value::Ref(b))) = (row.get("a"), row.get("b")) else {
+                panic!("Expected Ref pairs, got {:?}", row);
+            };
+            assert!(pairs.insert((*a, *b)));
+        }
+        for a in 1..=3 {
+            for b in 1..=3 {
+                assert!(pairs.contains(&(a, b)));
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Index-Driven Join & Reverse-Ref (`VAET`) Test (Zero Parquet Scans)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_2_index_driven_join_and_vaet_reverse_ref() {
+        let fx = build_fixture(|schema, eavt, aevt, avet, vaet, bmp| {
+            let a_name = schema
+                .add_attribute(":user/name", ValueType::String, false)
+                .id;
+            let a_order_user = schema
+                .add_attribute(":order/user", ValueType::Ref, false)
+                .id;
+
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                10,
+                a_name,
+                Value::String("Alice".into()),
+            );
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                20,
+                a_name,
+                Value::String("Bob".into()),
+            );
+
+            // 500 orders for Bob, 2 orders (1001, 1002) for Alice
+            for oid in 2000..2500 {
+                insert_datom(
+                    schema,
+                    eavt,
+                    aevt,
+                    avet,
+                    vaet,
+                    bmp,
+                    oid,
+                    a_order_user,
+                    Value::Ref(20),
+                );
+            }
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                1001,
+                a_order_user,
+                Value::Ref(10),
+            );
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                1002,
+                a_order_user,
+                Value::Ref(10),
+            );
+        });
+
+        // Order clause written FIRST so the cost optimizer must reorder `[?u :user/name "Alice"]`
+        // (Bitmap cardinality = 1) ahead of `[?o :order/user ?u]` and probe VAET!
+        let query =
+            parser::parse_query(r#"[:find ?o :where [?o :order/user ?u] [?u :user/name "Alice"]]"#)
+                .unwrap();
+
+        let planner =
+            QueryPlanner::new(&fx.view, OutputFormat::Arrow, None, None, false, None, &[]);
+        let batches = planner.execute_sync(&query).unwrap();
+        let rows = formatter::to_native(&batches).unwrap();
+
+        let got: BTreeSet<u64> = rows
+            .into_iter()
+            .map(|r| match r.get("o") {
+                Some(Value::Ref(id)) => *id,
+                other => panic!("Expected Ref, got {:?}", other),
+            })
+            .collect();
+        assert_eq!(got, BTreeSet::from([1001, 1002]));
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Polymorphic `[1 ?a ?v]` & Quote Safety Test
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_3_polymorphic_entity_scan_and_quote_safety() {
+        let mut name_id = 0;
+        let mut age_id = 0;
+        let fx = build_fixture(|schema, eavt, aevt, avet, vaet, bmp| {
+            name_id = schema
+                .add_attribute(":author/publisher", ValueType::String, false)
+                .id;
+            age_id = schema
+                .add_attribute(":author/books", ValueType::Int64, false)
+                .id;
+
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                1,
+                name_id,
+                Value::String("O'Reilly".into()),
+            );
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                1,
+                age_id,
+                Value::Int64(42),
+            );
+        });
+
+        let query = parser::parse_query("[:find ?a ?v :where [1 ?a ?v]]").unwrap();
+        let planner =
+            QueryPlanner::new(&fx.view, OutputFormat::Arrow, None, None, false, None, &[]);
+        let batches = planner.execute_sync(&query).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 2);
+
+        let a_arr = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("?a column must be Int64Array");
+        let v_arr = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("Polymorphic ?v column must coerce cleanly to Utf8 StringArray");
+
+        let mut pairs = BTreeMap::new();
+        for i in 0..batches[0].num_rows() {
+            pairs.insert(a_arr.value(i), v_arr.value(i).to_string());
+        }
+        assert_eq!(
+            pairs.get(&i64::from(name_id)).map(String::as_str),
+            Some("O'Reilly")
+        );
+        assert_eq!(
+            pairs.get(&i64::from(age_id)).map(String::as_str),
+            Some("42")
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Aggregations, `(or-join)`, `(not-join)` & `:in` Bindings Test
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_4_aggregations_or_join_not_join_and_in_bindings() {
+        let fx = build_fixture(|schema, eavt, aevt, avet, vaet, bmp| {
+            let a_name = schema
+                .add_attribute(":user/name", ValueType::String, false)
+                .id;
+            let a_role = schema
+                .add_attribute(":user/role", ValueType::String, false)
+                .id;
+            let a_salary = schema
+                .add_attribute(":user/salary", ValueType::Int64, false)
+                .id;
+            let a_banned = schema
+                .add_attribute(":user/banned", ValueType::Boolean, false)
+                .id;
+
+            // Entity 1: Alice, admin, 100
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                1,
+                a_name,
+                Value::String("Alice".into()),
+            );
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                1,
+                a_role,
+                Value::String("admin".into()),
+            );
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                1,
+                a_salary,
+                Value::Int64(100),
+            );
+
+            // Entity 2: Bob, staff, 250
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                2,
+                a_name,
+                Value::String("Bob".into()),
+            );
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                2,
+                a_role,
+                Value::String("staff".into()),
+            );
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                2,
+                a_salary,
+                Value::Int64(250),
+            );
+
+            // Entity 3: Mallory, admin, 400, banned = true
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                3,
+                a_name,
+                Value::String("Mallory".into()),
+            );
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                3,
+                a_role,
+                Value::String("admin".into()),
+            );
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                3,
+                a_salary,
+                Value::Int64(400),
+            );
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                3,
+                a_banned,
+                Value::Boolean(true),
+            );
+        });
+
+        // A. Single-pattern register fast-path `count` & `sum` (verifying `Int64Array`)
+        let agg_q =
+            parser::parse_query("[:find (count ?e) (sum ?s) :where [?e :user/salary ?s]]").unwrap();
+        let agg_batches =
+            QueryPlanner::new(&fx.view, OutputFormat::Arrow, None, None, false, None, &[])
+                .execute_sync(&agg_q)
+                .unwrap();
+        assert_eq!(agg_batches.len(), 1);
+        let cnt_col = agg_batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count must produce Int64Array");
+        let sum_col = agg_batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("sum over Int64 must produce Int64Array");
+        assert_eq!(cnt_col.value(0), 3);
+        assert_eq!(sum_col.value(0), 750);
+
+        // Empty `count` without grouping vars emits 1 row with `0i64`
+        let zero_cnt_q =
+            parser::parse_query(r#"[:find (count ?e) :where [?e :user/role "nonexistent"]]"#)
+                .unwrap();
+        let zero_batches =
+            QueryPlanner::new(&fx.view, OutputFormat::Arrow, None, None, false, None, &[])
+                .execute_sync(&zero_cnt_q)
+                .unwrap();
+        assert_eq!(
+            zero_batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            0
+        );
+
+        // B. `(or-join)` + `(not-join)`: admin OR salary == 250, excluding banned users
+        let or_not_q = parser::parse_query(
+            r#"[:find ?name
+                :where [?e :user/name ?name]
+                       (or-join [?e]
+                         [?e :user/role "admin"]
+                         [?e :user/salary 250])
+                       (not-join [?e]
+                         [?e :user/banned true])]"#,
+        )
+        .unwrap();
+
+        // Unbound `or-join` variable in a branch must return MesoError::PlanError
+        let bad_or_join = parser::parse_query(
+            r#"[:find ?e
+                :where [?e :user/salary ?s]
+                       (or-join [?e ?s]
+                         [?e :user/role "admin"]
+                         [?e :user/salary ?s])]"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            QueryPlanner::new(&fx.view, OutputFormat::Arrow, None, None, false, None, &[])
+                .execute_sync(&bad_or_join),
+            Err(MesoError::PlanError(_))
+        ));
+
+        let or_not_rows = formatter::to_native(
+            &QueryPlanner::new(&fx.view, OutputFormat::Arrow, None, None, false, None, &[])
+                .execute_sync(&or_not_q)
+                .unwrap(),
+        )
+        .unwrap();
+        let names: BTreeSet<String> = or_not_rows
+            .into_iter()
+            .map(|mut r| match r.remove("name") {
+                Some(Value::String(s)) => s,
+                other => panic!("Expected String, got {:?}", other),
+            })
+            .collect();
+        assert_eq!(
+            names,
+            BTreeSet::from(["Alice".to_string(), "Bob".to_string()])
+        );
+
+        // C. All 4 `:in` shapes:
+        // 1) Scalar
+        let q_scalar =
+            parser::parse_query("[:find ?e :in $ ?role :where [?e :user/role ?role]]").unwrap();
+        let b_scalar = QueryPlanner::new(
+            &fx.view,
+            OutputFormat::Arrow,
+            None,
+            None,
+            false,
+            None,
+            &[QueryInput::Scalar(Value::String("staff".into()))],
+        )
+        .execute_sync(&q_scalar)
+        .unwrap();
+        assert_eq!(b_scalar[0].num_rows(), 1);
+
+        // 2) Collection with `Value::Int64` matching `EntityId` (and negative `-5` matching nothing!)
+        let q_coll =
+            parser::parse_query("[:find ?name :in $ [?e ...] :where [?e :user/name ?name]]")
+                .unwrap();
+        let rows_coll = formatter::to_native(
+            &QueryPlanner::new(
+                &fx.view,
+                OutputFormat::Arrow,
+                None,
+                None,
+                false,
+                None,
+                &[QueryInput::Collection(vec![
+                    Value::Int64(-5),
+                    Value::Int64(1),
+                    Value::Int64(2),
+                ])],
+            )
+            .execute_sync(&q_coll)
+            .unwrap(),
+        )
+        .unwrap();
+        let coll_names: BTreeSet<String> = rows_coll
+            .into_iter()
+            .map(|mut r| match r.remove("name") {
+                Some(Value::String(s)) => s,
+                other => panic!("Unexpected {:?}", other),
+            })
+            .collect();
+        assert_eq!(
+            coll_names,
+            BTreeSet::from(["Alice".to_string(), "Bob".to_string()])
+        );
+
+        // 3) Tuple
+        let q_tuple = parser::parse_query(
+            "[:find ?e :in $ [?role ?min_sal] :where [?e :user/role ?role] [?e :user/salary ?s] [(>= ?s ?min_sal)]]",
+        )
+        .unwrap();
+        let rows_tuple = formatter::to_native(
+            &QueryPlanner::new(
+                &fx.view,
+                OutputFormat::Arrow,
+                None,
+                None,
+                false,
+                None,
+                &[QueryInput::Tuple(vec![
+                    Value::String("admin".into()),
+                    Value::Int64(300),
+                ])],
+            )
+            .execute_sync(&q_tuple)
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rows_tuple.len(), 1);
+        assert_eq!(rows_tuple[0].get("e"), Some(&Value::Ref(3)));
+
+        // 4) Relation
+        let q_rel = parser::parse_query(
+            "[:find ?name ?bonus :in $ [[?e ?bonus]] :where [?e :user/name ?name]]",
+        )
+        .unwrap();
+        let rows_rel = formatter::to_native(
+            &QueryPlanner::new(
+                &fx.view,
+                OutputFormat::Arrow,
+                None,
+                None,
+                false,
+                None,
+                &[QueryInput::Relation(vec![
+                    vec![Value::Int64(1), Value::Int64(50)],
+                    vec![Value::Int64(2), Value::Int64(75)],
+                ])],
+            )
+            .execute_sync(&q_rel)
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rows_rel.len(), 2);
     }
 }
