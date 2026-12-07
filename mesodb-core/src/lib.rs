@@ -1,3 +1,5 @@
+// mesodb-core/src/lib.rs
+
 pub mod ast;
 pub mod bitmap;
 pub mod btree;
@@ -18,6 +20,7 @@ pub mod planner;
 pub mod pull;
 pub mod schema;
 pub mod storage;
+pub mod temporal;
 pub mod transactor;
 pub mod types;
 pub mod udf;
