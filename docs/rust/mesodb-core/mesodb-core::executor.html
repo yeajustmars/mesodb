@@ -1,0 +1,1169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>mesodb-core::executor - Lena Project</title>
+  <link rel="stylesheet" href="..&#x2f;..&#x2f;assets/layout.css">
+  <link rel="stylesheet" href="..&#x2f;..&#x2f;assets/themes.css">
+  
+  <script src="..&#x2f;..&#x2f;assets/theme.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script src="..&#x2f;..&#x2f;assets/search_index.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+  <script>mermaid.initialize({ startOnLoad: true, theme: 'neutral' });</script>
+</head>
+<body>
+  
+  <div class="layout">
+    <nav class="sidebar">
+      <div class="sidebar-header">
+        <a href="..&#x2f;..&#x2f;index.html">Lena Project</a>
+        <span class="version">0.1.11</span>
+      </div>
+      <input type="text" id="search-box" placeholder="Search symbols (/) ..." autocomplete="off" />
+      <div id="search-results" class="search-popover hidden"></div>
+      <div class="theme-controls">
+        <select id="theme-selector">
+          <option value="grayscale">Grayscale</option>
+          <option value="navy">Navy</option>
+          <option value="green">Green</option>
+          <option value="poimandres">Poimandres</option>
+          <option value="gruvbox">Gruvbox</option>
+        </select>
+        <button id="mode-toggle" title="Toggle Light/Dark Mode">🌓</button>
+        <button id="toggle-nav-tree" title="Expand/Collapse All Folders">↕️</button>
+      </div>
+      <ul class="nav-tree">
+        
+        <li class="nav-language">
+          <span class="group-title">rust</span>
+          
+          <div class="nav-package">
+            <span class="pkg-title">mesodb-core</span>
+            
+    <ul class="nav-modules">
+      
+        
+          
+          <li>
+            <details data-nav-id="rust-mesodb-core-mesodb-core">
+              <summary class="mod-group-title">mesodb-core</summary>
+              
+    <ul class="nav-modules">
+      
+        
+          
+          <li>
+            <details data-nav-id="rust-mesodb-core-mesodb-core-src">
+              <summary class="mod-group-title">src</summary>
+              
+    <ul class="nav-modules">
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::ast.html">ast</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::bitmap.html">bitmap</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::btree.html">btree</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::config.html">config</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::datom.html">datom</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::db.html">db</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::edn.html">edn</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::error.html">error</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::executor.html">executor</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::formatter.html">formatter</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::index.html">index</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::lib.html">lib</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::lock.html">lock</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::memtable.html">memtable</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::overlay.html">overlay</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::page.html">page</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::pager.html">pager</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::parser.html">parser</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::planner.html">planner</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::pull.html">pull</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::schema.html">schema</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::storage.html">storage</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::temporal.html">temporal</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::transactor.html">transactor</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::types.html">types</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::udf.html">udf</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::wal.html">wal</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::wire.html">wire</a>
+          </li>
+        
+      
+    </ul>
+  
+            </details>
+          </li>
+        
+      
+    </ul>
+  
+            </details>
+          </li>
+        
+      
+    </ul>
+  
+          </div>
+          
+        </li>
+        
+      </ul>
+    </nav>
+    <main class="content">
+      
+  <h1>mesodb-core::executor</h1>
+  <p class="file-path">Source: <code>mesodb-core&#x2f;src&#x2f;executor.rs</code></p>
+  
+  <hr />
+  <section class="symbols">
+    
+      <div class="symbol-card" id="anti_join">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">anti_join</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn anti_join(
+    outer: &amp;Relation,
+    inner: &amp;Relation,
+    corr_vars: &amp;[VarId],
+) -&gt; Result&lt;Relation, MesoError&gt;</code></pre>
+        
+        
+          <div class="symbol-desc">Anti-join (`not` &#x2f; `not-join`): filters out rows from `outer` whose `corr_vars` match `inner`.</div>
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;anti_join&quot;]:::current
+  node_target --&gt; e_0[&quot;extract_join_key&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="coerce_ref_numeric">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">coerce_ref_numeric</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn coerce_ref_numeric(v: &amp;Value) -&gt; Value</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;coerce_ref_numeric&quot;]:::current
+  c_0[&quot;eval_binary_math&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="compare_values_pred">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">compare_values_pred</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn compare_values_pred(lhs: &amp;Value, rhs: &amp;Value) -&gt; Option&lt;Ordering&gt;</code></pre>
+        
+        
+          <div class="symbol-desc">Ordered comparison for `&lt;`, `&lt;=`, `&gt;`, `&gt;=` with cross-variant numeric coercion.
+Returns `None` if types are incomparable or involve `NaN`.</div>
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;compare_values_pred&quot;]:::current
+  c_0[&quot;AggAccumulator::update&quot;]:::neighbor --&gt; node_target
+  c_1[&quot;eval_predicate&quot;]:::neighbor --&gt; node_target
+  c_2[&quot;values_pred_equal&quot;]:::neighbor --&gt; node_target
+  node_target --&gt; e_0[&quot;decimal_to_f64&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="decimal_to_f64">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">decimal_to_f64</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn decimal_to_f64(mantissa: i128, scale: u8) -&gt; f64</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;decimal_to_f64&quot;]:::current
+  c_0[&quot;eval_binary_math&quot;]:::neighbor --&gt; node_target
+  c_1[&quot;AggAccumulator::update&quot;]:::neighbor --&gt; node_target
+  c_2[&quot;eval_decimal_math&quot;]:::neighbor --&gt; node_target
+  c_3[&quot;compare_values_pred&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="eval_binary_math">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">eval_binary_math</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn eval_binary_math(op: &amp;str, lhs_raw: &amp;Value, rhs_raw: &amp;Value) -&gt; Option&lt;Value&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;eval_binary_math&quot;]:::current
+  c_0[&quot;eval_scalar&quot;]:::neighbor --&gt; node_target
+  node_target --&gt; e_0[&quot;coerce_ref_numeric&quot;]:::neighbor
+  node_target --&gt; e_1[&quot;decimal_to_f64&quot;]:::neighbor
+  node_target --&gt; e_2[&quot;eval_f64_math&quot;]:::neighbor
+  node_target --&gt; e_3[&quot;eval_decimal_math&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="eval_decimal_math">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">eval_decimal_math</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn eval_decimal_math(op: &amp;str, m1: i128, s1: u8, m2: i128, s2: u8) -&gt; Option&lt;Value&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;eval_decimal_math&quot;]:::current
+  c_0[&quot;eval_binary_math&quot;]:::neighbor --&gt; node_target
+  c_1[&quot;AggAccumulator::update&quot;]:::neighbor --&gt; node_target
+  node_target --&gt; e_0[&quot;decimal_to_f64&quot;]:::neighbor
+  node_target --&gt; e_1[&quot;eval_f64_math&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="eval_f64_math">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">eval_f64_math</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn eval_f64_math(op: &amp;str, a: f64, b: f64) -&gt; Option&lt;Value&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;eval_f64_math&quot;]:::current
+  c_0[&quot;eval_binary_math&quot;]:::neighbor --&gt; node_target
+  c_1[&quot;eval_decimal_math&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="eval_function_clause">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">eval_function_clause</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn eval_function_clause(
+    rel: &amp;Relation,
+    fn_name: &amp;str,
+    args: &amp;[Term],
+    binding: Option&lt;&amp;Binding&gt;,
+    interner: &amp;mut VarInterner,
+) -&gt; Result&lt;Relation, MesoError&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;eval_function_clause&quot;]:::current
+  node_target --&gt; e_0[&quot;eval_tuple_fn&quot;]:::neighbor
+  node_target --&gt; e_1[&quot;values_pred_equal&quot;]:::neighbor
+  node_target --&gt; e_2[&quot;fill_row_args&quot;]:::neighbor
+  node_target --&gt; e_3[&quot;eval_scalar&quot;]:::neighbor
+  node_target --&gt; e_4[&quot;eval_relation_fn&quot;]:::neighbor
+  node_target --&gt; e_5[&quot;eval_predicate&quot;]:::neighbor
+  node_target --&gt; e_6[&quot;is_predicate_function&quot;]:::neighbor
+  node_target --&gt; e_7[&quot;is_known_function&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="eval_predicate">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">eval_predicate</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn eval_predicate(fn_name: &amp;str, args: &amp;[Option&lt;Value&gt;]) -&gt; bool</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;eval_predicate&quot;]:::current
+  c_0[&quot;eval_function_clause&quot;]:::neighbor --&gt; node_target
+  node_target --&gt; e_0[&quot;values_pred_equal&quot;]:::neighbor
+  node_target --&gt; e_1[&quot;compare_values_pred&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="eval_relation_fn">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">eval_relation_fn</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn eval_relation_fn(fn_name: &amp;str, args: &amp;[Option&lt;Value&gt;], arity: usize) -&gt; Vec&lt;Vec&lt;Value&gt;&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;eval_relation_fn&quot;]:::current
+  c_0[&quot;eval_function_clause&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="eval_scalar">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">eval_scalar</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn eval_scalar(fn_name: &amp;str, args: &amp;[Option&lt;Value&gt;]) -&gt; Option&lt;Value&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;eval_scalar&quot;]:::current
+  c_0[&quot;eval_function_clause&quot;]:::neighbor --&gt; node_target
+  node_target --&gt; e_0[&quot;value_to_plain_string&quot;]:::neighbor
+  node_target --&gt; e_1[&quot;eval_binary_math&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="eval_tuple_fn">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">eval_tuple_fn</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn eval_tuple_fn(fn_name: &amp;str, args: &amp;[Option&lt;Value&gt;], arity: usize) -&gt; Option&lt;Vec&lt;Value&gt;&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;eval_tuple_fn&quot;]:::current
+  c_0[&quot;eval_function_clause&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="extract_join_key">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">extract_join_key</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn extract_join_key(row: &amp;[Value], indices: &amp;[usize]) -&gt; JoinKey</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;extract_join_key&quot;]:::current
+  c_0[&quot;anti_join&quot;]:::neighbor --&gt; node_target
+  c_1[&quot;hash_join&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="fill_row_args">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">fill_row_args</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn fill_row_args(row: &amp;[Value], specs: &amp;[ResolvedArg], out: &amp;mut Vec&lt;Option&lt;Value&gt;&gt;)</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;fill_row_args&quot;]:::current
+  c_0[&quot;eval_function_clause&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="format_uuid_string">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">format_uuid_string</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn format_uuid_string(u: &amp;[u8; 16]) -&gt; String</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;format_uuid_string&quot;]:::current
+  c_0[&quot;value_to_plain_string&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="hash_join">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">hash_join</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn hash_join(left: &amp;Relation, right: &amp;Relation) -&gt; Relation</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;hash_join&quot;]:::current
+  node_target --&gt; e_0[&quot;extract_join_key&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="is_known_function">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">is_known_function</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn is_known_function(fn_name: &amp;str) -&gt; bool</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;is_known_function&quot;]:::current
+  c_0[&quot;eval_function_clause&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="is_predicate_function">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">is_predicate_function</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn is_predicate_function(fn_name: &amp;str) -&gt; bool</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;is_predicate_function&quot;]:::current
+  c_0[&quot;eval_function_clause&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="materialize_query_output">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">materialize_query_output</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn materialize_query_output(
+    find_specs: &amp;[FindSpec],
+    rel: &amp;Relation,
+    interner: &amp;VarInterner,
+    view: &amp;WorldView,
+    active_schema: &amp;SchemaMap,
+    format: &amp;OutputFormat,
+    as_of: Option&lt;i64&gt;,
+    as_of_tx: Option&lt;u64&gt;,
+) -&gt; Result&lt;Vec&lt;RecordBatch&gt;, MesoError&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;materialize_query_output&quot;]:::current
+  node_target --&gt; e_0[&quot;value_as_entity_id&quot;]:::neighbor
+  node_target --&gt; e_1[&quot;values_to_arrow_column&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="union_relations_dedup">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">union_relations_dedup</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn union_relations_dedup(branches: &amp;[Relation], target_vars: &amp;[VarId]) -&gt; Relation</code></pre>
+        
+        
+          <div class="symbol-desc">Unions multiple branch relations projected onto `target_vars` (filling missing columns in
+non-`or-join` branches if any) and deduplicates as a set.</div>
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="value_as_entity_id">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">value_as_entity_id</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn value_as_entity_id(v: &amp;Value) -&gt; Option&lt;EntityId&gt;</code></pre>
+        
+        
+          <div class="symbol-desc">Extracts a valid `u64` EntityId &#x2f; TxId from `Value::Ref(u)` or non-negative `Value::Int64(i)`.
+Negative `Int64` values match nothing and return `None`.</div>
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;value_as_entity_id&quot;]:::current
+  c_0[&quot;materialize_query_output&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="value_to_plain_string">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">value_to_plain_string</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn value_to_plain_string(v: &amp;Value) -&gt; String</code></pre>
+        
+        
+          <div class="symbol-desc">Plain unquoted string representation for `str` concatenation and heterogeneous Utf8 columns.</div>
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;value_to_plain_string&quot;]:::current
+  c_0[&quot;eval_scalar&quot;]:::neighbor --&gt; node_target
+  node_target --&gt; e_0[&quot;format_uuid_string&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="values_join_equal">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">values_join_equal</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn values_join_equal(a: &amp;Value, b: &amp;Value) -&gt; bool</code></pre>
+        
+        
+          <div class="symbol-desc">Join equality: exact `Value` equality PLUS `Value::Ref(u) == Value::Int64(i)` for `i &gt;= 0`.</div>
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="values_pred_equal">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">values_pred_equal</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn values_pred_equal(lhs: &amp;Value, rhs: &amp;Value) -&gt; bool</code></pre>
+        
+        
+          <div class="symbol-desc">Predicate equality (`=`, `!=`): coerces across `(Ref, Int64)` via `i128`,
+`(Int64&#x2f;Ref, Float64)` via `f64` (returning `false` for `NaN`), and `(Decimal, Int64&#x2f;Float64)`.</div>
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;values_pred_equal&quot;]:::current
+  c_0[&quot;eval_function_clause&quot;]:::neighbor --&gt; node_target
+  c_1[&quot;eval_predicate&quot;]:::neighbor --&gt; node_target
+  node_target --&gt; e_0[&quot;compare_values_pred&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="values_to_arrow_column">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">values_to_arrow_column</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn values_to_arrow_column(name: &amp;str, vals: &amp;[Value]) -&gt; Result&lt;(Field, ArrayRef), MesoError&gt;</code></pre>
+        
+        
+          <div class="symbol-desc">Converts a slice of `Value`s into an Arrow `(Field, ArrayRef)`:
+- Homogeneous columns map to their exact native Arrow type.
+- Heterogeneous columns coerce cleanly to `DataType::Utf8` (`StringArray`).</div>
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;values_to_arrow_column&quot;]:::current
+  c_0[&quot;materialize_query_output&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="AggAccumulator::finalize">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">AggAccumulator::finalize</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn finalize(&amp;self) -&gt; Option&lt;Value&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="AggAccumulator::new">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">AggAccumulator::new</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn new(kind: AggKind) -&gt; Self</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="AggAccumulator::update">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">AggAccumulator::update</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn update(&amp;mut self, val: &amp;Value)</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;AggAccumulator::update&quot;]:::current
+  node_target --&gt; e_0[&quot;decimal_to_f64&quot;]:::neighbor
+  node_target --&gt; e_1[&quot;compare_values_pred&quot;]:::neighbor
+  node_target --&gt; e_2[&quot;eval_decimal_math&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="AggKind::parse">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">AggKind::parse</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn parse(func: &amp;str) -&gt; Result&lt;Self, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="ColKind::of">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">ColKind::of</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn of(v: &amp;Value) -&gt; Self</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="JoinScalar::from_value">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">JoinScalar::from_value</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn from_value(v: &amp;Value) -&gt; Self</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="Relation::col_index">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">Relation::col_index</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn col_index(&amp;self, var: VarId) -&gt; Option&lt;usize&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="Relation::deduplicate">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">Relation::deduplicate</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn deduplicate(&amp;self) -&gt; Self</code></pre>
+        
+        
+          <div class="symbol-desc">Deduplicates all rows across `self.vars` using set semantics.</div>
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="Relation::empty">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">Relation::empty</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn empty(vars: Vec&lt;VarId&gt;) -&gt; Self</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="Relation::is_empty">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">Relation::is_empty</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn is_empty(&amp;self) -&gt; bool</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="Relation::num_rows">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">Relation::num_rows</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn num_rows(&amp;self) -&gt; usize</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="Relation::project_and_dedup">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">Relation::project_and_dedup</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn project_and_dedup(&amp;self, proj_vars: &amp;[VarId]) -&gt; Result&lt;Self, MesoError&gt;</code></pre>
+        
+        
+          <div class="symbol-desc">Projects `proj_vars` in exact order and deduplicates the resulting tuples.</div>
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="Relation::push_row_slice">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">Relation::push_row_slice</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn push_row_slice(&amp;mut self, vals: &amp;[Value])</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="Relation::row">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">Relation::row</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn row(&amp;self, r: usize) -&gt; &amp;[Value]</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="Relation::unit">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">Relation::unit</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn unit() -&gt; Self</code></pre>
+        
+        
+          <div class="symbol-desc">Single 0-column unit tuple representing an unconstrained starting state.</div>
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="Relation::width">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">Relation::width</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn width(&amp;self) -&gt; usize</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="Relation::with_capacity">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">Relation::with_capacity</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn with_capacity(vars: Vec&lt;VarId&gt;, row_cap: usize) -&gt; Self</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="VarInterner::get_or_intern">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">VarInterner::get_or_intern</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn get_or_intern(&amp;mut self, name: &amp;str) -&gt; Result&lt;VarId, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="VarInterner::lookup">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">VarInterner::lookup</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn lookup(&amp;self, name: &amp;str) -&gt; Option&lt;VarId&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="VarInterner::name">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">VarInterner::name</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn name(&amp;self, id: VarId) -&gt; Option&lt;&amp;str&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="VarInterner::new">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">VarInterner::new</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn new() -&gt; Self</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="executor">
+        <div class="symbol-header">
+          <span class="badge badge-unknown">Unknown</span>
+          <h3 class="symbol-name">executor</h3>
+          
+        </div>
+        
+        
+        
+      </div>
+    
+  </section>
+
+    </main>
+  </div>
+  <script>window.ROOT_REL = "../../";</script>
+  <script src="..&#x2f;..&#x2f;assets/search.js"></script>
+</body>
+</html>
