@@ -24,6 +24,5 @@ pub mod storage;
 pub mod temporal;
 pub mod transactor;
 pub mod types;
-pub mod udf;
 pub mod wal;
 pub mod wire;

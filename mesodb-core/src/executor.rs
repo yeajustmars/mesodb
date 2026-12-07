@@ -760,7 +760,7 @@ pub fn eval_function_clause(
                     row_buf.clear();
                     row_buf.extend_from_slice(row);
                     let mut matches_existing = true;
-                    for ((_, existing), val) in target_cols.iter().zip(tuple_vals.into_iter()) {
+                    for ((_, existing), val) in target_cols.iter().zip(tuple_vals) {
                         if let Some(idx) = existing {
                             if !values_pred_equal(&row_buf[*idx], &val) {
                                 matches_existing = false;
@@ -806,7 +806,7 @@ pub fn eval_function_clause(
                     row_buf.clear();
                     row_buf.extend_from_slice(row);
                     let mut matches_existing = true;
-                    for ((_, existing), val) in target_cols.iter().zip(tuple_vals.into_iter()) {
+                    for ((_, existing), val) in target_cols.iter().zip(tuple_vals) {
                         if let Some(idx) = existing {
                             if !values_pred_equal(&row_buf[*idx], &val) {
                                 matches_existing = false;
@@ -901,10 +901,8 @@ fn eval_scalar(fn_name: &str, args: &[Option<Value>]) -> Option<Value> {
         }
         "str" => {
             let mut out = String::new();
-            for opt in args {
-                if let Some(v) = opt {
-                    out.push_str(&value_to_plain_string(v));
-                }
+            for v in args.iter().flatten() {
+                out.push_str(&value_to_plain_string(v));
             }
             Some(Value::String(out))
         }

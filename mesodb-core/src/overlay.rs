@@ -1,5 +1,6 @@
 // mesodb-core/src/overlay.rs
 
+use ahash::AHashMap;
 use arrow::{
     array::{
         Array, BinaryArray, BooleanArray, FixedSizeBinaryArray, Float64Array, Int64Array,
@@ -21,6 +22,14 @@ use crate::{
     types::{AttributeId, EntityId, Result, Value, decode_decimal_bytes},
 };
 
+/// Tracks the highest non-future `valid_from` (`valid_from <= tx_time`) applied to "Now" state
+/// so out-of-order retroactive writes (`t_earlier < t_later`) never overwrite newer "Now" values.
+#[derive(Debug, Clone, Default)]
+pub struct NowVtTracker {
+    pub one: AHashMap<(EntityId, AttributeId), i64>,
+    pub many: AHashMap<(EntityId, AttributeId, u128), i64>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RamOverlay {
     /// Cardinality::One uses hash = 0; Cardinality::Many uses hash = hash_value(v).
@@ -31,6 +40,7 @@ pub struct RamOverlay {
     pub avet: BTreeMap<(AttributeId, u64, u64, EntityId), Option<Value>>,
     /// (target_e, a, source_e) -> true (added) / false (retracted)
     pub vaet: BTreeMap<(EntityId, AttributeId, EntityId), bool>,
+    latest_vt: NowVtTracker,
 }
 
 impl RamOverlay {
@@ -38,12 +48,20 @@ impl RamOverlay {
         Self::default()
     }
 
+    pub fn with_base_vt(base: &NowVtTracker) -> Self {
+        Self {
+            latest_vt: base.clone(),
+            ..Self::default()
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.eavt.is_empty() && self.aevt.is_empty() && self.avet.is_empty() && self.vaet.is_empty()
     }
 
     /// Applies an Arrow `RecordBatch` of datoms into the overlay, gating on
-    /// `valid_from <= now_watermark` so future-dated facts never pollute "Now" reads.
+    /// `valid_from <= now_watermark` and skipping out-of-order retroactive writes
+    /// where a newer valid-time entry (`t_later > valid_from`) already exists.
     pub fn apply_batch(
         &mut self,
         batch: &RecordBatch,
@@ -173,6 +191,16 @@ impl RamOverlay {
             let v_tie = v_hash as u64;
 
             if is_many {
+                if self
+                    .latest_vt
+                    .many
+                    .get(&(e, a, v_hash))
+                    .is_some_and(|&t_later| t_later > valid_from)
+                {
+                    continue;
+                }
+                self.latest_vt.many.insert((e, a, v_hash), valid_from);
+
                 if op {
                     self.eavt.insert((e, a, v_hash), Some(val.clone()));
                     self.aevt.insert((a, e, v_hash), Some(val.clone()));
@@ -188,31 +216,48 @@ impl RamOverlay {
                         self.vaet.insert((target_e, a, e), false);
                     }
                 }
-            } else if op {
-                // If overwriting an existing Cardinality::One value in RAM, tombstone its old AVET/VAET entries.
-                if let Some(Some(prev_v)) = self.eavt.get(&(e, a, 0))
-                    && prev_v != &val
-                {
-                    let prev_sort = encode_value_sort_key(prev_v);
-                    let prev_tie = hash_value(prev_v) as u64;
-                    self.avet.insert((a, prev_sort, prev_tie, e), None);
-                    if let Value::Ref(prev_target) = prev_v {
-                        self.vaet.insert((*prev_target, a, e), false);
-                    }
-                }
-
-                self.eavt.insert((e, a, 0), Some(val.clone()));
-                self.aevt.insert((a, e, 0), Some(val.clone()));
-                self.avet.insert((a, v_sort, v_tie, e), Some(val.clone()));
-                if let Value::Ref(target_e) = val {
-                    self.vaet.insert((target_e, a, e), true);
-                }
             } else {
-                self.eavt.insert((e, a, 0), None);
-                self.aevt.insert((a, e, 0), None);
-                self.avet.insert((a, v_sort, v_tie, e), None);
-                if let Value::Ref(target_e) = val {
-                    self.vaet.insert((target_e, a, e), false);
+                if self
+                    .latest_vt
+                    .one
+                    .get(&(e, a))
+                    .is_some_and(|&t_later| t_later > valid_from)
+                {
+                    continue;
+                }
+                self.latest_vt.one.insert((e, a), valid_from);
+
+                if op {
+                    // If overwriting an existing Cardinality::One value in RAM, tombstone its old AVET/VAET entries.
+                    if let Some(Some(prev_v)) = self.eavt.get(&(e, a, 0))
+                        && prev_v != &val
+                    {
+                        let prev_sort = encode_value_sort_key(prev_v);
+                        let prev_tie = hash_value(prev_v) as u64;
+                        self.avet.insert((a, prev_sort, prev_tie, e), None);
+                        if let Value::Ref(prev_target) = prev_v {
+                            self.vaet.insert((*prev_target, a, e), false);
+                        }
+                    }
+
+                    self.eavt.insert((e, a, 0), Some(val.clone()));
+                    self.aevt.insert((a, e, 0), Some(val.clone()));
+                    self.avet.insert((a, v_sort, v_tie, e), Some(val.clone()));
+                    if let Value::Ref(target_e) = val {
+                        self.vaet.insert((target_e, a, e), true);
+                    }
+                } else {
+                    if let Some(Some(prev_v)) = self.eavt.get(&(e, a, 0))
+                        && prev_v != &val
+                    {
+                        continue;
+                    }
+                    self.eavt.insert((e, a, 0), None);
+                    self.aevt.insert((a, e, 0), None);
+                    self.avet.insert((a, v_sort, v_tie, e), None);
+                    if let Value::Ref(target_e) = val {
+                        self.vaet.insert((target_e, a, e), false);
+                    }
                 }
             }
         }

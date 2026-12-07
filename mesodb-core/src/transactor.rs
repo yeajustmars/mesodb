@@ -11,12 +11,14 @@ use std::{
 use tokio::sync::oneshot;
 
 use crate::{
+    bitmap::hash_value,
     btree::{AvetSnapshot, EavtSnapshot},
     config::Config,
     datom::Datom,
     error::MesoError,
     index::IndexManager,
     memtable::MemTable,
+    overlay::NowVtTracker,
     schema::{Attribute, Cardinality, SchemaMap, SchemaMutation, SchemaTimeline, ValueType},
     types::{AttributeId, EntityId, Result, Value},
     wal::{Wal, WalEntry},
@@ -49,6 +51,7 @@ pub struct Transactor {
     pub current_tx_id: u64,
     pub persisted_eavt: Option<Arc<EavtSnapshot>>,
     pub persisted_avet: Option<Arc<AvetSnapshot>>,
+    pub persisted_now_vt: Option<Arc<NowVtTracker>>,
     /// Earliest `valid_from` recorded in `self.indices` for each `(e, a)` since startup.
     /// Allows distinguishing an in-memory retraction (`None`) from an untouched disk key.
     touched_one: AHashMap<(EntityId, AttributeId), i64>,
@@ -185,6 +188,7 @@ impl Transactor {
                 current_tx_id,
                 persisted_eavt,
                 persisted_avet,
+                persisted_now_vt: None,
                 touched_one,
                 touched_many,
                 touched_unique,
@@ -199,7 +203,7 @@ impl Transactor {
 
     /// Resolves the active `Cardinality::One` value for `(e, a)` at `valid_time`,
     /// checking in-memory `indices` first (preserving in-memory retractions) and
-    /// falling back to the persisted `EavtSnapshot` on disk.
+    /// falling back to the persisted `EavtSnapshot` on disk when `disk_vt <= valid_time`.
     pub fn resolve_current_value(
         &self,
         e: EntityId,
@@ -210,6 +214,14 @@ impl Transactor {
             && min_vt <= valid_time
         {
             return Ok(self.indices.get_value_at(e, a, valid_time).cloned());
+        }
+        if let Some(ref vt_map) = self.persisted_now_vt
+            && vt_map
+                .one
+                .get(&(e, a))
+                .is_some_and(|&disk_vt| disk_vt > valid_time)
+        {
+            return Ok(None);
         }
         if let Some(ref eavt) = self.persisted_eavt {
             return eavt.get_one(e, a);
@@ -252,7 +264,7 @@ impl Transactor {
 
     /// Resolves whether `(e, a, v)` is currently asserted for a `Cardinality::Many`
     /// attribute at `valid_time`, checking in-memory `indices` first and falling
-    /// back to the persisted `EavtSnapshot`.
+    /// back to the persisted `EavtSnapshot` when `disk_vt <= valid_time`.
     pub fn resolve_has_many(
         &self,
         e: EntityId,
@@ -264,6 +276,14 @@ impl Transactor {
             && min_vt <= valid_time
         {
             return Ok(self.indices.has_many_value_at(e, a, v, valid_time));
+        }
+        if let Some(ref vt_map) = self.persisted_now_vt
+            && vt_map
+                .many
+                .get(&(e, a, hash_value(v)))
+                .is_some_and(|&disk_vt| disk_vt > valid_time)
+        {
+            return Ok(false);
         }
         if let Some(ref eavt) = self.persisted_eavt {
             let disk_vals = eavt.get_many(e, a)?;
@@ -1145,7 +1165,7 @@ mod tests {
             "Must prevent overlapping claims inside an active interval"
         );
 
-        // 4. Bob claims the email at T=250 (NO OVERLAP! Alice freed it at 200)
+        // 4. Bob claims the email at T=250 (NO OVERLAP! Alice freed it at 250)
         let valid_claim = t.transact(vec![Fact {
             e: 2,
             ident: ":user/email".into(),

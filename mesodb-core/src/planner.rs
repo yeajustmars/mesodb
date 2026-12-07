@@ -1126,13 +1126,13 @@ impl<'a> QueryPlanner<'a> {
             }
             Term::Integer(id) => {
                 if *id < 0 {
-                    return Ok(extend_empty_relation(
+                    return extend_empty_relation(
                         &current_rel,
                         &[e_term, a_term, v_term],
                         tx_term,
                         op_term,
                         interner,
-                    )?);
+                    );
                 }
                 active_schema.get_by_id(*id as u32)
             }
@@ -1145,13 +1145,13 @@ impl<'a> QueryPlanner<'a> {
             }
         };
         if matches!(a_term, Term::Integer(_)) && a_const.is_none() {
-            return Ok(extend_empty_relation(
+            return extend_empty_relation(
                 &current_rel,
                 &[e_term, a_term, v_term],
                 tx_term,
                 op_term,
                 interner,
-            )?);
+            );
         }
 
         let tx_const: Option<Option<u64>> = match tx_term {
@@ -3028,6 +3028,7 @@ mod tests {
         TestFixture { _dir: dir, view }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_datom(
         schema: &SchemaMap,
         eavt: &mut EavtIndex,

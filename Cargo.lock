@@ -3507,7 +3507,6 @@ dependencies = [
  "bytemuck",
  "chrono",
  "crc32fast",
- "datafusion",
  "fs2",
  "memmap2",
  "ordered-float 5.3.0",

@@ -8,16 +8,13 @@ use crate::{schema::ValueType, types::Value};
 #[derive(Error, Debug)]
 pub enum MesoError {
     #[error("Arrow Error: {0}")]
-    Arrow(#[from] datafusion::arrow::error::ArrowError),
+    Arrow(#[from] arrow::error::ArrowError),
 
     #[error("Corrupted data: {0}")]
     CorruptedData(String),
 
     #[error("Database is already locked by another process: {0}")]
     DatabaseLocked(String),
-
-    #[error("DataFusion Execution Error: {0}")]
-    DataFusion(#[from] datafusion::error::DataFusionError),
 
     #[error("I/O Error: {0}")]
     Io(#[from] io::Error),

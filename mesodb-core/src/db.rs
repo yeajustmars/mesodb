@@ -62,6 +62,8 @@ enum WorkerCommand {
     },
 }
 
+type RetiredManifestBatch = Vec<(Arc<Vec<PathBuf>>, Vec<PathBuf>)>;
+
 pub struct MesoDb {
     /// Exclusive advisory lock on the database directory; released on drop.
     _dir_lock: DirLock,
@@ -262,6 +264,7 @@ impl MesoDb {
 
         Self::spawn_background_worker(
             data_dir,
+            max_persisted_tx_id,
             flush_rx,
             transactor.clone(),
             world_view.clone(),
@@ -294,6 +297,7 @@ impl MesoDb {
     #[allow(clippy::too_many_arguments)]
     fn spawn_background_worker(
         data_dir: PathBuf,
+        initial_flushed_tx_id: u64,
         mut flush_rx: mpsc::Receiver<WorkerCommand>,
         transactor: Arc<Mutex<Transactor>>,
         world_view: Arc<RwLock<Arc<WorldView>>>,
@@ -306,10 +310,13 @@ impl MesoDb {
     ) {
         tokio::spawn(async move {
             let compactor = BackgroundCompactor::new(data_dir);
-            let mut last_flushed_tx_id = 0u64;
-            let mut retired_files: Vec<(Arc<Vec<PathBuf>>, Vec<PathBuf>)> = Vec::new();
+            let mut last_flushed_tx_id = initial_flushed_tx_id;
+            let mut retired_files: RetiredManifestBatch = Vec::new();
+            let mut now_watermarks_one: AHashMap<(EntityId, AttributeId), i64> = AHashMap::new();
+            let mut now_watermarks_many: AHashMap<(EntityId, AttributeId, u128), i64> =
+                AHashMap::new();
 
-            let reap_retired = |retired: &mut Vec<(Arc<Vec<PathBuf>>, Vec<PathBuf>)>| {
+            let reap_retired = |retired: &mut RetiredManifestBatch| {
                 retired.retain(|(old_manifest, files)| {
                     if Arc::strong_count(old_manifest) == 1 {
                         for path in files {
@@ -324,39 +331,68 @@ impl MesoDb {
 
             let run_compaction = |compactor: BackgroundCompactor,
                                   world_view: Arc<RwLock<Arc<WorldView>>>,
-                                  output_id: u64| async move {
-                let (files_to_compact, many_attr_ids) = {
+                                  output_id: u64,
+                                  force: bool| async move {
+                let (prev_compacted, prev_volatile, many_attr_ids) = {
                     let view = world_view.read();
                     (
+                        view.compacted_files.as_ref().clone(),
                         view.volatile_files.as_ref().clone(),
                         view.schema.many_attribute_ids(),
                     )
                 };
 
-                if files_to_compact.len() < 2 {
-                    return Ok::<Option<(Arc<Vec<PathBuf>>, Vec<PathBuf>)>, MesoError>(None);
-                }
-
-                let compacted_path = compactor
-                    .compact_retaining_sources(&files_to_compact, output_id, &many_attr_ids)
-                    .await?;
-
-                let old_manifest = {
-                    let mut writer = world_view.write();
-                    let world_view_mut = Arc::make_mut(&mut *writer);
-                    let prev_volatile = world_view_mut.volatile_files.clone();
-
-                    let mut next_volatile = prev_volatile.as_ref().clone();
-                    next_volatile.retain(|p| !files_to_compact.contains(p));
-                    world_view_mut.volatile_files = Arc::new(next_volatile);
-
-                    let compacted_mut = Arc::make_mut(&mut world_view_mut.compacted_files);
-                    compacted_mut.push(compacted_path);
-
-                    prev_volatile
+                let should_compact = if force {
+                    prev_volatile.len() >= 2
+                        || (!prev_volatile.is_empty() && !prev_compacted.is_empty())
+                } else {
+                    prev_volatile.len() >= 2
                 };
 
-                Ok(Some((old_manifest, files_to_compact)))
+                if !should_compact {
+                    return Ok::<Option<RetiredManifestBatch>, MesoError>(None);
+                }
+
+                let mut all_inputs = Vec::with_capacity(prev_compacted.len() + prev_volatile.len());
+                all_inputs.extend(prev_compacted.iter().cloned());
+                all_inputs.extend(prev_volatile.iter().cloned());
+
+                let compacted_path = compactor
+                    .compact_retaining_sources(&all_inputs, output_id, &many_attr_ids)
+                    .await?;
+
+                let (old_compacted_arc, old_volatile_arc) = {
+                    let mut writer = world_view.write();
+                    let world_view_mut = Arc::make_mut(&mut *writer);
+
+                    let old_compacted = world_view_mut.compacted_files.clone();
+                    let old_volatile = world_view_mut.volatile_files.clone();
+
+                    let mut next_volatile = old_volatile.as_ref().clone();
+                    next_volatile.retain(|p| !prev_volatile.contains(p));
+                    world_view_mut.volatile_files = Arc::new(next_volatile);
+
+                    let mut next_compacted = old_compacted.as_ref().clone();
+                    next_compacted.retain(|p| !prev_compacted.contains(p));
+                    next_compacted.push(compacted_path.clone());
+                    world_view_mut.compacted_files = Arc::new(next_compacted);
+
+                    (old_compacted, old_volatile)
+                };
+
+                let mut retired_batch = Vec::with_capacity(2);
+                let retire_compacted: Vec<PathBuf> = prev_compacted
+                    .into_iter()
+                    .filter(|p| p != &compacted_path)
+                    .collect();
+                if !retire_compacted.is_empty() {
+                    retired_batch.push((old_compacted_arc, retire_compacted));
+                }
+                if !prev_volatile.is_empty() {
+                    retired_batch.push((old_volatile_arc, prev_volatile));
+                }
+
+                Ok(Some(retired_batch))
             };
 
             while let Some(cmd) = flush_rx.recv().await {
@@ -384,6 +420,8 @@ impl MesoDb {
                                 &mut avet_index,
                                 &mut vaet_index,
                                 &mut bitmap_store,
+                                &mut now_watermarks_one,
+                                &mut now_watermarks_many,
                                 &schema_snap,
                                 &batch,
                             )?;
@@ -460,11 +498,12 @@ impl MesoDb {
                                 compactor.clone(),
                                 world_view.clone(),
                                 last_flushed_tx_id,
+                                false,
                             )
                             .await
                             {
-                                Ok(Some(retired)) => {
-                                    retired_files.push(retired);
+                                Ok(Some(retired_batch)) => {
+                                    retired_files.extend(retired_batch);
                                     reap_retired(&mut retired_files);
                                 }
                                 Ok(None) => {}
@@ -482,11 +521,12 @@ impl MesoDb {
                             compactor.clone(),
                             world_view.clone(),
                             last_flushed_tx_id,
+                            true,
                         )
                         .await
                         {
-                            Ok(Some(retired)) => {
-                                retired_files.push(retired);
+                            Ok(Some(retired_batch)) => {
+                                retired_files.extend(retired_batch);
                                 reap_retired(&mut retired_files);
                                 Ok(())
                             }
@@ -512,6 +552,8 @@ impl MesoDb {
         avet_index: &mut AvetIndex,
         vaet_index: &mut VaetIndex,
         bitmap_store: &mut BitmapStore,
+        now_watermarks_one: &mut AHashMap<(EntityId, AttributeId), i64>,
+        now_watermarks_many: &mut AHashMap<(EntityId, AttributeId, u128), i64>,
         schema: &SchemaMap,
         batch: &RecordBatch,
     ) -> Result<()> {
@@ -635,6 +677,26 @@ impl MesoDb {
             let is_many = schema
                 .get_by_id(a)
                 .is_some_and(|attr| attr.cardinality == Cardinality::Many);
+
+            // Retroactive Valid-Time Guard: never let an older valid_from overwrite a newer "Now" state.
+            if is_many {
+                let v_hash = hash_value(&val);
+                if now_watermarks_many
+                    .get(&(e, a, v_hash))
+                    .is_some_and(|&latest| valid_from < latest)
+                {
+                    continue;
+                }
+                now_watermarks_many.insert((e, a, v_hash), valid_from);
+            } else {
+                if now_watermarks_one
+                    .get(&(e, a))
+                    .is_some_and(|&latest| valid_from < latest)
+                {
+                    continue;
+                }
+                now_watermarks_one.insert((e, a), valid_from);
+            }
 
             // Rule 2 & 3: Propagate all errors with `?` and maintain all 4 quartet indexes + bitmap.
             if op {
@@ -833,18 +895,17 @@ impl MesoDb {
             }
         }
 
-        let view = self.world_view.read().clone();
-        let ruleset = if let Some(r) = &options.rules {
-            Some(parser::parse_ruleset(r)?)
-        } else {
-            None
+        let ruleset = match &options.rules {
+            Some(r) => Some(parser::parse_ruleset(r)?),
+            None => None,
         };
+        let view = self.world_view.read().clone();
 
         let planner = QueryPlanner::new(
             &view,
             options.format,
             options.as_of,
-            None,
+            options.as_of_tx,
             options.history,
             ruleset,
             &options.inputs,
@@ -1002,7 +1063,7 @@ impl MesoDb {
             .map_err(|_| MesoError::Serialization("Background flush aborted".into()))?
     }
 
-    /// Flushes any pending RAM batches and runs Option A bitemporal compaction on volatile Parquet files.
+    /// Flushes any pending RAM batches and runs Option A bitemporal compaction on Parquet files.
     pub async fn compact(&self) -> Result<()> {
         self.flush().await?;
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -1269,7 +1330,9 @@ pub enum QueryInput {
 
 #[derive(Debug, Default, Clone)]
 pub struct QueryOptions {
-    pub as_of: Option<i64>,
+    pub as_of: Option<i64>,         // Valid-time coordinate
+    pub as_of_tx: Option<u64>,      // Transaction-ID coordinate (2D bitemporal)
+    pub as_of_tx_time: Option<i64>, // Transaction-timestamp coordinate (2D bitemporal)
     pub format: OutputFormat,
     pub rules: Option<String>,
     pub history: bool,
@@ -1708,6 +1771,307 @@ mod tests {
         assert_eq!(val_col.value(0), "Alice");
         assert!(op_col.value(1));
         assert_eq!(val_col.value(1), "Alice-Updated");
+
+        db.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_compaction_no_zombie_resurrection_across_generations() {
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("wal");
+        let db = MesoDb::open(&wal_path, test_schema(), Config::default()).unwrap();
+
+        // Generation 1: Assert Alice -> flush -> Assert Bob -> compact
+        db.transact_at(
+            vec![Fact {
+                e: 1,
+                ident: ":user/name".into(),
+                v: Value::String("Alice".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            }],
+            1_000,
+        )
+        .await
+        .unwrap();
+        db.flush().await.unwrap();
+
+        db.transact_at(
+            vec![Fact {
+                e: 2,
+                ident: ":user/name".into(),
+                v: Value::String("Bob".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            }],
+            2_000,
+        )
+        .await
+        .unwrap();
+        db.compact().await.unwrap();
+        assert_eq!(db.world_view().compacted_files.len(), 1);
+        assert!(db.world_view().volatile_files.is_empty());
+
+        // Generation 2: Retract Alice -> flush -> Assert Carol -> compact
+        db.transact_at(
+            vec![Fact {
+                e: 1,
+                ident: ":user/name".into(),
+                v: Value::String("Alice".into()),
+                op: false,
+                cas_old_v: None,
+                valid_time: None,
+            }],
+            3_000,
+        )
+        .await
+        .unwrap();
+        db.flush().await.unwrap();
+
+        db.transact_at(
+            vec![Fact {
+                e: 3,
+                ident: ":user/name".into(),
+                v: Value::String("Carol".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            }],
+            4_000,
+        )
+        .await
+        .unwrap();
+        db.compact().await.unwrap();
+        assert_eq!(db.world_view().compacted_files.len(), 1);
+        assert!(db.world_view().volatile_files.is_empty());
+
+        // Alice must NOT resurrect in Now indexes OR in the compacted Parquet file
+        let alice_now = db
+            .query_native("[:find ?n :where [1 :user/name ?n]]")
+            .await
+            .unwrap();
+        assert!(
+            alice_now.is_empty(),
+            "Alice resurrected in Now query: {:?}",
+            alice_now
+        );
+
+        let alice_parquet = db
+            .query_native_with_options(
+                "[:find ?n :where [1 :user/name ?n]]",
+                QueryOptions {
+                    as_of: Some(4_500),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            alice_parquet.is_empty(),
+            "Alice resurrected from Generation 1 compacted Parquet: {:?}",
+            alice_parquet
+        );
+
+        // Generation 3: Overwrite Bob -> Bob-v2 -> compact
+        db.transact_at(
+            vec![Fact {
+                e: 2,
+                ident: ":user/name".into(),
+                v: Value::String("Bob-v2".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            }],
+            5_000,
+        )
+        .await
+        .unwrap();
+        db.compact().await.unwrap();
+        assert_eq!(db.world_view().compacted_files.len(), 1);
+        assert!(db.world_view().volatile_files.is_empty());
+
+        let bob_now = db
+            .query_native("[:find ?n :where [2 :user/name ?n]]")
+            .await
+            .unwrap();
+        assert_eq!(bob_now.len(), 1);
+        assert_eq!(bob_now[0].get("n"), Some(&Value::String("Bob-v2".into())));
+
+        let bob_parquet = db
+            .query_native_with_options(
+                "[:find ?n :where [2 :user/name ?n]]",
+                QueryOptions {
+                    as_of: Some(5_500),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_parquet.len(), 1);
+        assert_eq!(
+            bob_parquet[0].get("n"),
+            Some(&Value::String("Bob-v2".into()))
+        );
+
+        db.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_2d_bitemporal_valid_and_tx_coordinates() {
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("wal");
+
+        let mut schema = SchemaMap::new();
+        schema.add_attribute(":employee/salary", ValueType::Int64, false);
+
+        let db = MesoDb::open(&wal_path, schema, Config::default()).unwrap();
+
+        // Tx 1 (tx_time = 1000): Assert (1, :employee/salary, 90_000) at valid_time = 100
+        let r1 = db
+            .transact_at(
+                vec![Fact {
+                    e: 1,
+                    ident: ":employee/salary".into(),
+                    v: Value::Int64(90_000),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: Some(100),
+                }],
+                1_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.tx_id, 1);
+
+        // Tx 2 (tx_time = 2000): Retroactively assert (1, :employee/salary, 125_000) at valid_time = 500
+        let r2 = db
+            .transact_at(
+                vec![Fact {
+                    e: 1,
+                    ident: ":employee/salary".into(),
+                    v: Value::Int64(125_000),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: Some(500),
+                }],
+                2_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.tx_id, 2);
+
+        // What did the system believe at Tx 1 for valid_time = 600? -> 90_000
+        let at_tx1 = db
+            .query_native_with_options(
+                "[:find ?s :where [1 :employee/salary ?s]]",
+                QueryOptions {
+                    as_of: Some(600),
+                    as_of_tx: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(at_tx1.len(), 1);
+        assert_eq!(at_tx1[0].get("s"), Some(&Value::Int64(90_000)));
+
+        // What did the system believe at Tx 2 for valid_time = 600? -> 125_000
+        let at_tx2 = db
+            .query_native_with_options(
+                "[:find ?s :where [1 :employee/salary ?s]]",
+                QueryOptions {
+                    as_of: Some(600),
+                    as_of_tx: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(at_tx2.len(), 1);
+        assert_eq!(at_tx2[0].get("s"), Some(&Value::Int64(125_000)));
+
+        db.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_cyclic_recursive_rules_end_to_end() {
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("wal");
+
+        let mut schema = SchemaMap::new();
+        schema.add_attribute_with_cardinality(
+            ":node/edge",
+            ValueType::Ref,
+            false,
+            Cardinality::Many,
+        );
+
+        let db = MesoDb::open(&wal_path, schema, Config::default()).unwrap();
+
+        db.transact(vec![
+            Fact {
+                e: 1,
+                ident: ":node/edge".into(),
+                v: Value::Ref(2),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 2,
+                ident: ":node/edge".into(),
+                v: Value::Ref(3),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 3,
+                ident: ":node/edge".into(),
+                v: Value::Ref(1),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+        ])
+        .await
+        .unwrap();
+
+        let rules = r#"
+        [[(path ?x ?y)
+          [?x :node/edge ?y]]
+         [(path ?x ?y)
+          [?x :node/edge ?z]
+          (path ?z ?y)]]
+        "#;
+
+        let rows = db
+            .query_native_with_options(
+                "[:find ?x ?y :where (path ?x ?y)]",
+                QueryOptions {
+                    rules: Some(rules.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Transitive closure of 3-cycle 1 -> 2 -> 3 -> 1 has exactly 3 * 3 = 9 distinct pairs
+        assert_eq!(rows.len(), 9);
+        let mut pairs = BTreeSet::new();
+        for row in rows {
+            let (Some(Value::Ref(x)), Some(Value::Ref(y))) = (row.get("x"), row.get("y")) else {
+                panic!("Expected Ref pairs, got {:?}", row);
+            };
+            assert!(pairs.insert((*x, *y)));
+        }
+        for x in 1..=3 {
+            for y in 1..=3 {
+                assert!(pairs.contains(&(x, y)));
+            }
+        }
 
         db.shutdown().await.unwrap();
     }
