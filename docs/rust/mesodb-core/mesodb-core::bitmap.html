@@ -387,7 +387,19 @@
       
         
           <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::lock.html">lock</a>
+          </li>
+        
+      
+        
+          <li>
             <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::memtable.html">memtable</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::overlay.html">overlay</a>
           </li>
         
       
@@ -635,6 +647,35 @@
   <hr />
   <section class="symbols">
     
+      <div class="symbol-card" id="encode_record_header">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">encode_record_header</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn encode_record_header(
+    a_id: AttributeId,
+    val_hash: u128,
+    cardinality: u64,
+    payload_len: u32,
+    crc32: u32,
+) -&gt; [u8; RECORD_HEADER_LEN]</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;encode_record_header&quot;]:::current
+  c_0[&quot;BitmapStore::flush_dirty_only&quot;]:::neighbor --&gt; node_target
+  c_1[&quot;BitmapStore::compact&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
       <div class="symbol-card" id="fnv1a_update">
         <div class="symbol-header">
           <span class="badge badge-fn">Function</span>
@@ -676,9 +717,11 @@
   classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
   classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
   node_target[&quot;hash_value&quot;]:::current
-  c_0[&quot;BitmapStore::put&quot;]:::neighbor --&gt; node_target
-  c_1[&quot;test_deterministic_128bit_hash_type_separation&quot;]:::neighbor --&gt; node_target
-  c_2[&quot;BitmapSnapshot::get&quot;]:::neighbor --&gt; node_target
+  c_0[&quot;BitmapSnapshot::cardinality&quot;]:::neighbor --&gt; node_target
+  c_1[&quot;test_corrupted_header_and_single_bit_flip_payload&quot;]:::neighbor --&gt; node_target
+  c_2[&quot;BitmapStore::put&quot;]:::neighbor --&gt; node_target
+  c_3[&quot;BitmapSnapshot::get&quot;]:::neighbor --&gt; node_target
+  c_4[&quot;test_deterministic_128bit_hash_type_separation&quot;]:::neighbor --&gt; node_target
   node_target --&gt; e_0[&quot;mix64&quot;]:::neighbor
   node_target --&gt; e_1[&quot;fnv1a_update&quot;]:::neighbor</pre>
           </div>
@@ -707,6 +750,43 @@
         
       </div>
     
+      <div class="symbol-card" id="read_verified_payload">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">read_verified_payload</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn read_verified_payload(mmap: &amp;Mmap, ptr: BitmapPtr) -&gt; Result&lt;&amp;[u8], MesoError&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;read_verified_payload&quot;]:::current
+  c_0[&quot;BitmapStore::compact&quot;]:::neighbor --&gt; node_target
+  c_1[&quot;BitmapStore::put&quot;]:::neighbor --&gt; node_target
+  c_2[&quot;BitmapSnapshot::get&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="test_bitmap_store_compact_shrinks_file_and_preserves_membership">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">test_bitmap_store_compact_shrinks_file_and_preserves_membership</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn test_bitmap_store_compact_shrinks_file_and_preserves_membership()</code></pre>
+        
+        
+        
+      </div>
+    
       <div class="symbol-card" id="test_bitmap_store_reopen_and_truncated_tail_recovery">
         <div class="symbol-header">
           <span class="badge badge-fn">Function</span>
@@ -717,6 +797,28 @@
           <pre class="symbol-sig"><code>fn test_bitmap_store_reopen_and_truncated_tail_recovery()</code></pre>
         
         
+        
+      </div>
+    
+      <div class="symbol-card" id="test_corrupted_header_and_single_bit_flip_payload">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">test_corrupted_header_and_single_bit_flip_payload</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn test_corrupted_header_and_single_bit_flip_payload()</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;test_corrupted_header_and_single_bit_flip_payload&quot;]:::current
+  node_target --&gt; e_0[&quot;hash_value&quot;]:::neighbor</pre>
+          </div>
         
       </div>
     
@@ -742,6 +844,19 @@
         
       </div>
     
+      <div class="symbol-card" id="test_hash_value_canonical_nan_decimal_and_keyword_separation">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">test_hash_value_canonical_nan_decimal_and_keyword_separation</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn test_hash_value_canonical_nan_decimal_and_keyword_separation()</code></pre>
+        
+        
+        
+      </div>
+    
       <div class="symbol-card" id="test_log_structured_bitmap_store">
         <div class="symbol-header">
           <span class="badge badge-fn">Function</span>
@@ -752,6 +867,88 @@
           <pre class="symbol-sig"><code>fn test_log_structured_bitmap_store()</code></pre>
         
         
+        
+      </div>
+    
+      <div class="symbol-card" id="test_o1_cardinality_before_and_after_flush_reopen">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">test_o1_cardinality_before_and_after_flush_reopen</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn test_o1_cardinality_before_and_after_flush_reopen()</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="validate_file_header">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">validate_file_header</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn validate_file_header(header: &amp;[u8; FILE_HEADER_LEN]) -&gt; Result&lt;(), MesoError&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;validate_file_header&quot;]:::current
+  c_0[&quot;BitmapStore::open&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="write_file_header">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">write_file_header</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn write_file_header(file: &amp;mut File) -&gt; Result&lt;(), MesoError&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;write_file_header&quot;]:::current
+  c_0[&quot;BitmapStore::compact&quot;]:::neighbor --&gt; node_target
+  c_1[&quot;BitmapStore::open&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="BitmapSnapshot::cardinality">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">BitmapSnapshot::cardinality</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn cardinality(&amp;self, a: AttributeId, v: &amp;Value) -&gt; u64</code></pre>
+        
+        
+          <div class="symbol-desc">Returns exact entity cardinality in O(1) without deserializing the bitmap.</div>
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;BitmapSnapshot::cardinality&quot;]:::current
+  node_target --&gt; e_0[&quot;hash_value&quot;]:::neighbor</pre>
+          </div>
         
       </div>
     
@@ -772,7 +969,35 @@
   classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
   classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
   node_target[&quot;BitmapSnapshot::get&quot;]:::current
-  node_target --&gt; e_0[&quot;hash_value&quot;]:::neighbor</pre>
+  node_target --&gt; e_0[&quot;read_verified_payload&quot;]:::neighbor
+  node_target --&gt; e_1[&quot;hash_value&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="BitmapStore::compact">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">BitmapStore::compact</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn compact(&amp;mut self) -&gt; Result&lt;(), MesoError&gt;</code></pre>
+        
+        
+          <div class="symbol-desc">Rewrites only live non-empty bitmaps to a temporary file, fsyncs, atomically renames,
+and RCU-swaps the active read mmap.</div>
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;BitmapStore::compact&quot;]:::current
+  node_target --&gt; e_0[&quot;read_verified_payload&quot;]:::neighbor
+  node_target --&gt; e_1[&quot;write_file_header&quot;]:::neighbor
+  node_target --&gt; e_2[&quot;encode_record_header&quot;]:::neighbor</pre>
           </div>
         
       </div>
@@ -790,6 +1015,28 @@
         
       </div>
     
+      <div class="symbol-card" id="BitmapStore::flush_dirty_only">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">BitmapStore::flush_dirty_only</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn flush_dirty_only(&amp;mut self) -&gt; Result&lt;(), MesoError&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;BitmapStore::flush_dirty_only&quot;]:::current
+  node_target --&gt; e_0[&quot;encode_record_header&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
       <div class="symbol-card" id="BitmapStore::open">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
@@ -800,6 +1047,16 @@
           <pre class="symbol-sig"><code>fn open(path: P) -&gt; Result&lt;Self, MesoError&gt;</code></pre>
         
         
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;BitmapStore::open&quot;]:::current
+  node_target --&gt; e_0[&quot;validate_file_header&quot;]:::neighbor
+  node_target --&gt; e_1[&quot;write_file_header&quot;]:::neighbor</pre>
+          </div>
         
       </div>
     
@@ -826,7 +1083,8 @@
   classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
   classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
   node_target[&quot;BitmapStore::put&quot;]:::current
-  node_target --&gt; e_0[&quot;hash_value&quot;]:::neighbor</pre>
+  node_target --&gt; e_0[&quot;read_verified_payload&quot;]:::neighbor
+  node_target --&gt; e_1[&quot;hash_value&quot;]:::neighbor</pre>
           </div>
         
       </div>

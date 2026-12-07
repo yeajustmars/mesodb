@@ -387,7 +387,19 @@
       
         
           <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::lock.html">lock</a>
+          </li>
+        
+      
+        
+          <li>
             <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::memtable.html">memtable</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::overlay.html">overlay</a>
           </li>
         
       
@@ -687,6 +699,19 @@
         
       </div>
     
+      <div class="symbol-card" id="Attribute::is_unique">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">Attribute::is_unique</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn is_unique(&amp;self) -&gt; bool</code></pre>
+        
+        
+        
+      </div>
+    
       <div class="symbol-card" id="SchemaMap::add_attribute">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
@@ -699,6 +724,27 @@
         ident: &amp;str,
         value_type: ValueType,
         is_unique: bool,
+    ) -&gt; Arc&lt;Attribute&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="SchemaMap::add_attribute_full">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">SchemaMap::add_attribute_full</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn add_attribute_full(
+        &amp;mut self,
+        ident: &amp;str,
+        value_type: ValueType,
+        unique: UniqueMode,
+        cardinality: Cardinality,
+        is_component: bool,
+        no_history: bool,
     ) -&gt; Arc&lt;Attribute&gt;</code></pre>
         
         

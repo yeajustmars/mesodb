@@ -387,7 +387,19 @@
       
         
           <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::lock.html">lock</a>
+          </li>
+        
+      
+        
+          <li>
             <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::memtable.html">memtable</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::overlay.html">overlay</a>
           </li>
         
       
@@ -635,27 +647,14 @@
   <hr />
   <section class="symbols">
     
-      <div class="symbol-card" id="test_zero_copy_persistence">
+      <div class="symbol-card" id="test_zero_copy_persistence_and_metapage_bounds_guard">
         <div class="symbol-header">
           <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_zero_copy_persistence</h3>
+          <h3 class="symbol-name">test_zero_copy_persistence_and_metapage_bounds_guard</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn test_zero_copy_persistence()</code></pre>
-        
-        
-        
-      </div>
-    
-      <div class="symbol-card" id="ReadPager::get_av_node">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">ReadPager::get_av_node</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn get_av_node(&amp;self, page_id: u32) -&gt; Result&lt;&amp;AvNodePage, MesoError&gt;</code></pre>
+          <pre class="symbol-sig"><code>fn test_zero_copy_persistence_and_metapage_bounds_guard()</code></pre>
         
         
         
@@ -668,7 +667,7 @@
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn get_node(&amp;self, page_id: u32) -&gt; Result&lt;&amp;NodePage, MesoError&gt;</code></pre>
+          <pre class="symbol-sig"><code>fn get_node(&amp;self, page_id: u32) -&gt; Result&lt;&amp;NodePage&lt;K&gt;, MesoError&gt;</code></pre>
         
         
         
@@ -695,6 +694,32 @@
         </div>
         
           <pre class="symbol-sig"><code>fn open(file: &amp;File) -&gt; Result&lt;Self, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="ReadPager::open_with_options">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">ReadPager::open_with_options</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn open_with_options(file: &amp;File, verify_crc: bool) -&gt; Result&lt;Self, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="ReadPager::slice_data_page">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">ReadPager::slice_data_page</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn slice_data_page(&amp;self, page_id: u32) -&gt; Result&lt;&amp;[u8], MesoError&gt;</code></pre>
         
         
         
@@ -739,6 +764,44 @@
         
       </div>
     
+      <div class="symbol-card" id="WritePager::read_page_bytes">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">WritePager::read_page_bytes</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn read_page_bytes(
+        &amp;mut self,
+        page_id: u32,
+        buf: &amp;mut [u8; PAGE_SIZE],
+    ) -&gt; Result&lt;(), MesoError&gt;</code></pre>
+        
+        
+          <div class="symbol-desc">Reads an exact 4KB page from disk via `File` I&#x2f;O (used for MetaPages 0 &amp; 1 and FreeList chains).</div>
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="WritePager::write_checked_page">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">WritePager::write_checked_page</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn write_checked_page(
+        &amp;mut self,
+        page_id: u32,
+        page: &amp;mut T,
+    ) -&gt; Result&lt;(), MesoError&gt;</code></pre>
+        
+        
+          <div class="symbol-desc">Computes and stamps `crc32` directly into `page`&#x27;s leading 4 bytes, then writes it.</div>
+        
+        
+      </div>
+    
       <div class="symbol-card" id="WritePager::write_page_bytes">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
@@ -748,6 +811,8 @@
         
           <pre class="symbol-sig"><code>fn write_page_bytes(&amp;mut self, page_id: u32, bytes: &amp;[u8]) -&gt; Result&lt;(), MesoError&gt;</code></pre>
         
+        
+          <div class="symbol-desc">Stamps `crc32` over `bytes[4..4096]` and writes a full 4KB page at `page_id`.</div>
         
         
       </div>

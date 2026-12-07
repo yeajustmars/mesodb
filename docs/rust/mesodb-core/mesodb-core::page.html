@@ -387,7 +387,19 @@
       
         
           <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::lock.html">lock</a>
+          </li>
+        
+      
+        
+          <li>
             <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::memtable.html">memtable</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::overlay.html">overlay</a>
           </li>
         
       
@@ -635,6 +647,29 @@
   <hr />
   <section class="symbols">
     
+      <div class="symbol-card" id="compute_page_crc">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">compute_page_crc</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn compute_page_crc(page_bytes: &amp;[u8]) -&gt; u32</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;compute_page_crc&quot;]:::current
+  c_0[&quot;verify_page_crc&quot;]:::neighbor --&gt; node_target
+  c_1[&quot;test_crc32_compute_and_verify&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
       <div class="symbol-card" id="decode_f64">
         <div class="symbol-header">
           <span class="badge badge-fn">Function</span>
@@ -675,6 +710,42 @@
 maps monotonically to `u64` sort order.</div>
         
         
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;encode_bytes_prefix&quot;]:::current
+  c_0[&quot;encode_value_sort_key&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="encode_decimal_sort_key">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">encode_decimal_sort_key</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn encode_decimal_sort_key(mantissa: i128, scale: u8) -&gt; u64</code></pre>
+        
+        
+          <div class="symbol-desc">Converts normalized `(mantissa, scale)` to an order-preserving `f64` approximation
+for the coarse B+Tree sort prefix. Exact `Value::Decimal` comparison is then performed
+against the inline 17-byte `CellValue` in the covering leaf.</div>
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;encode_decimal_sort_key&quot;]:::current
+  c_0[&quot;encode_value_sort_key&quot;]:::neighbor --&gt; node_target
+  node_target --&gt; e_0[&quot;encode_f64&quot;]:::neighbor</pre>
+          </div>
+        
       </div>
     
       <div class="symbol-card" id="encode_f64">
@@ -687,8 +758,8 @@ maps monotonically to `u64` sort order.</div>
           <pre class="symbol-sig"><code>fn encode_f64(v: f64) -&gt; u64</code></pre>
         
         
-          <div class="symbol-desc">Flips the sign bit for positive floats, and all bits for negative floats.
-This perfectly aligns IEEE 754 floats to a contiguous u64 sort order.</div>
+          <div class="symbol-desc">Flips the sign bit for positive floats and all bits for negative floats,
+mapping canonicalized IEEE 754 `f64` values onto a monotonic `u64` sort order.</div>
         
         
           <div class="neighborhood-graph">
@@ -697,7 +768,8 @@ This perfectly aligns IEEE 754 floats to a contiguous u64 sort order.</div>
   classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
   classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
   node_target[&quot;encode_f64&quot;]:::current
-  c_0[&quot;test_f64_twiddling_sort_order&quot;]:::neighbor --&gt; node_target</pre>
+  c_0[&quot;encode_value_sort_key&quot;]:::neighbor --&gt; node_target
+  c_1[&quot;encode_decimal_sort_key&quot;]:::neighbor --&gt; node_target</pre>
           </div>
         
       </div>
@@ -712,7 +784,7 @@ This perfectly aligns IEEE 754 floats to a contiguous u64 sort order.</div>
           <pre class="symbol-sig"><code>fn encode_i64(v: i64) -&gt; u64</code></pre>
         
         
-          <div class="symbol-desc">Flips the highest bit so negative i64s sort perfectly below positive i64s as u64s.</div>
+          <div class="symbol-desc">Flips the highest bit so negative i64s sort below positive i64s as u64s.</div>
         
         
           <div class="neighborhood-graph">
@@ -721,19 +793,60 @@ This perfectly aligns IEEE 754 floats to a contiguous u64 sort order.</div>
   classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
   classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
   node_target[&quot;encode_i64&quot;]:::current
-  c_0[&quot;test_i64_twiddling_sort_order&quot;]:::neighbor --&gt; node_target</pre>
+  c_0[&quot;encode_value_sort_key&quot;]:::neighbor --&gt; node_target</pre>
           </div>
         
       </div>
     
-      <div class="symbol-card" id="test_f64_twiddling_sort_order">
+      <div class="symbol-card" id="encode_value_sort_key">
         <div class="symbol-header">
           <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_f64_twiddling_sort_order</h3>
+          <h3 class="symbol-name">encode_value_sort_key</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn test_f64_twiddling_sort_order()</code></pre>
+          <pre class="symbol-sig"><code>fn encode_value_sort_key(v: &amp;Value) -&gt; u64</code></pre>
+        
+        
+          <div class="symbol-desc">Computes the canonical `v_sort` 64-bit order-preserving prefix for `AvetKey`.</div>
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;encode_value_sort_key&quot;]:::current
+  c_0[&quot;AvetKey::new&quot;]:::neighbor --&gt; node_target
+  node_target --&gt; e_0[&quot;encode_decimal_sort_key&quot;]:::neighbor
+  node_target --&gt; e_1[&quot;encode_f64&quot;]:::neighbor
+  node_target --&gt; e_2[&quot;encode_i64&quot;]:::neighbor
+  node_target --&gt; e_3[&quot;encode_bytes_prefix&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="test_all_4kb_page_struct_sizes_and_alignments">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">test_all_4kb_page_struct_sizes_and_alignments</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn test_all_4kb_page_struct_sizes_and_alignments()</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="test_crc32_compute_and_verify">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">test_crc32_compute_and_verify</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn test_crc32_compute_and_verify()</code></pre>
         
         
         
@@ -742,20 +855,33 @@ This perfectly aligns IEEE 754 floats to a contiguous u64 sort order.</div>
             <pre class="mermaid">graph LR
   classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
   classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;test_f64_twiddling_sort_order&quot;]:::current
-  node_target --&gt; e_0[&quot;encode_f64&quot;]:::neighbor</pre>
+  node_target[&quot;test_crc32_compute_and_verify&quot;]:::current
+  node_target --&gt; e_0[&quot;compute_page_crc&quot;]:::neighbor</pre>
           </div>
         
       </div>
     
-      <div class="symbol-card" id="test_i64_twiddling_sort_order">
+      <div class="symbol-card" id="test_i64_f64_and_decimal_sort_order">
         <div class="symbol-header">
           <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_i64_twiddling_sort_order</h3>
+          <h3 class="symbol-name">test_i64_f64_and_decimal_sort_order</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn test_i64_twiddling_sort_order()</code></pre>
+          <pre class="symbol-sig"><code>fn test_i64_f64_and_decimal_sort_order()</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="verify_page_crc">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">verify_page_crc</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn verify_page_crc(page_bytes: &amp;[u8]) -&gt; Result&lt;(), MesoError&gt;</code></pre>
         
         
         
@@ -764,20 +890,172 @@ This perfectly aligns IEEE 754 floats to a contiguous u64 sort order.</div>
             <pre class="mermaid">graph LR
   classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
   classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;test_i64_twiddling_sort_order&quot;]:::current
-  node_target --&gt; e_0[&quot;encode_i64&quot;]:::neighbor</pre>
+  node_target[&quot;verify_page_crc&quot;]:::current
+  node_target --&gt; e_0[&quot;compute_page_crc&quot;]:::neighbor</pre>
           </div>
         
       </div>
     
-      <div class="symbol-card" id="test_node_page_memory_alignment">
+      <div class="symbol-card" id="AevtKey::many">
         <div class="symbol-header">
-          <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_node_page_memory_alignment</h3>
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">AevtKey::many</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn test_node_page_memory_alignment()</code></pre>
+          <pre class="symbol-sig"><code>fn many(a: AttributeId, e: EntityId, v: &amp;Value) -&gt; Self</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="AevtKey::one">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">AevtKey::one</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn one(a: AttributeId, e: EntityId) -&gt; Self</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="AvetKey::new">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">AvetKey::new</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn new(a: AttributeId, v: &amp;Value, e: EntityId) -&gt; Self</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;AvetKey::new&quot;]:::current
+  node_target --&gt; e_0[&quot;encode_value_sort_key&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="CellValue::child_page_id">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">CellValue::child_page_id</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn child_page_id(&amp;self) -&gt; Result&lt;u32, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="CellValue::child_ptr">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">CellValue::child_ptr</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn child_ptr(page_id: u32) -&gt; Self</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="CellValue::overflow_meta">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">CellValue::overflow_meta</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn overflow_meta(&amp;self) -&gt; (u32, usize)</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="CellValue::overflow_ptr">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">CellValue::overflow_ptr</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn overflow_ptr(type_tag: u8, first_page_id: u32, byte_len: u32) -&gt; Self</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="CellValue::tombstone">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">CellValue::tombstone</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn tombstone() -&gt; Self</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="CellValue::unit">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">CellValue::unit</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn unit() -&gt; Self</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="EavtKey::many">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">EavtKey::many</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn many(e: EntityId, a: AttributeId, v: &amp;Value) -&gt; Self</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="EavtKey::one">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">EavtKey::one</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn one(e: EntityId, a: AttributeId) -&gt; Self</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="VaetKey::new">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">VaetKey::new</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn new(target_e: EntityId, a: AttributeId, source_e: EntityId) -&gt; Self</code></pre>
         
         
         

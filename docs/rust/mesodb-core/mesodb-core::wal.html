@@ -387,7 +387,19 @@
       
         
           <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::lock.html">lock</a>
+          </li>
+        
+      
+        
+          <li>
             <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::memtable.html">memtable</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::overlay.html">overlay</a>
           </li>
         
       
@@ -635,6 +647,52 @@
   <hr />
   <section class="symbols">
     
+      <div class="symbol-card" id="build_wal_header">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">build_wal_header</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn build_wal_header() -&gt; [u8; 16]</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;build_wal_header&quot;]:::current
+  c_0[&quot;Wal::checkpoint&quot;]:::neighbor --&gt; node_target
+  c_1[&quot;Wal::open&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="encode_wal_frame">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">encode_wal_frame</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn encode_wal_frame(entry: &amp;WalEntry) -&gt; Result&lt;Vec&lt;u8&gt;&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;encode_wal_frame&quot;]:::current
+  c_0[&quot;Wal::checkpoint&quot;]:::neighbor --&gt; node_target
+  c_1[&quot;Wal::append_entry&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
       <div class="symbol-card" id="test_wal_append_and_recover">
         <div class="symbol-header">
           <span class="badge badge-fn">Function</span>
@@ -643,6 +701,19 @@
         </div>
         
           <pre class="symbol-sig"><code>fn test_wal_append_and_recover()</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="test_wal_bit_flip_caught_by_crc32">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">test_wal_bit_flip_caught_by_crc32</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn test_wal_bit_flip_caught_by_crc32()</code></pre>
         
         
         
@@ -661,14 +732,14 @@
         
       </div>
     
-      <div class="symbol-card" id="test_wal_corruption_resistance">
+      <div class="symbol-card" id="test_wal_corrupted_max_length_no_oom">
         <div class="symbol-header">
           <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_wal_corruption_resistance</h3>
+          <h3 class="symbol-name">test_wal_corrupted_max_length_no_oom</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn test_wal_corruption_resistance()</code></pre>
+          <pre class="symbol-sig"><code>fn test_wal_corrupted_max_length_no_oom()</code></pre>
         
         
         
@@ -700,6 +771,55 @@
         
       </div>
     
+      <div class="symbol-card" id="test_wal_header_written_and_preserved_across_checkpoint">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">test_wal_header_written_and_preserved_across_checkpoint</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn test_wal_header_written_and_preserved_across_checkpoint()</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="test_wal_torn_tail_truncated_on_recovery">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">test_wal_torn_tail_truncated_on_recovery</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn test_wal_torn_tail_truncated_on_recovery()</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="validate_wal_header">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">validate_wal_header</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn validate_wal_header(file: &amp;mut File) -&gt; Result&lt;()&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;validate_wal_header&quot;]:::current
+  c_0[&quot;Wal::recover&quot;]:::neighbor --&gt; node_target
+  c_1[&quot;Wal::open&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
       <div class="symbol-card" id="Wal::append_entry">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
@@ -710,6 +830,15 @@
           <pre class="symbol-sig"><code>fn append_entry(&amp;mut self, entry: &amp;WalEntry, sync_mode: &amp;WalSyncMode) -&gt; Result&lt;()&gt;</code></pre>
         
         
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;Wal::append_entry&quot;]:::current
+  node_target --&gt; e_0[&quot;encode_wal_frame&quot;]:::neighbor</pre>
+          </div>
         
       </div>
     
@@ -727,6 +856,16 @@
 Drops any DataBatch with a transaction ID &lt;= `safe_tx_id`.
 Retains all SchemaMutations and newer DataBatches.</div>
         
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;Wal::checkpoint&quot;]:::current
+  node_target --&gt; e_0[&quot;build_wal_header&quot;]:::neighbor
+  node_target --&gt; e_1[&quot;encode_wal_frame&quot;]:::neighbor</pre>
+          </div>
         
       </div>
     
@@ -754,6 +893,16 @@ Retains all SchemaMutations and newer DataBatches.</div>
         
         
         
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;Wal::open&quot;]:::current
+  node_target --&gt; e_0[&quot;build_wal_header&quot;]:::neighbor
+  node_target --&gt; e_1[&quot;validate_wal_header&quot;]:::neighbor</pre>
+          </div>
+        
       </div>
     
       <div class="symbol-card" id="Wal::recover">
@@ -766,6 +915,15 @@ Retains all SchemaMutations and newer DataBatches.</div>
           <pre class="symbol-sig"><code>fn recover(&amp;mut self) -&gt; Result&lt;Vec&lt;WalEntry&gt;&gt;</code></pre>
         
         
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;Wal::recover&quot;]:::current
+  node_target --&gt; e_0[&quot;validate_wal_header&quot;]:::neighbor</pre>
+          </div>
         
       </div>
     

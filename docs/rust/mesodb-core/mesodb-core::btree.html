@@ -387,7 +387,19 @@
       
         
           <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::lock.html">lock</a>
+          </li>
+        
+      
+        
+          <li>
             <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::memtable.html">memtable</a>
+          </li>
+        
+      
+        
+          <li>
+            <a href="..&#x2f;..&#x2f;rust/mesodb-core/mesodb-core::overlay.html">overlay</a>
           </li>
         
       
@@ -635,14 +647,18 @@
   <hr />
   <section class="symbols">
     
-      <div class="symbol-card" id="load_metapage_and_freelist">
+      <div class="symbol-card" id="decode_cell_with">
         <div class="symbol-header">
           <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">load_metapage_and_freelist</h3>
+          <h3 class="symbol-name">decode_cell_with</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn load_metapage_and_freelist(write_pager: &amp;mut WritePager) -&gt; Result&lt;(u32, Vec&lt;u32&gt;), MesoError&gt;</code></pre>
+          <pre class="symbol-sig"><code>fn decode_cell_with(
+    cell: &amp;CellValue,
+    max_overflow_hops: usize,
+    mut fetch_overflow: F,
+) -&gt; Result&lt;Value, MesoError&gt;</code></pre>
         
         
         
@@ -651,9 +667,56 @@
             <pre class="mermaid">graph LR
   classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
   classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;load_metapage_and_freelist&quot;]:::current
-  c_0[&quot;AvtCoreBTree::open&quot;]:::neighbor --&gt; node_target
-  c_1[&quot;CoreBTree::open&quot;]:::neighbor --&gt; node_target</pre>
+  node_target[&quot;decode_cell_with&quot;]:::current
+  c_0[&quot;CowBTree&amp;lt;K&amp;gt;::decode_value&quot;]:::neighbor --&gt; node_target
+  c_1[&quot;BTreeSnapshot&amp;lt;K&amp;gt;::decode_value&quot;]:::neighbor --&gt; node_target</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="load_metapages_and_freelist">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">load_metapages_and_freelist</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn load_metapages_and_freelist(
+    write_pager: &amp;mut WritePager,
+) -&gt; Result&lt;(u64, u32, Vec&lt;u32&gt;), MesoError&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;load_metapages_and_freelist&quot;]:::current
+  c_0[&quot;CowBTree&amp;lt;K&amp;gt;::open&quot;]:::neighbor --&gt; node_target
+  node_target --&gt; e_0[&quot;parse_valid_metapage&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="parse_valid_metapage">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Function</span>
+          <h3 class="symbol-name">parse_valid_metapage</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn parse_valid_metapage(page_bytes: &amp;[u8; PAGE_SIZE]) -&gt; Result&lt;MetaPage, MesoError&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;parse_valid_metapage&quot;]:::current
+  c_0[&quot;load_metapages_and_freelist&quot;]:::neighbor --&gt; node_target</pre>
           </div>
         
       </div>
@@ -667,6 +730,7 @@
         
           <pre class="symbol-sig"><code>fn persist_metapage_and_freelist(
     write_pager: &amp;mut WritePager,
+    tx_gen: u64,
     root_page_id: u32,
     live_free_pages: &amp;mut Vec&lt;u32&gt;,
     retired_generations: &amp;[RetiredGeneration],
@@ -680,371 +744,132 @@
   classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
   classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
   node_target[&quot;persist_metapage_and_freelist&quot;]:::current
-  c_0[&quot;CoreBTree::flush&quot;]:::neighbor --&gt; node_target
-  c_1[&quot;AvtCoreBTree::flush&quot;]:::neighbor --&gt; node_target</pre>
+  c_0[&quot;CowBTree&amp;lt;K&amp;gt;::flush&quot;]:::neighbor --&gt; node_target</pre>
           </div>
         
       </div>
     
-      <div class="symbol-card" id="setup_index">
+      <div class="symbol-card" id="test_1_page_sizes_and_key_layouts">
         <div class="symbol-header">
           <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">setup_index</h3>
+          <h3 class="symbol-name">test_1_page_sizes_and_key_layouts</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn setup_index() -&gt; (NowIndex, NamedTempFile)</code></pre>
-        
-        
-        
-          <div class="neighborhood-graph">
-            <h4>Call Neighborhood</h4>
-            <pre class="mermaid">graph LR
-  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
-  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;setup_index&quot;]:::current
-  c_0[&quot;test_now_index_reverse_insertion_memory_shifting&quot;]:::neighbor --&gt; node_target
-  c_1[&quot;test_b_tree_node_splitting_and_scaling&quot;]:::neighbor --&gt; node_target
-  c_2[&quot;test_now_index_string_overflow_basic&quot;]:::neighbor --&gt; node_target
-  c_3[&quot;test_now_index_string_exact_limit&quot;]:::neighbor --&gt; node_target
-  c_4[&quot;test_now_index_capacity_exhaustion_boundary&quot;]:::neighbor --&gt; node_target
-  c_5[&quot;test_now_index_uuid_overflow_basic&quot;]:::neighbor --&gt; node_target
-  c_6[&quot;test_now_index_string_chaining&quot;]:::neighbor --&gt; node_target
-  c_7[&quot;test_now_index_basic_types_encoding&quot;]:::neighbor --&gt; node_target
-  c_8[&quot;test_now_index_update_overwrite&quot;]:::neighbor --&gt; node_target
-  c_9[&quot;test_now_index_multiple_overflows_no_collision&quot;]:::neighbor --&gt; node_target</pre>
-          </div>
-        
-      </div>
-    
-      <div class="symbol-card" id="test_ave_index_basic_lookup">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_ave_index_basic_lookup</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn test_ave_index_basic_lookup()</code></pre>
+          <pre class="symbol-sig"><code>fn test_1_page_sizes_and_key_layouts()</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="test_ave_index_different_types_hash_safely">
+      <div class="symbol-card" id="test_2_sso_inline_and_overflow_boundaries">
         <div class="symbol-header">
           <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_ave_index_different_types_hash_safely</h3>
+          <h3 class="symbol-name">test_2_sso_inline_and_overflow_boundaries</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn test_ave_index_different_types_hash_safely()</code></pre>
+          <pre class="symbol-sig"><code>fn test_2_sso_inline_and_overflow_boundaries()</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="test_ave_index_type_separation_and_persistence">
+      <div class="symbol-card" id="test_3_dual_metapage_ping_pong_crash_recovery">
         <div class="symbol-header">
           <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_ave_index_type_separation_and_persistence</h3>
+          <h3 class="symbol-name">test_3_dual_metapage_ping_pong_crash_recovery</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn test_ave_index_type_separation_and_persistence()</code></pre>
+          <pre class="symbol-sig"><code>fn test_3_dual_metapage_ping_pong_crash_recovery()</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="test_avt_index_range_scan">
+      <div class="symbol-card" id="test_4_single_bit_corruption_detected_in_node_and_overflow_pages">
         <div class="symbol-header">
           <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_avt_index_range_scan</h3>
+          <h3 class="symbol-name">test_4_single_bit_corruption_detected_in_node_and_overflow_pages</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn test_avt_index_range_scan()</code></pre>
+          <pre class="symbol-sig"><code>fn test_4_single_bit_corruption_detected_in_node_and_overflow_pages()</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="test_avt_index_string_and_uuid_range_scans">
+      <div class="symbol-card" id="test_5_cardinality_many_eavt_and_aevt">
         <div class="symbol-header">
           <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_avt_index_string_and_uuid_range_scans</h3>
+          <h3 class="symbol-name">test_5_cardinality_many_eavt_and_aevt</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn test_avt_index_string_and_uuid_range_scans()</code></pre>
+          <pre class="symbol-sig"><code>fn test_5_cardinality_many_eavt_and_aevt()</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="test_b_tree_node_splitting_and_scaling">
+      <div class="symbol-card" id="test_6_covering_avet_and_vaet_indexes">
         <div class="symbol-header">
           <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_b_tree_node_splitting_and_scaling</h3>
+          <h3 class="symbol-name">test_6_covering_avet_and_vaet_indexes</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn test_b_tree_node_splitting_and_scaling()</code></pre>
-        
-        
-        
-          <div class="neighborhood-graph">
-            <h4>Call Neighborhood</h4>
-            <pre class="mermaid">graph LR
-  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
-  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;test_b_tree_node_splitting_and_scaling&quot;]:::current
-  node_target --&gt; e_0[&quot;setup_index&quot;]:::neighbor</pre>
-          </div>
-        
-      </div>
-    
-      <div class="symbol-card" id="test_cow_node_and_overflow_page_reclamation">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_cow_node_and_overflow_page_reclamation</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn test_cow_node_and_overflow_page_reclamation()</code></pre>
+          <pre class="symbol-sig"><code>fn test_6_covering_avet_and_vaet_indexes()</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="test_now_index_basic_types_encoding">
+      <div class="symbol-card" id="test_7_zero_leak_cow_reclamation_and_snapshot_isolation">
         <div class="symbol-header">
           <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_now_index_basic_types_encoding</h3>
+          <h3 class="symbol-name">test_7_zero_leak_cow_reclamation_and_snapshot_isolation</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn test_now_index_basic_types_encoding()</code></pre>
-        
-        
-        
-          <div class="neighborhood-graph">
-            <h4>Call Neighborhood</h4>
-            <pre class="mermaid">graph LR
-  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
-  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;test_now_index_basic_types_encoding&quot;]:::current
-  node_target --&gt; e_0[&quot;setup_index&quot;]:::neighbor</pre>
-          </div>
-        
-      </div>
-    
-      <div class="symbol-card" id="test_now_index_capacity_exhaustion_boundary">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_now_index_capacity_exhaustion_boundary</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn test_now_index_capacity_exhaustion_boundary()</code></pre>
-        
-        
-        
-          <div class="neighborhood-graph">
-            <h4>Call Neighborhood</h4>
-            <pre class="mermaid">graph LR
-  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
-  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;test_now_index_capacity_exhaustion_boundary&quot;]:::current
-  node_target --&gt; e_0[&quot;setup_index&quot;]:::neighbor</pre>
-          </div>
-        
-      </div>
-    
-      <div class="symbol-card" id="test_now_index_multiple_overflows_no_collision">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_now_index_multiple_overflows_no_collision</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn test_now_index_multiple_overflows_no_collision()</code></pre>
-        
-        
-        
-          <div class="neighborhood-graph">
-            <h4>Call Neighborhood</h4>
-            <pre class="mermaid">graph LR
-  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
-  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;test_now_index_multiple_overflows_no_collision&quot;]:::current
-  node_target --&gt; e_0[&quot;setup_index&quot;]:::neighbor</pre>
-          </div>
-        
-      </div>
-    
-      <div class="symbol-card" id="test_now_index_reverse_insertion_memory_shifting">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_now_index_reverse_insertion_memory_shifting</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn test_now_index_reverse_insertion_memory_shifting()</code></pre>
-        
-        
-        
-          <div class="neighborhood-graph">
-            <h4>Call Neighborhood</h4>
-            <pre class="mermaid">graph LR
-  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
-  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;test_now_index_reverse_insertion_memory_shifting&quot;]:::current
-  node_target --&gt; e_0[&quot;setup_index&quot;]:::neighbor</pre>
-          </div>
-        
-      </div>
-    
-      <div class="symbol-card" id="test_now_index_string_chaining">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_now_index_string_chaining</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn test_now_index_string_chaining()</code></pre>
-        
-        
-        
-          <div class="neighborhood-graph">
-            <h4>Call Neighborhood</h4>
-            <pre class="mermaid">graph LR
-  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
-  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;test_now_index_string_chaining&quot;]:::current
-  node_target --&gt; e_0[&quot;setup_index&quot;]:::neighbor</pre>
-          </div>
-        
-      </div>
-    
-      <div class="symbol-card" id="test_now_index_string_exact_limit">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_now_index_string_exact_limit</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn test_now_index_string_exact_limit()</code></pre>
-        
-        
-        
-          <div class="neighborhood-graph">
-            <h4>Call Neighborhood</h4>
-            <pre class="mermaid">graph LR
-  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
-  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;test_now_index_string_exact_limit&quot;]:::current
-  node_target --&gt; e_0[&quot;setup_index&quot;]:::neighbor</pre>
-          </div>
-        
-      </div>
-    
-      <div class="symbol-card" id="test_now_index_string_overflow_basic">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_now_index_string_overflow_basic</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn test_now_index_string_overflow_basic()</code></pre>
-        
-        
-        
-          <div class="neighborhood-graph">
-            <h4>Call Neighborhood</h4>
-            <pre class="mermaid">graph LR
-  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
-  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;test_now_index_string_overflow_basic&quot;]:::current
-  node_target --&gt; e_0[&quot;setup_index&quot;]:::neighbor</pre>
-          </div>
-        
-      </div>
-    
-      <div class="symbol-card" id="test_now_index_update_overwrite">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_now_index_update_overwrite</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn test_now_index_update_overwrite()</code></pre>
-        
-        
-        
-          <div class="neighborhood-graph">
-            <h4>Call Neighborhood</h4>
-            <pre class="mermaid">graph LR
-  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
-  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;test_now_index_update_overwrite&quot;]:::current
-  node_target --&gt; e_0[&quot;setup_index&quot;]:::neighbor</pre>
-          </div>
-        
-      </div>
-    
-      <div class="symbol-card" id="test_now_index_uuid_overflow_basic">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_now_index_uuid_overflow_basic</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn test_now_index_uuid_overflow_basic()</code></pre>
-        
-        
-        
-          <div class="neighborhood-graph">
-            <h4>Call Neighborhood</h4>
-            <pre class="mermaid">graph LR
-  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
-  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;test_now_index_uuid_overflow_basic&quot;]:::current
-  node_target --&gt; e_0[&quot;setup_index&quot;]:::neighbor</pre>
-          </div>
-        
-      </div>
-    
-      <div class="symbol-card" id="test_snapshot_isolation_defers_page_reuse_until_drop">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Function</span>
-          <h3 class="symbol-name">test_snapshot_isolation_defers_page_reuse_until_drop</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn test_snapshot_isolation_defers_page_reuse_until_drop()</code></pre>
+          <pre class="symbol-sig"><code>fn test_7_zero_leak_cow_reclamation_and_snapshot_isolation()</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="AveIndex::delete">
+      <div class="symbol-card" id="AevtIndex::delete_many">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AveIndex::delete</h3>
+          <h3 class="symbol-name">AevtIndex::delete_many</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn delete(&amp;mut self, a: AttributeId, v: &amp;Value) -&gt; Result&lt;(), MesoError&gt;</code></pre>
+          <pre class="symbol-sig"><code>fn delete_many(&amp;mut self, a: AttributeId, e: EntityId, v: &amp;Value) -&gt; Result&lt;(), MesoError&gt;</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="AveIndex::flush">
+      <div class="symbol-card" id="AevtIndex::delete_one">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AveIndex::flush</h3>
+          <h3 class="symbol-name">AevtIndex::delete_one</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn delete_one(&amp;mut self, a: AttributeId, e: EntityId) -&gt; Result&lt;(), MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="AevtIndex::flush">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">AevtIndex::flush</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1054,36 +879,10 @@
         
       </div>
     
-      <div class="symbol-card" id="AveIndex::get">
+      <div class="symbol-card" id="AevtIndex::open">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AveIndex::get</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn get(&amp;self, a: AttributeId, v: &amp;Value) -&gt; Result&lt;Option&lt;EntityId&gt;, MesoError&gt;</code></pre>
-        
-        
-        
-      </div>
-    
-      <div class="symbol-card" id="AveIndex::make_key">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AveIndex::make_key</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn make_key(a: AttributeId, v: &amp;Value) -&gt; AvIndexKey</code></pre>
-        
-        
-        
-      </div>
-    
-      <div class="symbol-card" id="AveIndex::open">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AveIndex::open</h3>
+          <h3 class="symbol-name">AevtIndex::open</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1093,176 +892,106 @@
         
       </div>
     
-      <div class="symbol-card" id="AveIndex::put">
+      <div class="symbol-card" id="AevtIndex::put_many">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AveIndex::put</h3>
+          <h3 class="symbol-name">AevtIndex::put_many</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn put(&amp;mut self, a: AttributeId, v: &amp;Value, e: EntityId) -&gt; Result&lt;(), MesoError&gt;</code></pre>
+          <pre class="symbol-sig"><code>fn put_many(&amp;mut self, a: AttributeId, e: EntityId, v: &amp;Value) -&gt; Result&lt;(), MesoError&gt;</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="AveIndex::snapshot">
+      <div class="symbol-card" id="AevtIndex::put_one">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AveIndex::snapshot</h3>
+          <h3 class="symbol-name">AevtIndex::put_one</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn snapshot(&amp;self) -&gt; AveIndexSnapshot</code></pre>
+          <pre class="symbol-sig"><code>fn put_one(&amp;mut self, a: AttributeId, e: EntityId, v: &amp;Value) -&gt; Result&lt;(), MesoError&gt;</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="AveIndexSnapshot::get">
+      <div class="symbol-card" id="AevtIndex::snapshot">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AveIndexSnapshot::get</h3>
+          <h3 class="symbol-name">AevtIndex::snapshot</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn get(&amp;self, a: AttributeId, v: &amp;Value) -&gt; Result&lt;Option&lt;EntityId&gt;, MesoError&gt;</code></pre>
+          <pre class="symbol-sig"><code>fn snapshot(&amp;self) -&gt; AevtSnapshot</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="AvtCoreBTree::allocate_page">
+      <div class="symbol-card" id="AevtSnapshot::get_many">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AvtCoreBTree::allocate_page</h3>
+          <h3 class="symbol-name">AevtSnapshot::get_many</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn allocate_page(&amp;mut self) -&gt; u32</code></pre>
+          <pre class="symbol-sig"><code>fn get_many(&amp;self, a: AttributeId, e: EntityId) -&gt; Result&lt;Vec&lt;Value&gt;, MesoError&gt;</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="AvtCoreBTree::flush">
+      <div class="symbol-card" id="AevtSnapshot::get_one">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AvtCoreBTree::flush</h3>
+          <h3 class="symbol-name">AevtSnapshot::get_one</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn flush(&amp;mut self) -&gt; Result&lt;(), MesoError&gt;</code></pre>
-        
-        
-        
-          <div class="neighborhood-graph">
-            <h4>Call Neighborhood</h4>
-            <pre class="mermaid">graph LR
-  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
-  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;AvtCoreBTree::flush&quot;]:::current
-  node_target --&gt; e_0[&quot;persist_metapage_and_freelist&quot;]:::neighbor</pre>
-          </div>
-        
-      </div>
-    
-      <div class="symbol-card" id="AvtCoreBTree::get_node">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AvtCoreBTree::get_node</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn get_node(&amp;self, page_id: u32) -&gt; Result&lt;&amp;AvNodePage, MesoError&gt;</code></pre>
+          <pre class="symbol-sig"><code>fn get_one(&amp;self, a: AttributeId, e: EntityId) -&gt; Result&lt;Option&lt;Value&gt;, MesoError&gt;</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="AvtCoreBTree::insert_into_node">
+      <div class="symbol-card" id="AevtSnapshot::range_scan">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AvtCoreBTree::insert_into_node</h3>
+          <h3 class="symbol-name">AevtSnapshot::range_scan</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn insert_into_node(
-        &amp;mut self,
-        page_id: u32,
-        target_key: AvIndexKey,
-        target_val: IndexValue,
-    ) -&gt; Result&lt;(u32, Option&lt;(AvIndexKey, u32)&gt;), MesoError&gt;</code></pre>
+          <pre class="symbol-sig"><code>fn range_scan(
+        &amp;self,
+        a: AttributeId,
+        start_e: EntityId,
+        end_e: EntityId,
+    ) -&gt; Result&lt;Vec&lt;(EntityId, Value)&gt;, MesoError&gt;</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="AvtCoreBTree::make_child_ptr">
+      <div class="symbol-card" id="AevtSnapshot::scan_attr">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AvtCoreBTree::make_child_ptr</h3>
+          <h3 class="symbol-name">AevtSnapshot::scan_attr</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn make_child_ptr(page_id: u32) -&gt; IndexValue</code></pre>
+          <pre class="symbol-sig"><code>fn scan_attr(&amp;self, a: AttributeId) -&gt; Result&lt;Vec&lt;(EntityId, Value)&gt;, MesoError&gt;</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="AvtCoreBTree::open">
+      <div class="symbol-card" id="AvetIndex::flush">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AvtCoreBTree::open</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn open(path: P) -&gt; Result&lt;Self, MesoError&gt;</code></pre>
-        
-        
-        
-          <div class="neighborhood-graph">
-            <h4>Call Neighborhood</h4>
-            <pre class="mermaid">graph LR
-  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
-  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;AvtCoreBTree::open&quot;]:::current
-  node_target --&gt; e_0[&quot;load_metapage_and_freelist&quot;]:::neighbor</pre>
-          </div>
-        
-      </div>
-    
-      <div class="symbol-card" id="AvtCoreBTree::put_kv">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AvtCoreBTree::put_kv</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn put_kv(&amp;mut self, key: AvIndexKey, val: IndexValue) -&gt; Result&lt;(), MesoError&gt;</code></pre>
-        
-        
-        
-      </div>
-    
-      <div class="symbol-card" id="AvtCoreBTree::reclaim_retired">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AvtCoreBTree::reclaim_retired</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn reclaim_retired(&amp;mut self)</code></pre>
-        
-        
-        
-      </div>
-    
-      <div class="symbol-card" id="AvtIndex::flush">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AvtIndex::flush</h3>
+          <h3 class="symbol-name">AvetIndex::flush</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1272,10 +1001,10 @@
         
       </div>
     
-      <div class="symbol-card" id="AvtIndex::open">
+      <div class="symbol-card" id="AvetIndex::open">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AvtIndex::open</h3>
+          <h3 class="symbol-name">AvetIndex::open</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1285,10 +1014,10 @@
         
       </div>
     
-      <div class="symbol-card" id="AvtIndex::put">
+      <div class="symbol-card" id="AvetIndex::put">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AvtIndex::put</h3>
+          <h3 class="symbol-name">AvetIndex::put</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1304,73 +1033,133 @@
         
       </div>
     
-      <div class="symbol-card" id="AvtIndex::snapshot">
+      <div class="symbol-card" id="AvetIndex::snapshot">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AvtIndex::snapshot</h3>
+          <h3 class="symbol-name">AvetIndex::snapshot</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn snapshot(&amp;self) -&gt; AvtIndexSnapshot</code></pre>
+          <pre class="symbol-sig"><code>fn snapshot(&amp;self) -&gt; AvetSnapshot</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="AvtIndexSnapshot::range_scan">
+      <div class="symbol-card" id="AvetSnapshot::get_exact">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">AvtIndexSnapshot::range_scan</h3>
+          <h3 class="symbol-name">AvetSnapshot::get_exact</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn get_exact(&amp;self, a: AttributeId, v: &amp;Value) -&gt; Result&lt;Vec&lt;EntityId&gt;, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="AvetSnapshot::range_scan">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">AvetSnapshot::range_scan</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
           <pre class="symbol-sig"><code>fn range_scan(
         &amp;self,
         a: AttributeId,
-        v_min: u64,
-        v_max: u64,
+        v_min_sort: u64,
+        v_max_sort: u64,
     ) -&gt; Result&lt;Vec&lt;EntityId&gt;, MesoError&gt;</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="BTreeSnapshot::get_kv">
+      <div class="symbol-card" id="AvetSnapshot::range_scan_values">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">BTreeSnapshot::get_kv</h3>
+          <h3 class="symbol-name">AvetSnapshot::range_scan_values</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn get_kv(&amp;self, target_key: IndexKey) -&gt; Result&lt;Option&lt;IndexValue&gt;, MesoError&gt;</code></pre>
-        
-        
-        
-      </div>
-    
-      <div class="symbol-card" id="BTreeSnapshot::range_scan">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">BTreeSnapshot::range_scan</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn range_scan(
+          <pre class="symbol-sig"><code>fn range_scan_values(
         &amp;self,
-        start_key: IndexKey,
-        end_key: IndexKey,
-    ) -&gt; Result&lt;Vec&lt;(IndexKey, IndexValue)&gt;, MesoError&gt;</code></pre>
+        a: AttributeId,
+        v_min_sort: u64,
+        v_max_sort: u64,
+    ) -&gt; Result&lt;Vec&lt;(EntityId, Value)&gt;, MesoError&gt;</code></pre>
         
-        
-          <div class="symbol-desc">O(log N + K) Sequential Leaf-Chain Scan</div>
         
         
       </div>
     
-      <div class="symbol-card" id="CoreBTree::allocate_page">
+      <div class="symbol-card" id="BTreeSnapshot&lt;K&gt;::clone">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">CoreBTree::allocate_page</h3>
+          <h3 class="symbol-name">BTreeSnapshot&lt;K&gt;::clone</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn clone(&amp;self) -&gt; Self</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="BTreeSnapshot&lt;K&gt;::decode_value">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">BTreeSnapshot&lt;K&gt;::decode_value</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn decode_value(&amp;self, cell: &amp;CellValue) -&gt; Result&lt;Value, MesoError&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;BTreeSnapshot&amp;lt;K&amp;gt;::decode_value&quot;]:::current
+  node_target --&gt; e_0[&quot;decode_cell_with&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="BTreeSnapshot&lt;K&gt;::get_kv">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">BTreeSnapshot&lt;K&gt;::get_kv</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn get_kv(&amp;self, target_key: K) -&gt; Result&lt;Option&lt;CellValue&gt;, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="BTreeSnapshot&lt;K&gt;::range_scan">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">BTreeSnapshot&lt;K&gt;::range_scan</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn range_scan(&amp;self, start: K, end: K) -&gt; Result&lt;Vec&lt;(K, CellValue)&gt;, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::allocate_page">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::allocate_page</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1380,23 +1169,71 @@
         
       </div>
     
-      <div class="symbol-card" id="CoreBTree::child_page_id">
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::decode_value">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">CoreBTree::child_page_id</h3>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::decode_value</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn child_page_id(val: &amp;IndexValue) -&gt; u32</code></pre>
+          <pre class="symbol-sig"><code>fn decode_value(&amp;self, cell: &amp;CellValue) -&gt; Result&lt;Value, MesoError&gt;</code></pre>
+        
+        
+        
+          <div class="neighborhood-graph">
+            <h4>Call Neighborhood</h4>
+            <pre class="mermaid">graph LR
+  classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
+  classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
+  node_target[&quot;CowBTree&amp;lt;K&amp;gt;::decode_value&quot;]:::current
+  node_target --&gt; e_0[&quot;decode_cell_with&quot;]:::neighbor</pre>
+          </div>
+        
+      </div>
+    
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::delete_key">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::delete_key</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn delete_key(&amp;mut self, key: K) -&gt; Result&lt;(), MesoError&gt;</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="CoreBTree::flush">
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::encode_value">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">CoreBTree::flush</h3>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::encode_value</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn encode_value(&amp;mut self, v: &amp;Value) -&gt; Result&lt;CellValue, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::encode_var_bytes">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::encode_var_bytes</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn encode_var_bytes(&amp;mut self, type_tag: u8, bytes: &amp;[u8]) -&gt; Result&lt;CellValue, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::flush">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::flush</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1409,16 +1246,16 @@
             <pre class="mermaid">graph LR
   classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
   classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;CoreBTree::flush&quot;]:::current
+  node_target[&quot;CowBTree&amp;lt;K&amp;gt;::flush&quot;]:::current
   node_target --&gt; e_0[&quot;persist_metapage_and_freelist&quot;]:::neighbor</pre>
           </div>
         
       </div>
     
-      <div class="symbol-card" id="CoreBTree::free_overflow_page">
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::free_overflow_page">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">CoreBTree::free_overflow_page</h3>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::free_overflow_page</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1428,38 +1265,36 @@
         
       </div>
     
-      <div class="symbol-card" id="CoreBTree::get_kv">
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::get_kv">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">CoreBTree::get_kv</h3>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::get_kv</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn get_kv(&amp;self, target_key: IndexKey) -&gt; Result&lt;Option&lt;IndexValue&gt;, MesoError&gt;</code></pre>
+          <pre class="symbol-sig"><code>fn get_kv(&amp;self, target_key: K) -&gt; Result&lt;Option&lt;CellValue&gt;, MesoError&gt;</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="CoreBTree::get_node">
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::get_node">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">CoreBTree::get_node</h3>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::get_node</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn get_node(&amp;self, page_id: u32) -&gt; Result&lt;&amp;NodePage, MesoError&gt;</code></pre>
+          <pre class="symbol-sig"><code>fn get_node(&amp;self, page_id: u32) -&gt; Result&lt;&amp;NodePage&lt;K&gt;, MesoError&gt;</code></pre>
         
-        
-          <div class="symbol-desc">Pure lock-free reader. Resolves transparently against the dirty cache if un-flushed.</div>
         
         
       </div>
     
-      <div class="symbol-card" id="CoreBTree::get_overflow">
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::get_overflow">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">CoreBTree::get_overflow</h3>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::get_overflow</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1469,43 +1304,29 @@
         
       </div>
     
-      <div class="symbol-card" id="CoreBTree::insert_into_node">
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::insert_into_node">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">CoreBTree::insert_into_node</h3>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::insert_into_node</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
           <pre class="symbol-sig"><code>fn insert_into_node(
         &amp;mut self,
         page_id: u32,
-        target_key: IndexKey,
-        target_val: IndexValue,
-    ) -&gt; Result&lt;(u32, Option&lt;(IndexKey, u32)&gt;), MesoError&gt;</code></pre>
-        
-        
-          <div class="symbol-desc">Copy-On-Write Insert Logic. Returns the `new_page_id` and optionally split routing data.</div>
-        
-        
-      </div>
-    
-      <div class="symbol-card" id="CoreBTree::make_child_ptr">
-        <div class="symbol-header">
-          <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">CoreBTree::make_child_ptr</h3>
-          <span class="symbol-line">Line 1</span>
-        </div>
-        
-          <pre class="symbol-sig"><code>fn make_child_ptr(page_id: u32) -&gt; IndexValue</code></pre>
+        target_key: K,
+        target_val: CellValue,
+        depth: usize,
+    ) -&gt; Result&lt;(u32, Option&lt;(K, u32)&gt;), MesoError&gt;</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="CoreBTree::open">
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::open">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">CoreBTree::open</h3>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::open</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1518,29 +1339,55 @@
             <pre class="mermaid">graph LR
   classDef current fill:#2563eb,stroke:#1d4ed8,stroke-width:2px,color:#fff;
   classDef neighbor fill:#f1f5f9,stroke:#cbd5e1,stroke-width:1px,color:#0f172a;
-  node_target[&quot;CoreBTree::open&quot;]:::current
-  node_target --&gt; e_0[&quot;load_metapage_and_freelist&quot;]:::neighbor</pre>
+  node_target[&quot;CowBTree&amp;lt;K&amp;gt;::open&quot;]:::current
+  node_target --&gt; e_0[&quot;load_metapages_and_freelist&quot;]:::neighbor</pre>
           </div>
         
       </div>
     
-      <div class="symbol-card" id="CoreBTree::put_kv">
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::put_kv">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">CoreBTree::put_kv</h3>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::put_kv</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn put_kv(&amp;mut self, key: IndexKey, val: IndexValue) -&gt; Result&lt;(), MesoError&gt;</code></pre>
+          <pre class="symbol-sig"><code>fn put_kv(&amp;mut self, key: K, val: CellValue) -&gt; Result&lt;(), MesoError&gt;</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="CoreBTree::reclaim_retired">
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::put_value">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">CoreBTree::reclaim_retired</h3>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::put_value</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn put_value(&amp;mut self, key: K, v: &amp;Value) -&gt; Result&lt;(), MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::reclaim_existing_overflow_if_any">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::reclaim_existing_overflow_if_any</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn reclaim_existing_overflow_if_any(&amp;mut self, key: K) -&gt; Result&lt;(), MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::reclaim_retired">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::reclaim_retired</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1550,36 +1397,36 @@
         
       </div>
     
-      <div class="symbol-card" id="CoreBTree::snapshot">
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::snapshot">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">CoreBTree::snapshot</h3>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::snapshot</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn snapshot(&amp;self) -&gt; BTreeSnapshot</code></pre>
+          <pre class="symbol-sig"><code>fn snapshot(&amp;self) -&gt; BTreeSnapshot&lt;K&gt;</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="NowIndex::decode_value">
+      <div class="symbol-card" id="CowBTree&lt;K&gt;::write_overflow_chain">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">NowIndex::decode_value</h3>
+          <h3 class="symbol-name">CowBTree&lt;K&gt;::write_overflow_chain</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn decode_value(&amp;self, iv: &amp;IndexValue) -&gt; Result&lt;Value, MesoError&gt;</code></pre>
+          <pre class="symbol-sig"><code>fn write_overflow_chain(&amp;mut self, bytes: &amp;[u8]) -&gt; Result&lt;u32, MesoError&gt;</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="NowIndex::delete">
+      <div class="symbol-card" id="EavtIndex::delete">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">NowIndex::delete</h3>
+          <h3 class="symbol-name">EavtIndex::delete</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1589,23 +1436,36 @@
         
       </div>
     
-      <div class="symbol-card" id="NowIndex::encode_value">
+      <div class="symbol-card" id="EavtIndex::delete_many">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">NowIndex::encode_value</h3>
+          <h3 class="symbol-name">EavtIndex::delete_many</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn encode_value(&amp;mut self, v: &amp;Value) -&gt; Result&lt;IndexValue, MesoError&gt;</code></pre>
+          <pre class="symbol-sig"><code>fn delete_many(&amp;mut self, e: EntityId, a: AttributeId, v: &amp;Value) -&gt; Result&lt;(), MesoError&gt;</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="NowIndex::flush">
+      <div class="symbol-card" id="EavtIndex::delete_one">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">NowIndex::flush</h3>
+          <h3 class="symbol-name">EavtIndex::delete_one</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn delete_one(&amp;mut self, e: EntityId, a: AttributeId) -&gt; Result&lt;(), MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="EavtIndex::flush">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">EavtIndex::flush</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1615,10 +1475,10 @@
         
       </div>
     
-      <div class="symbol-card" id="NowIndex::get">
+      <div class="symbol-card" id="EavtIndex::get">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">NowIndex::get</h3>
+          <h3 class="symbol-name">EavtIndex::get</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1628,10 +1488,23 @@
         
       </div>
     
-      <div class="symbol-card" id="NowIndex::open">
+      <div class="symbol-card" id="EavtIndex::get_one">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">NowIndex::open</h3>
+          <h3 class="symbol-name">EavtIndex::get_one</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn get_one(&amp;self, e: EntityId, a: AttributeId) -&gt; Result&lt;Option&lt;Value&gt;, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="EavtIndex::open">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">EavtIndex::open</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1641,10 +1514,10 @@
         
       </div>
     
-      <div class="symbol-card" id="NowIndex::put">
+      <div class="symbol-card" id="EavtIndex::put">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">NowIndex::put</h3>
+          <h3 class="symbol-name">EavtIndex::put</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1654,49 +1527,49 @@
         
       </div>
     
-      <div class="symbol-card" id="NowIndex::reclaim_existing_overflow">
+      <div class="symbol-card" id="EavtIndex::put_many">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">NowIndex::reclaim_existing_overflow</h3>
+          <h3 class="symbol-name">EavtIndex::put_many</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn reclaim_existing_overflow(&amp;mut self, key: IndexKey) -&gt; Result&lt;(), MesoError&gt;</code></pre>
+          <pre class="symbol-sig"><code>fn put_many(&amp;mut self, e: EntityId, a: AttributeId, v: &amp;Value) -&gt; Result&lt;(), MesoError&gt;</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="NowIndex::snapshot">
+      <div class="symbol-card" id="EavtIndex::put_one">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">NowIndex::snapshot</h3>
+          <h3 class="symbol-name">EavtIndex::put_one</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn snapshot(&amp;self) -&gt; NowIndexSnapshot</code></pre>
+          <pre class="symbol-sig"><code>fn put_one(&amp;mut self, e: EntityId, a: AttributeId, v: &amp;Value) -&gt; Result&lt;(), MesoError&gt;</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="NowIndexSnapshot::decode_value">
+      <div class="symbol-card" id="EavtIndex::snapshot">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">NowIndexSnapshot::decode_value</h3>
+          <h3 class="symbol-name">EavtIndex::snapshot</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
-          <pre class="symbol-sig"><code>fn decode_value(&amp;self, iv: &amp;IndexValue) -&gt; Result&lt;Value, MesoError&gt;</code></pre>
+          <pre class="symbol-sig"><code>fn snapshot(&amp;self) -&gt; EavtSnapshot</code></pre>
         
         
         
       </div>
     
-      <div class="symbol-card" id="NowIndexSnapshot::get">
+      <div class="symbol-card" id="EavtSnapshot::get">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">NowIndexSnapshot::get</h3>
+          <h3 class="symbol-name">EavtSnapshot::get</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1706,10 +1579,36 @@
         
       </div>
     
-      <div class="symbol-card" id="NowIndexSnapshot::range_scan">
+      <div class="symbol-card" id="EavtSnapshot::get_many">
         <div class="symbol-header">
           <span class="badge badge-fn">Method</span>
-          <h3 class="symbol-name">NowIndexSnapshot::range_scan</h3>
+          <h3 class="symbol-name">EavtSnapshot::get_many</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn get_many(&amp;self, e: EntityId, a: AttributeId) -&gt; Result&lt;Vec&lt;Value&gt;, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="EavtSnapshot::get_one">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">EavtSnapshot::get_one</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn get_one(&amp;self, e: EntityId, a: AttributeId) -&gt; Result&lt;Option&lt;Value&gt;, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="EavtSnapshot::range_scan">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">EavtSnapshot::range_scan</h3>
           <span class="symbol-line">Line 1</span>
         </div>
         
@@ -1719,6 +1618,128 @@
         end_e: EntityId,
         a: AttributeId,
     ) -&gt; Result&lt;Vec&lt;(EntityId, Value)&gt;, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="EavtSnapshot::range_scan_entities">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">EavtSnapshot::range_scan_entities</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn range_scan_entities(
+        &amp;self,
+        start_e: EntityId,
+        end_e: EntityId,
+        a: AttributeId,
+    ) -&gt; Result&lt;Vec&lt;(EntityId, Value)&gt;, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="EavtSnapshot::scan_entity">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">EavtSnapshot::scan_entity</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn scan_entity(&amp;self, e: EntityId) -&gt; Result&lt;Vec&lt;(AttributeId, Value)&gt;, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="VaetIndex::flush">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">VaetIndex::flush</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn flush(&amp;mut self) -&gt; Result&lt;(), MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="VaetIndex::open">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">VaetIndex::open</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn open(path: P) -&gt; Result&lt;Self, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="VaetIndex::put">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">VaetIndex::put</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn put(
+        &amp;mut self,
+        target_e: EntityId,
+        a: AttributeId,
+        source_e: EntityId,
+        is_add: bool,
+    ) -&gt; Result&lt;(), MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="VaetIndex::snapshot">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">VaetIndex::snapshot</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn snapshot(&amp;self) -&gt; VaetSnapshot</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="VaetSnapshot::get_all_reverse_refs">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">VaetSnapshot::get_all_reverse_refs</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn get_all_reverse_refs(
+        &amp;self,
+        target_e: EntityId,
+    ) -&gt; Result&lt;Vec&lt;(AttributeId, EntityId)&gt;, MesoError&gt;</code></pre>
+        
+        
+        
+      </div>
+    
+      <div class="symbol-card" id="VaetSnapshot::get_reverse_refs">
+        <div class="symbol-header">
+          <span class="badge badge-fn">Method</span>
+          <h3 class="symbol-name">VaetSnapshot::get_reverse_refs</h3>
+          <span class="symbol-line">Line 1</span>
+        </div>
+        
+          <pre class="symbol-sig"><code>fn get_reverse_refs(
+        &amp;self,
+        target_e: EntityId,
+        a: AttributeId,
+    ) -&gt; Result&lt;Vec&lt;EntityId&gt;, MesoError&gt;</code></pre>
         
         
         
