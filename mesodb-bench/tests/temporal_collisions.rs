@@ -1,6 +1,9 @@
-use arrow::array::{Int64Array, StringArray};
-use datafusion::prelude::*;
+use arrow::array::{Array, Int64Array, StringArray};
+use arrow::datatypes::DataType;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use proptest::prelude::*;
+use std::fs::File;
+use std::path::Path;
 use tempfile::tempdir;
 
 use mesodb_core::config::Config;
@@ -15,6 +18,55 @@ use mesodb_core::types::Value;
 // VECTOR 1: TEMPORAL COLLISION SUITE
 // =====================================================================
 
+#[derive(Debug, Clone)]
+struct DatomRow {
+    valid_from: i64,
+    valid_to: i64,
+    v_int: Option<i64>,
+    v_str: Option<String>,
+}
+
+fn read_compacted_rows(path: &Path) -> Vec<DatomRow> {
+    let file = File::open(path).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let mut rows = Vec::new();
+    for batch_res in reader {
+        let batch = batch_res.unwrap();
+        let schema = batch.schema();
+
+        let from_idx = schema.index_of("valid_from").unwrap();
+        let to_idx = schema.index_of("valid_to").unwrap();
+        let v_int_idx = schema.index_of("v_int").unwrap();
+        let v_str_idx = schema.index_of("v_str").unwrap();
+
+        let from_col = arrow::compute::cast(batch.column(from_idx), &DataType::Int64).unwrap();
+        let to_col = arrow::compute::cast(batch.column(to_idx), &DataType::Int64).unwrap();
+        let v_int_col = arrow::compute::cast(batch.column(v_int_idx), &DataType::Int64).unwrap();
+        let v_str_col = arrow::compute::cast(batch.column(v_str_idx), &DataType::Utf8).unwrap();
+
+        let from_arr = from_col.as_any().downcast_ref::<Int64Array>().unwrap();
+        let to_arr = to_col.as_any().downcast_ref::<Int64Array>().unwrap();
+        let v_int_arr = v_int_col.as_any().downcast_ref::<Int64Array>().unwrap();
+        let v_str_arr = v_str_col.as_any().downcast_ref::<StringArray>().unwrap();
+
+        for i in 0..batch.num_rows() {
+            rows.push(DatomRow {
+                valid_from: from_arr.value(i),
+                valid_to: to_arr.value(i),
+                v_int: (!v_int_arr.is_null(i)).then(|| v_int_arr.value(i)),
+                v_str: (!v_str_arr.is_null(i)).then(|| v_str_arr.value(i).to_string()),
+            });
+        }
+    }
+
+    rows.sort_by_key(|r| r.valid_from);
+    rows
+}
+
 #[tokio::test]
 async fn test_temporal_zero_length_interval() {
     let dir = tempdir().unwrap();
@@ -26,10 +78,24 @@ async fn test_temporal_zero_length_interval() {
     let collision_time = 1000;
 
     // 1. Transaction 1: Assert a value
-    mt.append(Datom::assert(e, a, Value::Int64(99), 1, collision_time));
+    mt.append(Datom::assert(
+        e,
+        a,
+        Value::Int64(99),
+        1,
+        collision_time,
+        collision_time,
+    ));
 
     // 2. Transaction 2: Retract it in the EXACT SAME microsecond
-    mt.append(Datom::retract(e, a, Value::Int64(99), 2, collision_time));
+    mt.append(Datom::retract(
+        e,
+        a,
+        Value::Int64(99),
+        2,
+        collision_time,
+        collision_time,
+    ));
 
     let batch = mt.finish().unwrap();
     let path = compactor.flush_to_parquet(batch, 1).unwrap();
@@ -37,43 +103,17 @@ async fn test_temporal_zero_length_interval() {
     // 3. Force Option A Compaction
     let compacted_path = compactor.compact(&[path], 2).await.unwrap();
 
-    // 4. Validate DataFusion's boundary math survives the collision
-    let ctx = SessionContext::new();
-    ctx.register_parquet(
-        "compacted",
-        compacted_path.to_str().unwrap(),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    // 4. Validate boundary math survives the collision
+    let rows = read_compacted_rows(&compacted_path);
 
-    let df = ctx
-        .sql("SELECT valid_from, valid_to FROM compacted")
-        .await
-        .unwrap();
-    let results = df.collect().await.unwrap();
-
-    let result_batch = &results[0];
-
-    // The retraction row must be purged, leaving only the assertion.
     assert_eq!(
-        result_batch.num_rows(),
+        rows.len(),
         1,
         "Zero-length interval must yield exactly 1 reified row."
     );
-
-    let from_col =
-        arrow::compute::cast(result_batch.column(0), &arrow::datatypes::DataType::Int64).unwrap();
-    let to_col =
-        arrow::compute::cast(result_batch.column(1), &arrow::datatypes::DataType::Int64).unwrap();
-    let from_arr = from_col.as_any().downcast_ref::<Int64Array>().unwrap();
-    let to_arr = to_col.as_any().downcast_ref::<Int64Array>().unwrap();
-
-    // The LEAD() window function must successfully bind both valid_from and valid_to to the same timestamp.
-    assert_eq!(from_arr.value(0), collision_time);
+    assert_eq!(rows[0].valid_from, collision_time);
     assert_eq!(
-        to_arr.value(0),
-        collision_time,
+        rows[0].valid_to, collision_time,
         "The interval must gracefully close itself at length zero."
     );
 }
@@ -119,13 +159,13 @@ async fn test_deep_retroactive_retrofitting() {
     let batches: Vec<_> = (1..=2)
         .map(|tx| {
             let mut mt = MemTable::new(10);
-            // We simulate reading the Transactor's raw output by manually reconstructing the known datoms
             if tx == 1 {
                 mt.append(Datom::assert(
                     1,
                     100,
                     Value::String("Active".into()),
                     1,
+                    5000,
                     5000,
                 ));
             } else {
@@ -134,6 +174,7 @@ async fn test_deep_retroactive_retrofitting() {
                     100,
                     Value::String("Pending".into()),
                     2,
+                    1000,
                     1000,
                 ));
             }
@@ -146,48 +187,23 @@ async fn test_deep_retroactive_retrofitting() {
     let p2 = compactor.flush_to_parquet(batches[1].clone(), 2).unwrap();
 
     let compacted_path = compactor.compact(&[p1, p2], 3).await.unwrap();
-
-    let ctx = SessionContext::new();
-    ctx.register_parquet(
-        "compacted",
-        compacted_path.to_str().unwrap(),
-        Default::default(),
-    )
-    .await
-    .unwrap();
-
-    // Query sorted logically by valid_time
-    let df = ctx
-        .sql("SELECT v_str, valid_from, valid_to FROM compacted ORDER BY valid_from ASC")
-        .await
-        .unwrap();
-    let results = df.collect().await.unwrap();
-    let batch = &results[0];
+    let rows = read_compacted_rows(&compacted_path);
 
     assert_eq!(
-        batch.num_rows(),
+        rows.len(),
         2,
         "Retroactive split must result in two distinct intervals"
     );
 
-    let val_arr = arrow::compute::cast(batch.column(0), &arrow::datatypes::DataType::Utf8).unwrap();
-    let from_arr =
-        arrow::compute::cast(batch.column(1), &arrow::datatypes::DataType::Int64).unwrap();
-    let to_arr = arrow::compute::cast(batch.column(2), &arrow::datatypes::DataType::Int64).unwrap();
-
-    let v = val_arr.as_any().downcast_ref::<StringArray>().unwrap();
-    let f = from_arr.as_any().downcast_ref::<Int64Array>().unwrap();
-    let to = to_arr.as_any().downcast_ref::<Int64Array>().unwrap();
-
     // Interval 1: Pending [1000, 5000)
-    assert_eq!(v.value(0), "Pending");
-    assert_eq!(f.value(0), 1000);
-    assert_eq!(to.value(0), 5000);
+    assert_eq!(rows[0].v_str.as_deref(), Some("Pending"));
+    assert_eq!(rows[0].valid_from, 1000);
+    assert_eq!(rows[0].valid_to, 5000);
 
     // Interval 2: Active [5000, i64::MAX)
-    assert_eq!(v.value(1), "Active");
-    assert_eq!(f.value(1), 5000);
-    assert_eq!(to.value(1), i64::MAX);
+    assert_eq!(rows[1].v_str.as_deref(), Some("Active"));
+    assert_eq!(rows[1].valid_from, 5000);
+    assert_eq!(rows[1].valid_to, i64::MAX);
 }
 
 #[tokio::test]
@@ -200,50 +216,33 @@ async fn test_multi_interval_gap_completion() {
     let a = 50;
 
     // Block 1: [1000, 2000)
-    mt.append(Datom::assert(e, a, Value::Int64(1), 1, 1000));
-    mt.append(Datom::retract(e, a, Value::Int64(1), 2, 2000));
+    mt.append(Datom::assert(e, a, Value::Int64(1), 1, 1000, 1000));
+    mt.append(Datom::retract(e, a, Value::Int64(1), 2, 2000, 2000));
 
     // Block 2: [4000, 5000)
-    mt.append(Datom::assert(e, a, Value::Int64(3), 3, 4000));
-    mt.append(Datom::retract(e, a, Value::Int64(3), 4, 5000));
+    mt.append(Datom::assert(e, a, Value::Int64(3), 3, 4000, 4000));
+    mt.append(Datom::retract(e, a, Value::Int64(3), 4, 5000, 5000));
 
     // The Stitch: [2000, 4000) -> Fits perfectly in the historical gap
-    mt.append(Datom::assert(e, a, Value::Int64(2), 5, 2000));
-    mt.append(Datom::retract(e, a, Value::Int64(2), 6, 4000));
+    mt.append(Datom::assert(e, a, Value::Int64(2), 5, 2000, 2000));
+    mt.append(Datom::retract(e, a, Value::Int64(2), 6, 4000, 4000));
 
     let batch = mt.finish().unwrap();
     let path = compactor.flush_to_parquet(batch, 1).unwrap();
     let compacted_path = compactor.compact(&[path], 2).await.unwrap();
 
-    let ctx = SessionContext::new();
-    ctx.register_parquet(
-        "compacted",
-        compacted_path.to_str().unwrap(),
-        Default::default(),
-    )
-    .await
-    .unwrap();
-
-    let df = ctx
-        .sql("SELECT v_int, valid_from, valid_to FROM compacted ORDER BY valid_from ASC")
-        .await
-        .unwrap();
-    let results = df.collect().await.unwrap();
-    let batch = &results[0];
+    let rows = read_compacted_rows(&compacted_path);
 
     assert_eq!(
-        batch.num_rows(),
+        rows.len(),
         3,
         "Engine must stitch the 3 segments without overlaps or dropped rows."
     );
 
-    let v_col = arrow::compute::cast(batch.column(0), &arrow::datatypes::DataType::Int64).unwrap();
-    let v_arr = v_col.as_any().downcast_ref::<Int64Array>().unwrap();
-
     // Verify perfect continuous continuity
-    assert_eq!(v_arr.value(0), 1); // 1000-2000
-    assert_eq!(v_arr.value(1), 2); // 2000-4000
-    assert_eq!(v_arr.value(2), 3); // 4000-5000
+    assert_eq!(rows[0].v_int, Some(1)); // 1000-2000
+    assert_eq!(rows[1].v_int, Some(2)); // 2000-4000
+    assert_eq!(rows[2].v_int, Some(3)); // 4000-5000
 }
 
 // =====================================================================
@@ -257,7 +256,6 @@ proptest! {
         t2 in 0i64..5000,
         t3 in 0i64..5000,
     ) {
-        // Execute an async block synchronously for proptest
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let dir = tempdir().unwrap();
             let compactor = BackgroundCompactor::new(dir.path().to_path_buf());
@@ -266,15 +264,14 @@ proptest! {
             let a = 10;
 
             // Generate chaotic assertions and retractions
-            mt.append(Datom::assert(e, a, Value::Int64(10), 1, t1));
-            mt.append(Datom::retract(e, a, Value::Int64(10), 2, t2));
-            mt.append(Datom::assert(e, a, Value::Int64(20), 3, t3));
+            mt.append(Datom::assert(e, a, Value::Int64(10), 1, t1, t1));
+            mt.append(Datom::retract(e, a, Value::Int64(10), 2, t2, t2));
+            mt.append(Datom::assert(e, a, Value::Int64(20), 3, t3, t3));
 
             let batch = mt.finish().unwrap();
             let path = compactor.flush_to_parquet(batch, 1).unwrap();
 
-            // The goal of this test is crash resistance. DataFusion's LEAD() function
-            // and the Parquet flush mechanism must NEVER panic under boundary chaos.
+            // Compaction must NEVER panic under boundary chaos.
             let result = compactor.compact(&[path], 2).await;
 
             assert!(result.is_ok(), "Compaction panicked under randomized temporal fuzzing");

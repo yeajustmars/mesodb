@@ -4,9 +4,8 @@ use mesodb_core::schema::{SchemaMap, ValueType};
 use mesodb_core::transactor::Fact;
 use mesodb_core::types::Value;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use tempfile::tempdir;
-use tokio::time::{Duration, sleep};
 
 // =====================================================================
 // VECTOR 5: DISASTER RECOVERY CRUCIBLE
@@ -20,9 +19,6 @@ fn setup_base_schema() -> SchemaMap {
 
 fn setup_config() -> Config {
     let mut config = Config::default();
-    // Force immediate background flushes to Parquet.
-    // This ensures DataFusion can query the state upon reboot, bypassing
-    // the current limitation where MesoDb doesn't rebuild RAM batches from the WAL.
     config.storage.memtable_max_rows = 1;
     config
 }
@@ -45,7 +41,8 @@ async fn test_torn_page_recovery() {
         }])
         .await
         .unwrap();
-        sleep(Duration::from_millis(200)).await; // Allow background thread to flush
+        db.flush().await.unwrap();
+        db.shutdown().await.unwrap();
     }
 
     // 2. The Disaster: Simulate a hard crash exactly mid-write.
@@ -94,7 +91,8 @@ async fn test_malicious_length_corruption() {
         }])
         .await
         .unwrap();
-        sleep(Duration::from_millis(200)).await;
+        db.flush().await.unwrap();
+        db.shutdown().await.unwrap();
     }
 
     // 2. The Disaster: The SSD flips bits in the length header
@@ -133,7 +131,8 @@ async fn test_random_garbage_bytes() {
         }])
         .await
         .unwrap();
-        sleep(Duration::from_millis(200)).await;
+        db.flush().await.unwrap();
+        db.shutdown().await.unwrap();
     }
 
     // 2. The Disaster: Pure garbage bytes
@@ -153,5 +152,91 @@ async fn test_random_garbage_bytes() {
         results.len(),
         1,
         "Engine failed to parse around random garbage bytes."
+    );
+}
+
+#[tokio::test]
+async fn test_wal_single_bit_flip_crc_rejection() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("bit_flip.db");
+
+    let mut high_memtable_config = Config::default();
+    high_memtable_config.storage.memtable_max_rows = 10_000;
+
+    // 1. Transact Entity 4 ("Healthy"), flush & shutdown cleanly
+    {
+        let db = MesoDb::open(&db_path, setup_base_schema(), high_memtable_config.clone()).unwrap();
+        db.transact(vec![Fact {
+            e: 4,
+            ident: ":sys/health".into(),
+            v: Value::String("Healthy".into()),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        }])
+        .await
+        .unwrap();
+        db.flush().await.unwrap();
+        db.shutdown().await.unwrap();
+    }
+
+    // 2. Transact Entity 5 ("CorruptMe") WITHOUT flushing (stays in WAL)
+    {
+        let db = MesoDb::open(&db_path, setup_base_schema(), high_memtable_config.clone()).unwrap();
+        db.transact(vec![Fact {
+            e: 5,
+            ident: ":sys/health".into(),
+            v: Value::String("CorruptMe".into()),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        }])
+        .await
+        .unwrap();
+        // Intentionally drop without flushing so Entity 5 only lives in the WAL
+    }
+
+    // 3. Flip 1 bit in the last payload byte of the WAL file
+    {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&db_path)
+            .unwrap();
+        let len = file.metadata().unwrap().len();
+        assert!(len > 0, "WAL file must be non-empty");
+        file.seek(SeekFrom::Start(len - 1)).unwrap();
+        let mut last_byte = [0u8; 1];
+        file.read_exact(&mut last_byte).unwrap();
+        last_byte[0] ^= 0x01;
+        file.seek(SeekFrom::Start(len - 1)).unwrap();
+        file.write_all(&last_byte).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    // 4. Reopen and verify Entity 4 is intact while corrupted Entity 5 is cleanly rejected
+    let recovered_db = MesoDb::open(&db_path, setup_base_schema(), high_memtable_config).unwrap();
+
+    let res_4 = recovered_db
+        .query_native(r#"[:find ?health :where [4 :sys/health ?health]]"#)
+        .await
+        .unwrap();
+    assert_eq!(
+        res_4.len(),
+        1,
+        "Healthy Entity 4 must survive WAL bit-flip."
+    );
+    assert_eq!(
+        res_4[0].get("health"),
+        Some(&Value::String("Healthy".into()))
+    );
+
+    let res_5 = recovered_db
+        .query_native(r#"[:find ?health :where [5 :sys/health ?health]]"#)
+        .await
+        .unwrap();
+    assert!(
+        res_5.is_empty(),
+        "Corrupted Entity 5 must be rejected by WAL CRC check without panicking."
     );
 }

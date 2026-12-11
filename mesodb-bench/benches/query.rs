@@ -72,7 +72,7 @@ fn setup_populated_db(dir: &TempDir) -> MesoDb {
 }
 
 fn bench_queries(c: &mut Criterion) {
-    let mut group = c.benchmark_group("DataFusion Query Engine (100k Facts)");
+    let mut group = c.benchmark_group("Pure-Rust Query Engine (100k Facts)");
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();

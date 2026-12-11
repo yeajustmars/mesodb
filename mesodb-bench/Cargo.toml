@@ -10,8 +10,8 @@ license.workspace = true
 ahash.workspace = true
 arrow.workspace = true
 arrow-flight.workspace = true
-datafusion.workspace = true
 futures.workspace = true
+parquet.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["full"] }
@@ -47,4 +47,8 @@ harness = false
 
 [[bench]]
 name = "fast_path"
+harness = false
+
+[[bench]]
+name = "htap_competitive"
 harness = false

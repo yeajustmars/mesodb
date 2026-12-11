@@ -116,6 +116,7 @@ pub async fn handle_query(
         },
         history: false,
         inputs: Vec::new(),
+        ..Default::default()
     };
 
     // Route directly to the highly-optimized zero-copy formatter

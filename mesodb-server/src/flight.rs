@@ -59,6 +59,7 @@ impl FlightService for MesoFlightServer {
             format: OutputFormat::Arrow,
             history: false,
             inputs: Vec::new(),
+            ..Default::default()
         };
 
         // 2. Execute the query using the core engine (assuming this returns a Vec<RecordBatch>)
@@ -186,6 +187,7 @@ impl FlightService for MesoFlightServer {
             format: mesodb_core::db::OutputFormat::Arrow,
             history: false,
             inputs: Vec::new(),
+            ..Default::default()
         };
 
         // 2. Execute the query to capture the schema natively from DataFusion
