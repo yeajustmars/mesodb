@@ -9,6 +9,10 @@ use std::{
 
 use crate::{error::MesoError, types::Result};
 
+#[cfg(test)]
+#[path = "lock_tests.rs"]
+mod tests;
+
 pub const LOCK_FILE_NAME: &str = ".mesodb.lock";
 
 pub struct DirLock {
@@ -36,32 +40,5 @@ impl DirLock {
             }
             Err(e) => Err(MesoError::Io(e)),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn test_dir_lock_exclusive_and_release_on_drop() {
-        let dir = TempDir::new().unwrap();
-
-        let lock1 = DirLock::acquire(dir.path()).expect("First lock acquisition must succeed");
-
-        let lock2 = DirLock::acquire(dir.path());
-        assert!(
-            matches!(lock2, Err(MesoError::DatabaseLocked(_))),
-            "Second lock acquisition on same directory must fail with DatabaseLocked"
-        );
-
-        drop(lock1);
-
-        let lock3 = DirLock::acquire(dir.path());
-        assert!(
-            lock3.is_ok(),
-            "Lock acquisition must succeed after previous DirLock is dropped"
-        );
     }
 }
