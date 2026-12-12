@@ -26,3 +26,16 @@ pub mod transactor;
 pub mod types;
 pub mod wal;
 pub mod wire;
+
+pub use crate::{
+    config::{Config, WalSyncMode},
+    db::{
+        AttributeDefinition, AttributeSpec, MesoDb, OutputFormat, QueryInput, QueryOptions,
+        SpeculativeDb, WorldView,
+    },
+    edn::{parse_transaction, parse_transaction_ops},
+    error::MesoError,
+    schema::{Attribute, Cardinality, SchemaMap, UniqueMode, ValueType},
+    transactor::{EntityRef, Fact, TxOp, TxReport, TxValue},
+    types::{AttributeId, EntityId, Result, TimestampMicros, TxId, Value},
+};
