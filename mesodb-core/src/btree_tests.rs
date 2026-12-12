@@ -596,3 +596,237 @@ fn test_7_zero_leak_cow_reclamation_and_snapshot_isolation() {
             .all(|&pid| pid >= FIRST_DATA_PAGE_ID)
     );
 }
+
+#[test]
+fn test_max_entity_id_multi_leaf_skips_tombstoned_rightmost_leaves() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("max_key_multi.idx");
+    let mut idx = EavtIndex::open(&path).unwrap();
+
+    // Empty tree returns None
+    assert_eq!(idx.snapshot().max_entity_id().unwrap(), None);
+
+    // Insert 180 entities to force multiple leaf splits (NODE_CELLS = 72)
+    for e in 1..=180u64 {
+        idx.put_one(e, 1, &Value::Int64(e as i64)).unwrap();
+    }
+    idx.flush().unwrap();
+    assert_eq!(idx.snapshot().max_entity_id().unwrap(), Some(180));
+
+    // Tombstone the entire rightmost region (entities 101..=180)
+    for e in 101..=180u64 {
+        idx.delete_one(e, 1).unwrap();
+    }
+    idx.flush().unwrap();
+
+    // max_entity_id must skip all tombstoned right leaves and descend into the live left subtree
+    assert_eq!(idx.snapshot().max_entity_id().unwrap(), Some(100));
+}
+
+#[test]
+fn test_max_entity_id_all_keys_tombstoned_returns_none() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("max_key_all_dead.idx");
+    let mut idx = EavtIndex::open(&path).unwrap();
+
+    for e in 1..=10u64 {
+        idx.put_one(e, 1, &Value::Int64(e as i64)).unwrap();
+    }
+    idx.flush().unwrap();
+
+    for e in 1..=10u64 {
+        idx.delete_one(e, 1).unwrap();
+    }
+    idx.flush().unwrap();
+
+    assert_eq!(idx.snapshot().max_entity_id().unwrap(), None);
+    assert_eq!(idx.snapshot().core.max_key().unwrap(), None);
+}
+
+#[test]
+fn test_compact_file_filtered_physically_erases_inline_and_overflow_bytes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("compact_filtered.idx");
+    let mut idx = EavtIndex::open(&path).unwrap();
+
+    let inline_secret = "GDPR_INLINE_99";
+    let overflow_secret = format!("GDPR_OVERFLOW_99_{}", "Z".repeat(5_000));
+
+    idx.put_one(50, 1, &Value::String(inline_secret.into()))
+        .unwrap();
+    idx.put_one(50, 2, &Value::String(overflow_secret.clone()))
+        .unwrap();
+    idx.put_one(51, 1, &Value::String("keep_entity_51".into()))
+        .unwrap();
+    idx.put_one(52, 1, &Value::String("tombstoned_52".into()))
+        .unwrap();
+    idx.delete_one(52, 1).unwrap();
+    idx.flush().unwrap();
+
+    let min_k = EavtKey {
+        e: 0,
+        a: 0,
+        _pad: 0,
+        v_hi: 0,
+        v_lo: 0,
+    };
+    let max_k = EavtKey {
+        e: u64::MAX,
+        a: u32::MAX,
+        _pad: 0,
+        v_hi: u64::MAX,
+        v_lo: u64::MAX,
+    };
+    idx.core
+        .compact_file_filtered(&path, min_k, max_k, |k, _| k.e != 50)
+        .unwrap();
+
+    assert!(!path.with_extension("idx.tmp").exists());
+
+    // Raw file bytes must have ZERO remnants of inline secret, overflow secret, or tombstoned 52
+    let raw = std::fs::read(&path).unwrap();
+    assert!(
+        !raw.windows(inline_secret.len())
+            .any(|w| w == inline_secret.as_bytes())
+    );
+    assert!(!raw.windows(16).any(|w| w == b"GDPR_OVERFLOW_99"));
+    assert!(!raw.windows(13).any(|w| w == b"tombstoned_52"));
+
+    drop(idx);
+    let reopened = EavtIndex::open(&path).unwrap();
+    let snap = reopened.snapshot();
+    assert_eq!(snap.get_one(50, 1).unwrap(), None);
+    assert_eq!(snap.get_one(50, 2).unwrap(), None);
+    assert_eq!(
+        snap.get_one(51, 1).unwrap(),
+        Some(Value::String("keep_entity_51".into()))
+    );
+}
+
+#[test]
+fn test_compact_file_filtered_emptying_tree_remains_valid_and_writable() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("compact_empty.idx");
+    let mut idx = EavtIndex::open(&path).unwrap();
+
+    idx.put_one(1, 1, &Value::String("ephemeral".into()))
+        .unwrap();
+    idx.flush().unwrap();
+
+    idx.evict_entity(&path, 1).unwrap();
+    assert_eq!(idx.snapshot().max_entity_id().unwrap(), None);
+
+    // Reopen empty compacted file and write fresh data
+    drop(idx);
+    let mut reopened = EavtIndex::open(&path).unwrap();
+    reopened.put_one(2, 1, &Value::Int64(777)).unwrap();
+    reopened.flush().unwrap();
+    assert_eq!(
+        reopened.snapshot().get_one(2, 1).unwrap(),
+        Some(Value::Int64(777))
+    );
+}
+
+#[test]
+fn test_quartet_evict_entity_scrubs_subject_and_incoming_refs_all_four_indexes() {
+    let dir = tempdir().unwrap();
+    let eavt_p = dir.path().join("eavt.idx");
+    let aevt_p = dir.path().join("aevt.idx");
+    let avet_p = dir.path().join("avet.idx");
+    let vaet_p = dir.path().join("vaet.idx");
+
+    let mut eavt = EavtIndex::open(&eavt_p).unwrap();
+    let mut aevt = AevtIndex::open(&aevt_p).unwrap();
+    let mut avet = AvetIndex::open(&avet_p).unwrap();
+    let mut vaet = VaetIndex::open(&vaet_p).unwrap();
+
+    let secret = Value::String("secret_user_99_pii_overflow_payload".into());
+    let keep_name = Value::String("survivor_10".into());
+
+    // Entity 99 forward attributes (10=name, 11=outgoing ref -> 30)
+    eavt.put_one(99, 10, &secret).unwrap();
+    aevt.put_one(10, 99, &secret).unwrap();
+    avet.put(10, &secret, 99, true).unwrap();
+
+    eavt.put_one(99, 11, &Value::Ref(30)).unwrap();
+    aevt.put_one(11, 99, &Value::Ref(30)).unwrap();
+    avet.put(11, &Value::Ref(30), 99, true).unwrap();
+    vaet.put(30, 11, 99, true).unwrap();
+
+    // Entity 10 has survivor attr + incoming ref pointing TO 99
+    eavt.put_one(10, 10, &keep_name).unwrap();
+    aevt.put_one(10, 10, &keep_name).unwrap();
+    avet.put(10, &keep_name, 10, true).unwrap();
+
+    eavt.put_one(10, 11, &Value::Ref(99)).unwrap();
+    aevt.put_one(11, 10, &Value::Ref(99)).unwrap();
+    avet.put(11, &Value::Ref(99), 10, true).unwrap();
+    vaet.put(99, 11, 10, true).unwrap();
+
+    // Entity 20 -> 30 (unrelated edge that must survive)
+    eavt.put_one(20, 11, &Value::Ref(30)).unwrap();
+    aevt.put_one(11, 20, &Value::Ref(30)).unwrap();
+    avet.put(11, &Value::Ref(30), 20, true).unwrap();
+    vaet.put(30, 11, 20, true).unwrap();
+
+    eavt.evict_entity(&eavt_p, 99).unwrap();
+    aevt.evict_entity(&aevt_p, 99).unwrap();
+    avet.evict_entity(&avet_p, 99).unwrap();
+    vaet.evict_entity(&vaet_p, 99).unwrap();
+
+    // Verify all 4 indexes have zero traces of 99 or Ref(99)
+    assert!(eavt.snapshot().scan_entity(99).unwrap().is_empty());
+    assert_eq!(eavt.snapshot().get_one(10, 11).unwrap(), None);
+    assert_eq!(
+        eavt.snapshot().get_one(10, 10).unwrap(),
+        Some(keep_name.clone())
+    );
+
+    assert_eq!(
+        aevt.snapshot().scan_attr(10).unwrap(),
+        vec![(10, keep_name)]
+    );
+    assert_eq!(
+        aevt.snapshot().scan_attr(11).unwrap(),
+        vec![(20, Value::Ref(30))]
+    );
+
+    assert!(avet.snapshot().get_exact(10, &secret).unwrap().is_empty());
+    assert!(
+        avet.snapshot()
+            .get_exact(11, &Value::Ref(99))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        avet.snapshot().get_exact(11, &Value::Ref(30)).unwrap(),
+        vec![20]
+    );
+
+    assert!(vaet.snapshot().get_all_reverse_refs(99).unwrap().is_empty());
+    assert_eq!(
+        vaet.snapshot().get_all_reverse_refs(30).unwrap(),
+        vec![(11, 20)]
+    );
+}
+
+#[test]
+fn test_quartet_evict_entity_self_ref_and_absent_id() {
+    let dir = tempdir().unwrap();
+    let vaet_p = dir.path().join("vaet_self.idx");
+    let mut vaet = VaetIndex::open(&vaet_p).unwrap();
+
+    vaet.put(77, 1, 77, true).unwrap();
+    vaet.put(88, 1, 10, true).unwrap();
+    vaet.flush().unwrap();
+
+    // Absent entity eviction is a safe no-op
+    vaet.evict_entity(&vaet_p, 999).unwrap();
+    assert_eq!(vaet.snapshot().get_reverse_refs(77, 1).unwrap(), vec![77]);
+    assert_eq!(vaet.snapshot().get_reverse_refs(88, 1).unwrap(), vec![10]);
+
+    // Self-referential entity 77 is completely removed while 88<-10 survives
+    vaet.evict_entity(&vaet_p, 77).unwrap();
+    assert!(vaet.snapshot().get_all_reverse_refs(77).unwrap().is_empty());
+    assert_eq!(vaet.snapshot().get_reverse_refs(88, 1).unwrap(), vec![10]);
+}

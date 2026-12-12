@@ -294,4 +294,30 @@ impl IndexManager {
     pub fn get_owner_of_unique(&self, a: AttributeId, v: &Value) -> Option<EntityId> {
         self.get_owner_of_unique_at(a, v, i64::MAX)
     }
+
+    /// Physically removes all in-memory index entries belonging to `entity_id`
+    /// or referencing `Value::Ref(entity_id)`.
+    pub fn evict_entity(&mut self, entity_id: EntityId) {
+        self.eavt.retain(|&(ent, _), tl| {
+            if ent == entity_id {
+                return false;
+            }
+            tl.retain(|(_, opt_v)| !matches!(opt_v, Some(Value::Ref(r)) if *r == entity_id));
+            !tl.is_empty()
+        });
+
+        self.eavt_many
+            .retain(|(ent, _, v), _| *ent != entity_id && *v != Value::Ref(entity_id));
+
+        for val_map in self.unique_index.values_mut() {
+            val_map.retain(|v, tl| {
+                if *v == Value::Ref(entity_id) {
+                    return false;
+                }
+                tl.retain(|(_, opt_owner)| *opt_owner != Some(entity_id));
+                tl.iter().any(|(_, opt_owner)| opt_owner.is_some())
+            });
+        }
+        self.unique_index.retain(|_, val_map| !val_map.is_empty());
+    }
 }

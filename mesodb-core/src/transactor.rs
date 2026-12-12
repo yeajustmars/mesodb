@@ -1726,7 +1726,7 @@ impl Transactor {
                 .and_then(|n| n.to_str())
                 .and_then(|n| n.strip_prefix("compacted-"))
                 .and_then(|s| s.strip_suffix(".parquet"))
-                && let Ok(tx_id) = stem.parse::<u64>()
+                && let Some((tx_id, _)) = crate::storage::parse_parquet_stem_tx_and_gen(stem)
             {
                 max_compacted_tx_id = max_compacted_tx_id.max(tx_id);
             }
@@ -1873,6 +1873,24 @@ impl Transactor {
 
     pub fn take_sync_rx(&mut self) -> Option<oneshot::Receiver<()>> {
         self.wal.take_last_sync_rx()
+    }
+
+    /// Scrubs all in-memory validation index entries and watermarks for `entity_id`
+    /// and any incoming `Value::Ref(entity_id)` references.
+    pub fn evict_entity(&mut self, entity_id: EntityId) {
+        self.indices.evict_entity(entity_id);
+        self.touched_one
+            .retain(|k, _| k.0 != entity_id && self.indices.eavt.contains_key(k));
+        self.touched_many
+            .retain(|k, _| k.0 != entity_id && self.indices.eavt_many.contains_key(k));
+        self.touched_unique.retain(|(a, v), _| {
+            *v != Value::Ref(entity_id)
+                && self
+                    .indices
+                    .unique_index
+                    .get(a)
+                    .is_some_and(|m| m.contains_key(v))
+        });
     }
 
     /// Resolves the active `Cardinality::One` value for `(e, a)` at `valid_time`,

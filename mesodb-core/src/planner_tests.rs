@@ -73,6 +73,10 @@ where
         ram_overlay: Arc::new(RamOverlay::new()),
         dirty_entities: Arc::new(AHashMap::new()),
         persisted_now_vt: Arc::default(),
+        next_tx_id: 1,
+        next_entity_id: crate::transactor::MIN_AUTO_ENTITY_ID,
+        last_tx_time: 0,
+        allow_jit_schema: false,
     };
 
     TestFixture { _dir: dir, view }

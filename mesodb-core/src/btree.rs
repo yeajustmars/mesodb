@@ -1033,6 +1033,52 @@ impl<K: BTreeKey> CowBTree<K> {
             _marker: std::marker::PhantomData,
         }
     }
+
+    /// Rebuilds the B+Tree into a clean file at `path` containing only live (non-tombstoned)
+    /// entries for which `keep(&key, decoded_val)` returns `true`, physically erasing all
+    /// excluded entries, tombstones, freed overflow chains, and historical CoW pages in one pass.
+    pub fn compact_file_filtered<P, F>(
+        &mut self,
+        path: P,
+        min_key: K,
+        max_key: K,
+        mut keep: F,
+    ) -> Result<(), MesoError>
+    where
+        P: AsRef<Path>,
+        F: FnMut(&K, Option<&Value>) -> bool,
+    {
+        self.flush()?;
+
+        let path = path.as_ref();
+        let tmp_path = path.with_extension("idx.tmp");
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let unit_tag = CellValue::unit().type_tag;
+        {
+            let snap = self.snapshot();
+            let live_entries = snap.range_scan(min_key, max_key)?;
+
+            let mut fresh = Self::open(&tmp_path)?;
+            for (k, cell) in live_entries {
+                if cell.type_tag == unit_tag {
+                    if keep(&k, None) {
+                        fresh.put_kv(k, CellValue::unit())?;
+                    }
+                } else {
+                    let val = snap.decode_value(&cell)?;
+                    if keep(&k, Some(&val)) {
+                        fresh.put_value(k, &val)?;
+                    }
+                }
+            }
+            fresh.flush()?;
+        }
+
+        std::fs::rename(&tmp_path, path).map_err(MesoError::Io)?;
+        *self = Self::open(path)?;
+        Ok(())
+    }
 }
 
 pub struct BTreeSnapshot<K: BTreeKey> {
@@ -1290,6 +1336,32 @@ impl EavtIndex {
     pub fn delete(&mut self, e: EntityId, a: AttributeId) -> Result<(), MesoError> {
         self.delete_one(e, a)
     }
+
+    pub fn evict_entity<P: AsRef<Path>>(
+        &mut self,
+        path: P,
+        entity_id: EntityId,
+    ) -> Result<(), MesoError> {
+        let ref_val = Value::Ref(entity_id);
+        let min_key = EavtKey {
+            e: 0,
+            a: 0,
+            _pad: 0,
+            v_hi: 0,
+            v_lo: 0,
+        };
+        let max_key = EavtKey {
+            e: u64::MAX,
+            a: u32::MAX,
+            _pad: 0,
+            v_hi: u64::MAX,
+            v_lo: u64::MAX,
+        };
+        self.core
+            .compact_file_filtered(path, min_key, max_key, |k, v| {
+                k.e != entity_id && v != Some(&ref_val)
+            })
+    }
 }
 
 impl EavtSnapshot {
@@ -1443,6 +1515,32 @@ impl AevtIndex {
             core: self.core.snapshot(),
         }
     }
+
+    pub fn evict_entity<P: AsRef<Path>>(
+        &mut self,
+        path: P,
+        entity_id: EntityId,
+    ) -> Result<(), MesoError> {
+        let ref_val = Value::Ref(entity_id);
+        let min_key = AevtKey {
+            a: 0,
+            _pad: 0,
+            e: 0,
+            v_hi: 0,
+            v_lo: 0,
+        };
+        let max_key = AevtKey {
+            a: u32::MAX,
+            _pad: 0,
+            e: u64::MAX,
+            v_hi: u64::MAX,
+            v_lo: u64::MAX,
+        };
+        self.core
+            .compact_file_filtered(path, min_key, max_key, |k, v| {
+                k.e != entity_id && v != Some(&ref_val)
+            })
+    }
 }
 
 impl AevtSnapshot {
@@ -1551,6 +1649,32 @@ impl AvetIndex {
         AvetSnapshot {
             core: self.core.snapshot(),
         }
+    }
+
+    pub fn evict_entity<P: AsRef<Path>>(
+        &mut self,
+        path: P,
+        entity_id: EntityId,
+    ) -> Result<(), MesoError> {
+        let ref_val = Value::Ref(entity_id);
+        let min_key = AvetKey {
+            a: 0,
+            _pad: 0,
+            v_sort: 0,
+            v_tie: 0,
+            e: 0,
+        };
+        let max_key = AvetKey {
+            a: u32::MAX,
+            _pad: 0,
+            v_sort: u64::MAX,
+            v_tie: u64::MAX,
+            e: u64::MAX,
+        };
+        self.core
+            .compact_file_filtered(path, min_key, max_key, |k, v| {
+                k.e != entity_id && v != Some(&ref_val)
+            })
     }
 }
 
@@ -1669,6 +1793,19 @@ impl VaetIndex {
         VaetSnapshot {
             core: self.core.snapshot(),
         }
+    }
+
+    pub fn evict_entity<P: AsRef<Path>>(
+        &mut self,
+        path: P,
+        entity_id: EntityId,
+    ) -> Result<(), MesoError> {
+        let min_key = VaetKey::new(0, 0, 0);
+        let max_key = VaetKey::new(u64::MAX, u32::MAX, u64::MAX);
+        self.core
+            .compact_file_filtered(path, min_key, max_key, |k, _| {
+                k.target_e != entity_id && k.source_e != entity_id
+            })
     }
 }
 

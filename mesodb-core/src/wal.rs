@@ -9,7 +9,11 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    config::WalSyncMode, datom::Datom, error::MesoError, schema::SchemaMutation, types::Result,
+    config::WalSyncMode,
+    datom::Datom,
+    error::MesoError,
+    schema::SchemaMutation,
+    types::{EntityId, Result, Value},
 };
 
 #[cfg(test)]
@@ -271,6 +275,42 @@ impl Wal {
         Ok(all_entries)
     }
 
+    fn rewrite_entries(&mut self, retained: &[WalEntry]) -> Result<()> {
+        let tmp_path = self.path.with_extension("tmp");
+        {
+            let mut tmp_file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+
+            tmp_file.write_all(&build_wal_header())?;
+            for entry in retained {
+                let frame = encode_wal_frame(entry)?;
+                tmp_file.write_all(&frame)?;
+            }
+            tmp_file.sync_all()?;
+        }
+
+        std::fs::rename(&tmp_path, &self.path)?;
+
+        self.file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.path)?;
+        self.file.seek(SeekFrom::End(0))?;
+
+        if let Some(tx) = &self.sync_tx {
+            let new_fd = self.file.try_clone().map_err(MesoError::Io)?;
+            let _ = tx.send(WalMessage::UpdateFile(new_fd));
+        }
+
+        Ok(())
+    }
+
     /// Checkpoints the WAL by rewriting it.
     /// Drops any DataBatch with a transaction ID <= `safe_tx_id`.
     /// Retains all SchemaMutations and newer DataBatches.
@@ -292,37 +332,31 @@ impl Wal {
             }
         }
 
-        let tmp_path = self.path.with_extension("tmp");
-        let mut tmp_file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)?;
+        self.rewrite_entries(&retained)
+    }
 
-        tmp_file.write_all(&build_wal_header())?;
-        for entry in &retained {
-            let frame = encode_wal_frame(entry)?;
-            tmp_file.write_all(&frame)?;
-        }
-        tmp_file.sync_all()?;
+    /// Physically scrubs all datoms where `d.e == entity_id` or `d.v == Value::Ref(entity_id)`
+    /// from the WAL via atomic `.tmp` + `sync_all()` + `fs::rename`, preserving all
+    /// `SchemaMutation`s and other datoms, and updates the background WAL flusher FD.
+    pub fn evict_entity(&mut self, entity_id: EntityId) -> Result<()> {
+        let entries = self.recover()?;
+        let mut retained = Vec::with_capacity(entries.len());
 
-        std::fs::rename(&tmp_path, &self.path)?;
-
-        self.file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.path)?;
-        self.file.seek(SeekFrom::End(0))?;
-
-        if let Some(tx) = &self.sync_tx {
-            let new_fd = self.file.try_clone().map_err(MesoError::Io)?;
-            let _ = tx.send(WalMessage::UpdateFile(new_fd));
+        for entry in entries {
+            match entry {
+                WalEntry::SchemaMutation(m) => {
+                    retained.push(WalEntry::SchemaMutation(m));
+                }
+                WalEntry::DataBatch(mut datoms) => {
+                    datoms.retain(|d| d.e != entity_id && d.v != Value::Ref(entity_id));
+                    if !datoms.is_empty() {
+                        retained.push(WalEntry::DataBatch(datoms));
+                    }
+                }
+            }
         }
 
-        Ok(())
+        self.rewrite_entries(&retained)
     }
 
     pub fn data_dir(&self) -> PathBuf {

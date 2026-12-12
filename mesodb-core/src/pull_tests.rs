@@ -107,6 +107,10 @@ fn test_pull_engine_all_types_cardinality_many_and_cycles() {
         ram_overlay: Arc::new(RamOverlay::new()),
         dirty_entities: Arc::new(AHashMap::new()),
         persisted_now_vt: Arc::default(),
+        next_tx_id: 1,
+        next_entity_id: crate::transactor::MIN_AUTO_ENTITY_ID,
+        last_tx_time: 0,
+        allow_jit_schema: false,
     };
 
     // Build a 70-level deep PullPattern on `:person/best_friend` to exercise MAX_PULL_DEPTH = 64

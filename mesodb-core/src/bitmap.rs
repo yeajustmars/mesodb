@@ -186,7 +186,11 @@ fn read_verified_payload(mmap: &Mmap, ptr: BitmapPtr) -> Result<&[u8], MesoError
     let crc_bytes = mmap
         .get((start - 4)..start)
         .ok_or_else(|| MesoError::CorruptedData("Bitmap CRC header out of bounds".into()))?;
-    let expected_crc = u32::from_le_bytes(crc_bytes.try_into().unwrap());
+    let expected_crc = u32::from_le_bytes(
+        crc_bytes
+            .try_into()
+            .map_err(|_| MesoError::CorruptedData("Bitmap CRC header length mismatch".into()))?,
+    );
     let payload = mmap
         .get(start..end)
         .ok_or_else(|| MesoError::CorruptedData("Bitmap slice out of bounds".into()))?;
@@ -533,5 +537,42 @@ impl BitmapStore {
         self.read_mmap = Arc::new(new_mmap);
 
         Ok(())
+    }
+
+    /// Physically removes all traces of `entity_id` (both as a bitmap member and as a
+    /// `Value::Ref(entity_id)` key) and compacts `bitmaps.idx` so zero historical records
+    /// containing `entity_id` remain on disk.
+    pub fn evict_entity(&mut self, entity_id: EntityId) -> Result<(), MesoError> {
+        let ref_val_hash = hash_value(&Value::Ref(entity_id));
+
+        for (&(_, val_hash), treemap) in self.dirty_bitmaps.iter_mut() {
+            if val_hash == ref_val_hash {
+                treemap.clear();
+            } else {
+                treemap.remove(entity_id);
+            }
+        }
+
+        let persisted_keys: Vec<((AttributeId, u128), BitmapPtr)> = self
+            .pointers
+            .iter()
+            .filter(|(k, _)| !self.dirty_bitmaps.contains_key(*k))
+            .map(|(&k, &ptr)| (k, ptr))
+            .collect();
+
+        for (key @ (_, val_hash), ptr) in persisted_keys {
+            if val_hash == ref_val_hash {
+                self.dirty_bitmaps.insert(key, RoaringTreemap::new());
+            } else {
+                let slice = read_verified_payload(&self.read_mmap, ptr)?;
+                let mut treemap = RoaringTreemap::deserialize_from(slice)
+                    .map_err(|err| MesoError::CorruptedData(err.to_string()))?;
+                if treemap.remove(entity_id) {
+                    self.dirty_bitmaps.insert(key, treemap);
+                }
+            }
+        }
+
+        self.compact()
     }
 }

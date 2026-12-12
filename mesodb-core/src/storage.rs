@@ -9,8 +9,9 @@ use parquet::{
     },
     basic::Compression,
     file::{
-        metadata::{KeyValue, ParquetMetaData},
+        metadata::{KeyValue, ParquetMetaData, RowGroupMetaData},
         properties::{EnabledStatistics, WriterProperties},
+        statistics::Statistics,
     },
 };
 use std::{
@@ -339,6 +340,220 @@ pub(crate) fn read_parquet_with_sidecar(
     }
 
     Ok((rows, Some(retractions)))
+}
+
+/// Parses a Parquet filename stem of the form `"000000000005"` or `"000000000005_g2"`
+/// into `(tx_id, generation)`.
+pub(crate) fn parse_parquet_stem_tx_and_gen(stem: &str) -> Option<(u64, u64)> {
+    if let Some((tx_str, gen_str)) = stem.split_once("_g") {
+        let tx_id = tx_str.parse::<u64>().ok()?;
+        let generation = gen_str.parse::<u64>().ok()?;
+        Some((tx_id, generation))
+    } else {
+        let tx_id = stem.parse::<u64>().ok()?;
+        Some((tx_id, 0))
+    }
+}
+
+fn next_parquet_generation_path(path: &Path) -> Result<PathBuf> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| MesoError::Serialization("Invalid Parquet file path".into()))?;
+    let base = name
+        .strip_suffix(".parquet")
+        .ok_or_else(|| MesoError::Serialization(format!("Expected .parquet file: {name}")))?;
+
+    let next_name = if let Some((prefix, gen_str)) = base.rsplit_once("_g")
+        && let Ok(generation) = gen_str.parse::<u64>()
+    {
+        let next_gen = generation.checked_add(1).ok_or_else(|| {
+            MesoError::Serialization("Parquet generation counter overflow".into())
+        })?;
+        format!("{prefix}_g{next_gen}.parquet")
+    } else {
+        format!("{base}_g1.parquet")
+    };
+
+    Ok(path.with_file_name(next_name))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParquetEvictOutcome {
+    Unchanged,
+    Replaced {
+        new_path: PathBuf,
+        remaining_rows: usize,
+    },
+    Emptied,
+}
+
+fn u64_stats_may_contain(
+    stats: &parquet::file::statistics::ValueStatistics<i64>,
+    target: u64,
+) -> bool {
+    match (stats.min_opt(), stats.max_opt()) {
+        (Some(&min_i), Some(&max_i)) => {
+            let min_u = min_i as u64;
+            let max_u = max_i as u64;
+            if min_u <= max_u {
+                target >= min_u && target <= max_u
+            } else {
+                true
+            }
+        }
+        _ => true,
+    }
+}
+
+fn row_group_may_contain_entity(rg: &RowGroupMetaData, entity_id: EntityId) -> bool {
+    let num_rows = u64::try_from(rg.num_rows()).unwrap_or(u64::MAX);
+    if num_rows == 0 {
+        return false;
+    }
+
+    let e_may_match = match rg.column(COL_E).statistics() {
+        Some(Statistics::Int64(stats)) => u64_stats_may_contain(stats, entity_id),
+        _ => true,
+    };
+    if e_may_match {
+        return true;
+    }
+
+    match rg.column(COL_V_REF).statistics() {
+        Some(stat) => {
+            if stat.null_count_opt() == Some(num_rows) {
+                return false;
+            }
+            match stat {
+                Statistics::Int64(stats) => u64_stats_may_contain(stats, entity_id),
+                _ => true,
+            }
+        }
+        None => true,
+    }
+}
+
+fn inspect_parquet_file(path: &Path, entity_id: EntityId) -> Result<(bool, bool)> {
+    let file = File::open(path)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let metadata = builder.metadata();
+    let has_sidecar = has_retraction_sidecar_format(metadata);
+    let may_contain = metadata
+        .row_groups()
+        .iter()
+        .any(|rg| row_group_may_contain_entity(rg, entity_id));
+    Ok((has_sidecar, may_contain))
+}
+
+fn read_and_filter_parquet(path: &Path, entity_id: EntityId) -> Result<(Vec<DatomRow>, bool)> {
+    let file = File::open(path)?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
+    let mut kept_rows = Vec::new();
+    let mut dropped_any = false;
+
+    for batch_res in reader {
+        let batch = batch_res?;
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        for row in decode_batch_rows(&batch)? {
+            if row.e == entity_id || row.v == Value::Ref(entity_id) {
+                dropped_any = true;
+            } else {
+                kept_rows.push(row);
+            }
+        }
+    }
+
+    Ok((kept_rows, dropped_any))
+}
+
+fn write_parquet_rows(path: &Path, rows: Vec<DatomRow>, mark_sidecar_format: bool) -> Result<()> {
+    let tmp_path = path.with_extension("parquet.tmp");
+    let mut sink = ChunkedParquetSink::create(&tmp_path)?;
+    for row in rows {
+        sink.push(row)?;
+    }
+    sink.finish(&tmp_path, path, mark_sidecar_format)
+}
+
+/// Snapshot-isolated physical GDPR scrub for a Parquet file (and its `retract-*.parquet`
+/// sidecar, if present). Uses row-group ZoneMaps on `e` and `v_ref` to skip unaffected files.
+///
+/// - Returns `Unchanged` if no rows match `entity_id`.
+/// - Returns `Emptied` (writing no replacement file) if all rows are removed; the caller
+///   removes `path` from the manifest and retires it once `Arc::strong_count == 1`.
+/// - Returns `Replaced { new_path, remaining_rows }` after atomically publishing a new
+///   generation file (and sidecar, if non-empty), leaving `path` untouched for in-flight
+///   readers until the caller swaps manifests and retires `path`.
+pub fn evict_entity_from_parquet(path: &Path, entity_id: EntityId) -> Result<ParquetEvictOutcome> {
+    let (has_sidecar, main_may_contain) = inspect_parquet_file(path, entity_id)?;
+    let sidecar_path = if has_sidecar {
+        retraction_sidecar_path(path).filter(|p| p.exists())
+    } else {
+        None
+    };
+
+    let sidecar_may_contain = match &sidecar_path {
+        Some(sp) => inspect_parquet_file(sp, entity_id)?.1,
+        None => false,
+    };
+
+    if !main_may_contain && !sidecar_may_contain {
+        return Ok(ParquetEvictOutcome::Unchanged);
+    }
+
+    let (main_kept_opt, main_dropped) = if main_may_contain {
+        let (rows, dropped) = read_and_filter_parquet(path, entity_id)?;
+        (Some(rows), dropped)
+    } else {
+        (None, false)
+    };
+
+    let (sidecar_kept_opt, sidecar_dropped) = match &sidecar_path {
+        Some(sp) if sidecar_may_contain => {
+            let (rows, dropped) = read_and_filter_parquet(sp, entity_id)?;
+            (Some(rows), dropped)
+        }
+        _ => (None, false),
+    };
+
+    if !main_dropped && !sidecar_dropped {
+        return Ok(ParquetEvictOutcome::Unchanged);
+    }
+
+    let main_kept = match main_kept_opt {
+        Some(rows) => rows,
+        None => read_and_filter_parquet(path, entity_id)?.0,
+    };
+    let sidecar_kept = match (&sidecar_path, sidecar_kept_opt) {
+        (_, Some(rows)) => rows,
+        (Some(sp), None) => read_and_filter_parquet(sp, entity_id)?.0,
+        (None, None) => Vec::new(),
+    };
+
+    let remaining_rows = main_kept.len().saturating_add(sidecar_kept.len());
+    if remaining_rows == 0 {
+        return Ok(ParquetEvictOutcome::Emptied);
+    }
+
+    let new_path = next_parquet_generation_path(path)?;
+
+    // Crash-safe ordering: finalize new sidecar BEFORE publishing the new main file.
+    if has_sidecar && !sidecar_kept.is_empty() {
+        let new_sidecar_path = retraction_sidecar_path(&new_path).ok_or_else(|| {
+            MesoError::Serialization("Failed to derive sidecar path for new generation".into())
+        })?;
+        write_parquet_rows(&new_sidecar_path, sidecar_kept, false)?;
+    }
+
+    write_parquet_rows(&new_path, main_kept, has_sidecar)?;
+
+    Ok(ParquetEvictOutcome::Replaced {
+        new_path,
+        remaining_rows,
+    })
 }
 
 /// Orders timeline events by `(valid_from, t, phase, &v)` where:
