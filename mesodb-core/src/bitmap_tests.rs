@@ -254,3 +254,74 @@ fn test_bitmap_store_compact_shrinks_file_and_preserves_membership() {
     assert_eq!(snap2.cardinality(1, &val_live), 30);
     assert_eq!(snap2.get(1, &val_live).unwrap().unwrap().len(), 30);
 }
+
+#[test]
+fn test_bitmap_evict_entity_scrubs_persisted_dirty_and_ref_keys_physically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bitmaps_evict.idx");
+    let mut store = BitmapStore::open(&path).unwrap();
+
+    let shared_tag = Value::String("shared".into());
+    let only_99 = Value::String("only_99".into());
+    let dirty_val = Value::String("dirty_shared".into());
+
+    // Persisted entries
+    store.put(1, &shared_tag, 99, true).unwrap();
+    store.put(1, &shared_tag, 10, true).unwrap();
+    store.put(1, &only_99, 99, true).unwrap();
+    store.put(2, &Value::Ref(99), 10, true).unwrap();
+    store.flush().unwrap();
+
+    // Unflushed dirty entry
+    store.put(3, &dirty_val, 99, true).unwrap();
+    store.put(3, &dirty_val, 10, true).unwrap();
+
+    store.evict_entity(99).unwrap();
+
+    let snap = store.snapshot();
+    let shared_bm = snap.get(1, &shared_tag).unwrap().unwrap();
+    assert!(!shared_bm.contains(99));
+    assert!(shared_bm.contains(10));
+    assert_eq!(snap.cardinality(1, &shared_tag), 1);
+
+    assert!(snap.get(1, &only_99).unwrap().is_none());
+    assert!(snap.get(2, &Value::Ref(99)).unwrap().is_none());
+
+    let dirty_bm = snap.get(3, &dirty_val).unwrap().unwrap();
+    assert!(!dirty_bm.contains(99));
+    assert!(dirty_bm.contains(10));
+
+    // Reopen from disk to confirm compacted file has zero traces of 99
+    drop(snap);
+    drop(store);
+    let reopened = BitmapStore::open(&path).unwrap();
+    let rsnap = reopened.snapshot();
+    assert!(!rsnap.get(1, &shared_tag).unwrap().unwrap().contains(99));
+    assert!(rsnap.get(1, &only_99).unwrap().is_none());
+    assert!(rsnap.get(2, &Value::Ref(99)).unwrap().is_none());
+}
+
+#[test]
+fn test_bitmap_evict_entity_absent_and_emptying_store_stays_writable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bitmaps_evict_empty.idx");
+    let mut store = BitmapStore::open(&path).unwrap();
+
+    let v = Value::Int64(42);
+    store.put(1, &v, 7, true).unwrap();
+    store.flush().unwrap();
+
+    // Absent entity eviction preserves existing data
+    store.evict_entity(999).unwrap();
+    assert_eq!(store.snapshot().cardinality(1, &v), 1);
+
+    // Evicting the sole entity leaves a valid empty store that remains writable
+    store.evict_entity(7).unwrap();
+    assert!(store.snapshot().get(1, &v).unwrap().is_none());
+
+    drop(store);
+    let mut reopened = BitmapStore::open(&path).unwrap();
+    reopened.put(1, &v, 8, true).unwrap();
+    reopened.flush().unwrap();
+    assert!(reopened.snapshot().get(1, &v).unwrap().unwrap().contains(8));
+}

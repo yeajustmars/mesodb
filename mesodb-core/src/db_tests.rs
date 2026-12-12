@@ -1208,3 +1208,941 @@ fn test_decode_now_vt_bytes_roundtrip_and_corruption() {
     trailing.push(0);
     assert!(MesoDb::decode_now_vt_bytes(&trailing).is_none());
 }
+
+fn phase5a_db_schema() -> SchemaMap {
+    let mut schema = SchemaMap::new();
+    schema.add_attribute(":user/name", ValueType::String, false);
+    schema.add_attribute_full(
+        ":user/email",
+        ValueType::String,
+        UniqueMode::Identity,
+        Cardinality::One,
+        false,
+        false,
+    );
+    schema.add_attribute_full(
+        ":user/ssn",
+        ValueType::String,
+        UniqueMode::Value,
+        Cardinality::One,
+        false,
+        false,
+    );
+    schema.add_attribute_full(
+        ":user/address",
+        ValueType::Ref,
+        UniqueMode::None,
+        Cardinality::One,
+        true,
+        false,
+    );
+    schema.add_attribute(":address/city", ValueType::String, false);
+    schema.add_attribute(":user/friend", ValueType::Ref, false);
+    schema.add_attribute(":user/status", ValueType::String, false);
+    schema.add_attribute_full(
+        ":user/tag",
+        ValueType::String,
+        UniqueMode::None,
+        Cardinality::Many,
+        false,
+        false,
+    );
+    schema.add_attribute_full(
+        ":user/item",
+        ValueType::Ref,
+        UniqueMode::None,
+        Cardinality::Many,
+        true,
+        false,
+    );
+    schema.add_attribute(":item/sku", ValueType::String, false);
+    schema
+}
+
+#[tokio::test]
+async fn test_phase5a_transact_schema_full_and_attribute_spec_builder() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal");
+
+    {
+        let db = MesoDb::open(&wal_path, SchemaMap::new(), Config::default()).unwrap();
+        let added = db
+            .transact_schema_full(vec![
+                AttributeSpec::new(":acct/handle", ValueType::String).unique(UniqueMode::Identity),
+                AttributeSpec::new(":acct/profile", ValueType::Ref)
+                    .cardinality(Cardinality::One)
+                    .is_component(true)
+                    .no_history(true),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[0].unique, UniqueMode::Identity);
+        assert!(added[1].is_component);
+        assert!(added[1].no_history);
+
+        let view = db.world_view();
+        assert_eq!(
+            view.schema.get_by_ident(":acct/handle").unwrap().unique,
+            UniqueMode::Identity
+        );
+        assert!(view.next_tx_id >= 3);
+        db.shutdown().await.unwrap();
+    }
+
+    let reopened = MesoDb::open(&wal_path, SchemaMap::new(), Config::default()).unwrap();
+    let profile = reopened
+        .world_view()
+        .schema
+        .get_by_ident(":acct/profile")
+        .unwrap();
+    assert!(profile.is_component);
+    assert!(profile.no_history);
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_phase5a_legacy_transact_schema_maps_to_unique_value() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal");
+    let db = MesoDb::open(&wal_path, SchemaMap::new(), Config::default()).unwrap();
+
+    let added = db
+        .transact_schema(vec![
+            AttributeDefinition {
+                ident: ":legacy/id".into(),
+                value_type: ValueType::String,
+                is_unique: true,
+                cardinality: Cardinality::One,
+            },
+            AttributeDefinition {
+                ident: ":legacy/tag".into(),
+                value_type: ValueType::String,
+                is_unique: false,
+                cardinality: Cardinality::Many,
+            },
+        ])
+        .await
+        .unwrap();
+
+    assert_eq!(added[0].unique, UniqueMode::Value);
+    assert!(!added[0].is_component);
+    assert_eq!(added[1].unique, UniqueMode::None);
+    assert_eq!(added[1].cardinality, Cardinality::Many);
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_phase5a_tempids_and_nested_maps_end_to_end() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal");
+    let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::default()).unwrap();
+
+    let report = db
+        .transact_edn(
+            r#"[
+                {:db/id "alice"
+                 :user/name "Alice"
+                 :user/address {:address/city "Phoenix"}
+                 :user/item #{{:item/sku "SKU-1"} {:item/sku "SKU-2"}}}
+                {:db/id -1
+                 :user/name "Bob"
+                 :user/friend "alice"}
+            ]"#,
+        )
+        .await
+        .unwrap();
+
+    let alice_id = *report.tempids.get("alice").expect("alice tempid mapped");
+    let bob_id = *report.tempids.get("-1").expect("-1 tempid mapped");
+    assert_ne!(alice_id, bob_id);
+    assert!(alice_id >= crate::transactor::MIN_AUTO_ENTITY_ID);
+    assert!(bob_id >= crate::transactor::MIN_AUTO_ENTITY_ID);
+
+    // Traverse Bob -> Alice -> Address -> City
+    let rows = db
+        .query_native(
+            "[:find ?city :where [?b :user/name \"Bob\"] [?b :user/friend ?a] [?a :user/address ?addr] [?addr :address/city ?city]]",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("city"), Some(&Value::String("Phoenix".into())));
+
+    // Verify set of nested component item maps linked to Alice
+    let skus = db
+        .query_native(
+            "[:find ?sku :where [?a :user/name \"Alice\"] [?a :user/item ?i] [?i :item/sku ?sku]]",
+        )
+        .await
+        .unwrap();
+    let mut got_skus: Vec<String> = skus
+        .into_iter()
+        .filter_map(|r| match r.get("sku") {
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    got_skus.sort();
+    assert_eq!(got_skus, vec!["SKU-1", "SKU-2"]);
+
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_phase5a_lookup_refs_and_unique_identity_upserts() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal");
+    let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::default()).unwrap();
+
+    let r1 = db
+        .transact_edn(
+            r#"[{:db/id "a1" :user/email "a@b.com" :user/ssn "000-00-0001" :user/name "Alice"}]"#,
+        )
+        .await
+        .unwrap();
+    let alice_id = r1.tempids["a1"];
+
+    // Upsert via TempID + :user/email (:db.unique/identity) updates existing entity without duplicate
+    let r2 = db
+        .transact_edn(
+            r#"[
+                {:db/id "a2" :user/email "a@b.com" :user/name "Alice-Upserted"}
+                [:db/add [:user/email "a@b.com"] :user/status "verified"]
+            ]"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.tempids["a2"], alice_id);
+
+    let names = db
+        .query_native("[:find ?e ?n ?s :where [?e :user/email \"a@b.com\"] [?e :user/name ?n] [?e :user/status ?s]]")
+        .await
+        .unwrap();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].get("e"), Some(&Value::Ref(alice_id)));
+    assert_eq!(
+        names[0].get("n"),
+        Some(&Value::String("Alice-Upserted".into()))
+    );
+    assert_eq!(names[0].get("s"), Some(&Value::String("verified".into())));
+
+    // UniqueMode::Value (:user/ssn) MUST still error on conflict
+    let ssn_err = db
+        .transact_edn(r#"[{:db/id "dup" :user/ssn "000-00-0001" :user/name "Clone"}]"#)
+        .await;
+    assert!(matches!(
+        ssn_err,
+        Err(MesoError::UniqueConstraintViolation { owner, .. }) if owner == alice_id
+    ));
+
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_phase5a_edn_cas_and_cascading_retract_entity_with_vaet_cleanup() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal");
+    let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::default()).unwrap();
+
+    let r1 = db
+        .transact_edn(
+            r#"[
+                {:db/id "alice"
+                 :user/email "alice@phx.io"
+                 :user/name "Alice"
+                 :user/address {:db/id "addr" :address/city "Phoenix"}}
+                {:db/id "bob"
+                 :user/name "Bob"
+                 :user/friend "alice"}
+            ]"#,
+        )
+        .await
+        .unwrap();
+    let alice_id = r1.tempids["alice"];
+    let addr_id = r1.tempids["addr"];
+    let bob_id = r1.tempids["bob"];
+
+    // [:db/cas e a nil "init"] -> [:db/cas e a "init" "next"] -> wrong old-v fails
+    db.transact_edn(r#"[[:db/cas [:user/email "alice@phx.io"] :user/status nil "init"]]"#)
+        .await
+        .unwrap();
+    db.transact_edn(r#"[[:db/cas [:user/email "alice@phx.io"] :user/status "init" "next"]]"#)
+        .await
+        .unwrap();
+    assert!(
+        db.transact_edn(r#"[[:db/cas [:user/email "alice@phx.io"] :user/status "wrong" "fail"]]"#)
+            .await
+            .is_err()
+    );
+
+    let status_rows = db
+        .query_native("[:find ?s :where [?e :user/email \"alice@phx.io\"] [?e :user/status ?s]]")
+        .await
+        .unwrap();
+    assert_eq!(status_rows.len(), 1);
+    assert_eq!(status_rows[0].get("s"), Some(&Value::String("next".into())));
+
+    // Flush to disk so cascading RetractEntity exercises persisted EAVT + persisted VAET
+    db.flush().await.unwrap();
+
+    db.transact_edn(r#"[[:db/retractEntity [:user/email "alice@phx.io"]]]"#)
+        .await
+        .unwrap();
+
+    let view = db.world_view();
+    assert!(view.now_scan_entity(alice_id).unwrap().is_empty());
+    assert!(view.now_scan_entity(addr_id).unwrap().is_empty());
+    assert!(view.now_get_all_reverse_refs(alice_id).unwrap().is_empty());
+
+    // Bob's incoming :user/friend ref to Alice is gone, while Bob's :user/name survives
+    let a_friend = view.schema.get_id(":user/friend").unwrap();
+    let a_name = view.schema.get_id(":user/name").unwrap();
+    assert_eq!(view.now_get_one(bob_id, a_friend).unwrap(), None);
+    assert_eq!(
+        view.now_get_one(bob_id, a_name).unwrap(),
+        Some(Value::String("Bob".into()))
+    );
+
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_phase5a_transact_edn_at_retract_range_and_zero_datom_allocator_sync() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal");
+    let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::default()).unwrap();
+
+    db.transact_edn_at(r#"[[:db/add 1 :user/status "active"]]"#, 1_000)
+        .await
+        .unwrap();
+    db.transact_edn_at(r#"[[:db/retractRange 1 :user/status 1500 2500]]"#, 3_000)
+        .await
+        .unwrap();
+
+    let at_2000 = db
+        .query_native_with_options(
+            "[:find ?s :where [1 :user/status ?s]]",
+            QueryOptions {
+                as_of: Some(2_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(at_2000.is_empty());
+
+    let at_2600 = db
+        .query_native_with_options(
+            "[:find ?s :where [1 :user/status ?s]]",
+            QueryOptions {
+                as_of: Some(2_600),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(at_2600.len(), 1);
+    assert_eq!(at_2600[0].get("s"), Some(&Value::String("active".into())));
+
+    // Zero-datom TempID op (retracting unset attr on fresh tempid) still syncs WorldView.next_entity_id
+    let before_next = db.world_view().next_entity_id;
+    let rep = db
+        .transact_ops(vec![TxOp::Retract {
+            e: crate::transactor::EntityRef::TempId("ephemeral".into()),
+            ident: ":user/status".into(),
+            v: crate::transactor::TxValue::Literal(Value::String("never-set".into())),
+            valid_time: None,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(rep.datoms_written, 0);
+    assert_eq!(db.world_view().next_entity_id, before_next + 1);
+
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_phase5a_now_get_all_reverse_refs_merges_disk_and_ram() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal");
+    let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::default()).unwrap();
+    let a_friend = db.world_view().schema.get_id(":user/friend").unwrap();
+    let a_addr = db.world_view().schema.get_id(":user/address").unwrap();
+
+    // Seed two incoming refs on disk (10 -friend-> 50, 11 -address-> 50)
+    db.transact_edn(
+        r#"[
+            [:db/add 10 :user/friend 50]
+            [:db/add 11 :user/address 50]
+        ]"#,
+    )
+    .await
+    .unwrap();
+    db.flush().await.unwrap();
+
+    // In RAM: retract 10 -friend-> 50, add 12 -friend-> 50
+    db.transact_edn(
+        r#"[
+            [:db/retract 10 :user/friend 50]
+            [:db/add 12 :user/friend 50]
+        ]"#,
+    )
+    .await
+    .unwrap();
+
+    let all_refs = db.world_view().now_get_all_reverse_refs(50).unwrap();
+    assert_eq!(all_refs, vec![(11, a_addr), (12, a_friend)]);
+
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_phase5a_persisted_vaet_wired_after_reopen_for_retract_entity() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal");
+
+    {
+        let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::default()).unwrap();
+        db.transact_edn(
+            r#"[
+                [:db/add 1 :user/name "Target"]
+                [:db/add 2 :user/friend 1]
+            ]"#,
+        )
+        .await
+        .unwrap();
+        db.flush().await.unwrap();
+        db.shutdown().await.unwrap();
+    }
+
+    // Reopen cleanly (WAL checkpointed -> incoming ref exists on persisted VAET)
+    let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::default()).unwrap();
+    db.transact_edn(r#"[[:db/retractEntity 1]]"#).await.unwrap();
+
+    let a_friend = db.world_view().schema.get_id(":user/friend").unwrap();
+    assert_eq!(db.world_view().now_get_one(2, a_friend).unwrap(), None);
+    assert!(
+        db.world_view()
+            .now_get_all_reverse_refs(1)
+            .unwrap()
+            .is_empty()
+    );
+
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_phase5a_zero_io_speculative_with_chaining_and_live_isolation() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal");
+    let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::default()).unwrap();
+
+    db.transact_edn(
+        r#"[
+            [:db/add 1 :user/name "Alice-Live"]
+            [:db/add 1 :user/ssn "123"]
+        ]"#,
+    )
+    .await
+    .unwrap();
+    let wal_len_before = std::fs::metadata(&wal_path).unwrap().len();
+
+    // First speculative fork: mutate Entity 1, add Entity 2, free Entity 1's unique SSN
+    let spec1 = db
+        .with(vec![
+            TxOp::Add {
+                e: crate::transactor::EntityRef::Id(1),
+                ident: ":user/name".into(),
+                v: crate::transactor::TxValue::Literal(Value::String("Alice-Spec1".into())),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: crate::transactor::EntityRef::Id(2),
+                ident: ":user/name".into(),
+                v: crate::transactor::TxValue::Literal(Value::String("Bob-Spec1".into())),
+                valid_time: None,
+            },
+            TxOp::Retract {
+                e: crate::transactor::EntityRef::Id(1),
+                ident: ":user/ssn".into(),
+                v: crate::transactor::TxValue::Literal(Value::String("123".into())),
+                valid_time: None,
+            },
+        ])
+        .unwrap();
+
+    let spec1_rows = spec1
+        .query_native("[:find ?e ?n :where [?e :user/name ?n]]")
+        .await
+        .unwrap();
+    assert_eq!(spec1_rows.len(), 2);
+
+    // Chain spec2 on top of spec1 (claims retracted unique SSN "123" on Entity 2 immediately)
+    let spec2 = spec1
+        .with(vec![
+            TxOp::Add {
+                e: crate::transactor::EntityRef::Id(2),
+                ident: ":user/ssn".into(),
+                v: crate::transactor::TxValue::Literal(Value::String("123".into())),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: crate::transactor::EntityRef::Id(1),
+                ident: ":user/name".into(),
+                v: crate::transactor::TxValue::Literal(Value::String("Alice-Spec2".into())),
+                valid_time: None,
+            },
+        ])
+        .unwrap();
+
+    // Verify all SpeculativeDb query & history formats
+    let s2_batches = spec2
+        .query("[:find ?n :where [1 :user/name ?n]]")
+        .await
+        .unwrap();
+    assert!(!s2_batches.is_empty());
+
+    let s2_json = spec2
+        .query_json("[:find ?n :where [1 :user/name ?n]]")
+        .await
+        .unwrap();
+    assert!(s2_json.contains("Alice-Spec2"));
+
+    let s2_edn = spec2
+        .query_edn("[:find ?s :where [2 :user/ssn ?s]]")
+        .await
+        .unwrap();
+    assert!(s2_edn.contains("123"));
+
+    let s2_hist = spec2
+        .history_native("[:find ?n :where [1 :user/name ?n]]")
+        .await
+        .unwrap();
+    assert!(s2_hist.len() >= 3);
+
+    // spec1 remains completely isolated from spec2
+    let spec1_check = spec1
+        .query_native("[:find ?n :where [1 :user/name ?n]]")
+        .await
+        .unwrap();
+    assert_eq!(
+        spec1_check[0].get("n"),
+        Some(&Value::String("Alice-Spec1".into()))
+    );
+
+    // Live DB is 100% untouched: zero WAL growth, original query state unchanged
+    assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), wal_len_before);
+    let live_rows = db
+        .query_native("[:find ?e ?n :where [?e :user/name ?n]]")
+        .await
+        .unwrap();
+    assert_eq!(live_rows.len(), 1);
+    assert_eq!(
+        live_rows[0].get("n"),
+        Some(&Value::String("Alice-Live".into()))
+    );
+
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_phase5a_speculative_with_edn_retract_jit_bitmap_mask_and_future_watermark() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal");
+    let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::default()).unwrap();
+
+    // Commit at a synthetic future timestamp higher than wall-clock time, then flush to BitmapStore
+    let future_base_ts = current_unix_micros() + 1_000_000_000;
+    db.transact_edn_at(
+        r#"[
+            {:db/id 1 :user/name "Alice" :user/tag "vip"}
+            {:db/id 2 :user/name "Bob" :user/tag "vip"}
+        ]"#,
+        future_base_ts,
+    )
+    .await
+    .unwrap();
+    db.flush().await.unwrap();
+
+    // Speculative EDN fork: retract Entity 1 AND add JIT attribute :user/nick on Entity 2
+    let spec = db
+        .with_edn(
+            r#"[
+                [:db/retractEntity 1]
+                [:db/add 2 :user/nick "Bobby"]
+            ]"#,
+        )
+        .unwrap();
+
+    assert!(
+        spec.tx_report.timestamp > future_base_ts,
+        "Speculative timestamp must advance strictly past last_tx_time"
+    );
+
+    // Bitmap-backed query on :user/tag "vip" must mask out speculatively retracted Entity 1
+    let vips = spec
+        .query_native("[:find ?e :where [?e :user/tag \"vip\"]]")
+        .await
+        .unwrap();
+    assert_eq!(vips.len(), 1);
+    assert_eq!(vips[0].get("e"), Some(&Value::Ref(2)));
+
+    // Speculative JIT attribute is queryable on spec, absent on live DB
+    let nicks = spec
+        .query_native("[:find ?k :where [2 :user/nick ?k]]")
+        .await
+        .unwrap();
+    assert_eq!(nicks.len(), 1);
+    assert_eq!(nicks[0].get("k"), Some(&Value::String("Bobby".into())));
+    assert!(!db.world_view().schema.contains_ident(":user/nick"));
+
+    // Live DB still sees both VIPs
+    let live_vips = db
+        .query_native("[:find ?e :where [?e :user/tag \"vip\"]]")
+        .await
+        .unwrap();
+    assert_eq!(live_vips.len(), 2);
+
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_phase5a_gdpr_evict_full_cross_tier_erasure_and_reopen() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal");
+
+    {
+        let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::default()).unwrap();
+
+        // Batch 1 -> flush (volatile part 1)
+        db.transact_edn(
+            r#"[
+                {:db/id 99 :user/name "Secret99-V1" :user/email "secret99@gdpr.test" :user/tag "shared-tag"}
+                {:db/id 100 :user/name "Friend100" :user/friend 99}
+                {:db/id 101 :user/name "Keep101" :user/email "keep101@gdpr.test" :user/tag "shared-tag"}
+            ]"#,
+        )
+        .await
+        .unwrap();
+        db.flush().await.unwrap();
+
+        // Batch 2 -> flush + compact (creates compacted-*.parquet + retract-*.parquet sidecar)
+        db.transact_edn(
+            r#"[
+                [:db/add 99 :user/name "Secret99-V2"]
+                {:db/id 102 :user/name "Keep102"}
+            ]"#,
+        )
+        .await
+        .unwrap();
+        db.compact().await.unwrap();
+
+        // Batch 3 -> leave in RAM unflushed before eviction!
+        db.transact_edn(r#"[[:db/add 99 :user/name "Secret99-RAM"]]"#)
+            .await
+            .unwrap();
+
+        // Execute full physical GDPR eviction of Entity 99
+        db.evict(99).await.unwrap();
+
+        let view = db.world_view();
+        let a_name = view.schema.get_id(":user/name").unwrap();
+        let a_email = view.schema.get_id(":user/email").unwrap();
+        let a_friend = view.schema.get_id(":user/friend").unwrap();
+        let a_tag = view.schema.get_id(":user/tag").unwrap();
+
+        // 1. Live query & history show ZERO traces of Entity 99
+        assert!(
+            db.query_native("[:find ?v :where [99 :user/name ?v]]")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.query_native("[:find ?e :where [?e :user/friend 99]]")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.history_native("[:find ?v :where [99 :user/name ?v]]")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. Quartet B+Trees & BitmapStore show ZERO traces of Entity 99 or Ref(99)
+        assert!(view.eavt_index.scan_entity(99).unwrap().is_empty());
+        assert!(
+            view.aevt_index
+                .scan_attr(a_name)
+                .unwrap()
+                .iter()
+                .all(|(e, _)| *e != 99)
+        );
+        assert!(
+            view.avet_index
+                .get_exact(a_email, &Value::String("secret99@gdpr.test".into()))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(view.vaet_index.get_all_reverse_refs(99).unwrap().is_empty());
+
+        let tag_bm = view
+            .bitmap_index
+            .get(a_tag, &Value::String("shared-tag".into()))
+            .unwrap()
+            .expect("survivor 101 must remain in shared-tag bitmap");
+        assert!(!tag_bm.contains(99));
+        assert!(tag_bm.contains(101));
+        assert!(
+            view.bitmap_index
+                .get(a_friend, &Value::Ref(99))
+                .unwrap()
+                .is_none()
+        );
+        assert!(view.persisted_now_vt.one.keys().all(|&(e, _)| e != 99));
+
+        // 3. Survivors 100, 101, 102 remain intact
+        assert_eq!(
+            view.now_get_one(100, a_name).unwrap(),
+            Some(Value::String("Friend100".into()))
+        );
+        assert_eq!(view.now_get_one(100, a_friend).unwrap(), None);
+        assert_eq!(
+            view.now_get_one(101, a_name).unwrap(),
+            Some(Value::String("Keep101".into()))
+        );
+        assert_eq!(
+            view.now_get_one(102, a_name).unwrap(),
+            Some(Value::String("Keep102".into()))
+        );
+
+        // 4. Physical disk bytes across WAL, B+Trees, and Bitmaps have ZERO traces of PII strings
+        for fname in [
+            "wal",
+            "eavt.idx",
+            "aevt.idx",
+            "avet.idx",
+            "vaet.idx",
+            "bitmaps.idx",
+        ] {
+            let raw = std::fs::read(dir.path().join(fname)).unwrap();
+            assert!(
+                !raw.windows(8).any(|w| w == b"Secret99"),
+                "Found Secret99 bytes in {fname}"
+            );
+            assert!(
+                !raw.windows(18).any(|w| w == b"secret99@gdpr.test"),
+                "Found secret99@gdpr.test bytes in {fname}"
+            );
+        }
+
+        // 5. All Parquet files on disk contain ZERO rows touching Entity 99
+        for entry in std::fs::read_dir(dir.path().join("parquet")).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().and_then(|s| s.to_str()) == Some("parquet") {
+                let (rows, retracts) = crate::storage::read_parquet_with_sidecar(&p).unwrap();
+                for r in rows.into_iter().chain(retracts.unwrap_or_default()) {
+                    assert_ne!(r.e, 99, "Entity 99 survived in {:?}", p);
+                    assert_ne!(r.v, Value::Ref(99), "Ref(99) survived in {:?}", p);
+                }
+            }
+        }
+
+        db.shutdown().await.unwrap();
+    }
+
+    // 6. Direct WAL recovery check
+    {
+        let mut wal = crate::wal::Wal::open(&wal_path).unwrap();
+        for entry in wal.recover().unwrap() {
+            if let crate::wal::WalEntry::DataBatch(datoms) = entry {
+                for d in datoms {
+                    assert_ne!(d.e, 99);
+                    assert_ne!(d.v, Value::Ref(99));
+                }
+            }
+        }
+    }
+
+    // 7. Reopened DB shows zero traces of 99, allows reusing its email, and preserves survivors
+    let reopened = MesoDb::open(&wal_path, phase5a_db_schema(), Config::default()).unwrap();
+    assert!(
+        reopened
+            .query_native("[:find ?v :where [99 :user/name ?v]]")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        reopened
+            .history_native("[:find ?v :where [99 :user/name ?v]]")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let survivors = reopened
+        .query_native("[:find ?e :where [?e :user/name _]]")
+        .await
+        .unwrap();
+    assert_eq!(survivors.len(), 3);
+
+    // Email freed by GDPR eviction can be assigned to a brand-new entity cleanly
+    reopened
+        .transact_edn(r#"[{:db/id 200 :user/email "secret99@gdpr.test" :user/name "Reused"}]"#)
+        .await
+        .unwrap();
+
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_phase5a_speculative_snapshot_survives_live_evict_and_reaps_on_drop() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal");
+    let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::default()).unwrap();
+
+    db.transact_edn(
+        r#"[
+            {:db/id 1 :user/name "PinnedEntity"}
+            {:db/id 2 :user/name "Survivor"}
+        ]"#,
+    )
+    .await
+    .unwrap();
+    db.flush().await.unwrap();
+
+    let orig_volatile = db.world_view().volatile_files[0].clone();
+    assert!(orig_volatile.exists());
+
+    // Pin a SpeculativeDb fork holding the old manifest Arc
+    let pinned_spec = db.with(vec![]).unwrap();
+
+    // Evict Entity 1 on the live DB -> publishes _g1 file and retires orig_volatile safely
+    db.evict(1).await.unwrap();
+
+    // Live DB no longer sees Entity 1, while pinned_spec STILL reads orig_volatile cleanly!
+    assert!(
+        db.query_native("[:find ?n :where [1 :user/name ?n]]")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        orig_volatile.exists(),
+        "Retired Parquet file must stay alive while SpeculativeDb pins old manifest"
+    );
+    let pinned_rows = pinned_spec
+        .query_native("[:find ?n :where [1 :user/name ?n]]")
+        .await
+        .unwrap();
+    assert_eq!(pinned_rows.len(), 1);
+    assert_eq!(
+        pinned_rows[0].get("n"),
+        Some(&Value::String("PinnedEntity".into()))
+    );
+
+    // Drop the pinned snapshot and wake worker -> retired Parquet file is reaped
+    drop(pinned_spec);
+    db.flush().await.unwrap();
+    assert!(
+        !orig_volatile.exists(),
+        "Retired Parquet file must be deleted once strong_count drops to 1"
+    );
+
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_phase5a_scan_manifest_gcs_older_generations_and_open_cleans_tmp_files() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal");
+    let pq_dir = dir.path().join("parquet");
+    std::fs::create_dir_all(&pq_dir).unwrap();
+
+    // Simulate crash leftovers: superseded _g0 + newer _g2, orphan retract, and stale .tmp files
+    let g0 = pq_dir.join("compacted-000000000005.parquet");
+    let g0_ret = pq_dir.join("retract-000000000005.parquet");
+    let g2 = pq_dir.join("compacted-000000000005_g2.parquet");
+    let p0 = pq_dir.join("part-000000000006.parquet");
+    let p1 = pq_dir.join("part-000000000006_g1.parquet");
+    let pq_tmp = pq_dir.join("part-000000000007.parquet.tmp");
+    for f in [&g0, &g0_ret, &g2, &p0, &p1, &pq_tmp] {
+        std::fs::write(f, b"stub").unwrap();
+    }
+
+    let (compacted, volatile, max_tx) = MesoDb::scan_parquet_manifest(&pq_dir);
+    assert_eq!(compacted, vec![g2.clone()]);
+    assert_eq!(volatile, vec![p1.clone()]);
+    assert_eq!(max_tx, 6);
+    assert!(!g0.exists());
+    assert!(!g0_ret.exists());
+    assert!(!p0.exists());
+    assert!(!pq_tmp.exists());
+
+    // Remove stub parquet files before opening a real DB, then plant stale .idx.tmp + wal.tmp
+    std::fs::remove_file(&g2).unwrap();
+    std::fs::remove_file(&p1).unwrap();
+    let stale_files = [
+        dir.path().join("eavt.idx.tmp"),
+        dir.path().join("aevt.idx.tmp"),
+        dir.path().join("avet.idx.tmp"),
+        dir.path().join("vaet.idx.tmp"),
+        dir.path().join("bitmaps.idx.tmp"),
+        dir.path().join("now_vt.idx.tmp"),
+        wal_path.with_extension("tmp"),
+    ];
+    for f in &stale_files {
+        std::fs::write(f, b"stale").unwrap();
+    }
+
+    let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::default()).unwrap();
+    for f in &stale_files {
+        assert!(
+            !f.exists(),
+            "Stale tmp file {:?} must be cleaned on open",
+            f
+        );
+    }
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_phase5a_evict_ram_only_absent_and_post_eviction_reinsert() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("wal");
+    let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::default()).unwrap();
+
+    // Evicting an entity that never existed is a safe no-op
+    db.evict(404).await.unwrap();
+
+    // Transact Entity 55 (unflushed RAM only) -> evict immediately
+    db.transact_edn(r#"[{:db/id 55 :user/name "Ephemeral55"}]"#)
+        .await
+        .unwrap();
+    db.evict(55).await.unwrap();
+    assert!(
+        db.query_native("[:find ?n :where [55 :user/name ?n]]")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Re-inserting Entity 55 AFTER eviction (tx_id >= cutoff_tx_id) must persist cleanly across flush
+    db.transact_edn(r#"[{:db/id 55 :user/name "Reborn55"}]"#)
+        .await
+        .unwrap();
+    db.flush().await.unwrap();
+
+    let rows = db
+        .query_native("[:find ?n :where [55 :user/name ?n]]")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("n"), Some(&Value::String("Reborn55".into())));
+
+    db.shutdown().await.unwrap();
+}

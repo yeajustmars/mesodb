@@ -574,3 +574,1099 @@ async fn test_bitemporal_contextual_uniqueness() {
         "Must allow claiming a unique value after it was freed in the timeline"
     );
 }
+
+fn phase5a_tx_schema() -> SchemaMap {
+    let mut schema = SchemaMap::new();
+    schema.add_attribute(":user/name", ValueType::String, false);
+    schema.add_attribute_full(
+        ":user/email",
+        ValueType::String,
+        UniqueMode::Identity,
+        Cardinality::One,
+        false,
+        false,
+    );
+    schema.add_attribute_full(
+        ":user/ssn",
+        ValueType::String,
+        UniqueMode::Value,
+        Cardinality::One,
+        false,
+        false,
+    );
+    schema.add_attribute_full(
+        ":user/address",
+        ValueType::Ref,
+        UniqueMode::None,
+        Cardinality::One,
+        true,
+        false,
+    );
+    schema.add_attribute_full(
+        ":address/city",
+        ValueType::String,
+        UniqueMode::None,
+        Cardinality::One,
+        false,
+        false,
+    );
+    schema.add_attribute_full(
+        ":address/detail",
+        ValueType::Ref,
+        UniqueMode::None,
+        Cardinality::One,
+        true,
+        false,
+    );
+    schema.add_attribute(":detail/note", ValueType::String, false);
+    schema.add_attribute(":user/friend", ValueType::Ref, false);
+    schema.add_attribute_full(
+        ":user/tag",
+        ValueType::String,
+        UniqueMode::None,
+        Cardinality::Many,
+        false,
+        false,
+    );
+    schema.add_attribute_full(
+        ":user/code",
+        ValueType::String,
+        UniqueMode::Identity,
+        Cardinality::Many,
+        false,
+        false,
+    );
+    schema.add_attribute(":price/amount", ValueType::Int64, false);
+    schema
+}
+
+async fn setup_phase5a_transactor() -> (Transactor, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let wal_path = dir.path().join("wal");
+    let (tx, _) = Transactor::new(wal_path, phase5a_tx_schema(), Config::default()).unwrap();
+    (tx, dir)
+}
+
+#[test]
+fn test_from_conversions_for_fact_entity_ref_and_tx_value() {
+    let eref: EntityRef = 42u64.into();
+    assert_eq!(eref, EntityRef::Id(42));
+
+    let lit: TxValue = Value::Int64(7).into();
+    assert_eq!(lit, TxValue::Literal(Value::Int64(7)));
+
+    let rval: TxValue = EntityRef::TempId("t1".into()).into();
+    assert_eq!(rval, TxValue::Ref(EntityRef::TempId("t1".into())));
+
+    let add_op: TxOp = Fact {
+        e: 1,
+        ident: ":a".into(),
+        v: Value::Boolean(true),
+        op: true,
+        cas_old_v: None,
+        valid_time: Some(50),
+    }
+    .into();
+    assert_eq!(
+        add_op,
+        TxOp::Add {
+            e: EntityRef::Id(1),
+            ident: ":a".into(),
+            v: TxValue::Literal(Value::Boolean(true)),
+            valid_time: Some(50),
+        }
+    );
+
+    let retract_op: TxOp = Fact {
+        e: 2,
+        ident: ":a".into(),
+        v: Value::Boolean(true),
+        op: false,
+        cas_old_v: None,
+        valid_time: None,
+    }
+    .into();
+    assert!(matches!(
+        retract_op,
+        TxOp::Retract {
+            e: EntityRef::Id(2),
+            ..
+        }
+    ));
+
+    let cas_op: TxOp = Fact {
+        e: 3,
+        ident: ":a".into(),
+        v: Value::Int64(2),
+        op: true,
+        cas_old_v: Some(Value::Int64(1)),
+        valid_time: Some(99),
+    }
+    .into();
+    assert_eq!(
+        cas_op,
+        TxOp::Cas {
+            e: EntityRef::Id(3),
+            ident: ":a".into(),
+            old_v: Some(Value::Int64(1)),
+            new_v: Value::Int64(2),
+            valid_time: Some(99),
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_tx_ops_reified_tx_entity_id_zero_in_subject_and_ref_value() {
+    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let report = t
+        .transact_ops_at(
+            vec![
+                TxOp::Add {
+                    e: EntityRef::Id(0),
+                    ident: ":user/name".into(),
+                    v: TxValue::Literal(Value::String("tx-meta".into())),
+                    valid_time: None,
+                },
+                TxOp::Add {
+                    e: EntityRef::Id(10),
+                    ident: ":user/friend".into(),
+                    v: TxValue::Ref(EntityRef::Id(0)),
+                    valid_time: None,
+                },
+            ],
+            1_000,
+        )
+        .unwrap();
+
+    let tx_id = report.tx_id;
+    let a_name = t.schema.get_id(":user/name").unwrap();
+    let a_friend = t.schema.get_id(":user/friend").unwrap();
+    assert_eq!(
+        t.resolve_current_value(tx_id, a_name, 1_000).unwrap(),
+        Some(Value::String("tx-meta".into()))
+    );
+    assert_eq!(
+        t.resolve_current_value(10, a_friend, 1_000).unwrap(),
+        Some(Value::Ref(tx_id))
+    );
+}
+
+#[tokio::test]
+async fn test_monotonic_entity_id_allocator_avoids_low_and_high_manual_ids() {
+    let (mut t, _dir) = setup_phase5a_transactor().await;
+    assert_eq!(t.next_entity_id, MIN_AUTO_ENTITY_ID);
+
+    // Manual low ID (42) must not pull allocator below MIN_AUTO_ENTITY_ID
+    let r1 = t
+        .transact_ops(vec![
+            TxOp::Add {
+                e: EntityRef::Id(42),
+                ident: ":user/name".into(),
+                v: Value::String("Low".into()).into(),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: EntityRef::TempId("first".into()),
+                ident: ":user/name".into(),
+                v: Value::String("Auto1".into()).into(),
+                valid_time: None,
+            },
+        ])
+        .unwrap();
+    assert_eq!(r1.tempids.get("first"), Some(&MIN_AUTO_ENTITY_ID));
+    assert_eq!(t.next_entity_id, MIN_AUTO_ENTITY_ID + 1);
+
+    // Manual high ID (2_500_000) advances allocator strictly past it
+    t.transact_ops(vec![TxOp::Add {
+        e: EntityRef::Id(2_500_000),
+        ident: ":user/name".into(),
+        v: Value::String("High".into()).into(),
+        valid_time: None,
+    }])
+    .unwrap();
+    assert_eq!(t.next_entity_id, 2_500_001);
+
+    let r3 = t
+        .transact_ops(vec![TxOp::Add {
+            e: EntityRef::TempId("second".into()),
+            ident: ":user/name".into(),
+            v: Value::String("Auto2".into()).into(),
+            valid_time: None,
+        }])
+        .unwrap();
+    assert_eq!(r3.tempids.get("second"), Some(&2_500_001));
+}
+
+#[tokio::test]
+async fn test_allocator_hydrates_from_wal_and_persisted_eavt_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal_path = dir.path().join("wal");
+    let eavt_path = dir.path().join("eavt.idx");
+
+    let mut eavt = crate::btree::EavtIndex::open(&eavt_path).unwrap();
+    eavt.put_one(3_000_000, 100, &Value::String("DiskMax".into()))
+        .unwrap();
+    eavt.flush().unwrap();
+    let eavt_snap = Arc::new(eavt.snapshot());
+
+    // WAL has a lower entity, while persisted EAVT has 3_000_000
+    {
+        let (mut t, _) =
+            Transactor::new(&wal_path, phase5a_tx_schema(), Config::default()).unwrap();
+        t.transact_ops(vec![TxOp::Add {
+            e: EntityRef::Id(1_500_000),
+            ident: ":user/name".into(),
+            v: Value::String("WalEnt".into()).into(),
+            valid_time: None,
+        }])
+        .unwrap();
+        if let Some(rx) = t.take_sync_rx() {
+            let _ = rx.await;
+        }
+    }
+
+    let (reopened, _) = Transactor::new_with_persisted_tx(
+        &wal_path,
+        phase5a_tx_schema(),
+        Config::default(),
+        0,
+        Some(eavt_snap),
+        None,
+    )
+    .unwrap();
+    assert_eq!(reopened.next_entity_id, 3_000_001);
+}
+
+#[tokio::test]
+async fn test_lookup_ref_resolution_in_subject_and_value_positions() {
+    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let r1 = t
+        .transact_ops_at(
+            vec![
+                TxOp::Add {
+                    e: EntityRef::TempId("alice".into()),
+                    ident: ":user/email".into(),
+                    v: Value::String("alice@ex.com".into()).into(),
+                    valid_time: None,
+                },
+                TxOp::Add {
+                    e: EntityRef::TempId("bob".into()),
+                    ident: ":user/email".into(),
+                    v: Value::String("bob@ex.com".into()).into(),
+                    valid_time: None,
+                },
+            ],
+            100,
+        )
+        .unwrap();
+    let alice_id = r1.tempids["alice"];
+    let bob_id = r1.tempids["bob"];
+
+    // Link Alice -> Bob using lookup refs in BOTH subject and TxValue::Ref positions
+    t.transact_ops_at(
+        vec![TxOp::Add {
+            e: EntityRef::LookupRef(
+                ":user/email".into(),
+                Box::new(Value::String("alice@ex.com".into())),
+            ),
+            ident: ":user/friend".into(),
+            v: TxValue::Ref(EntityRef::LookupRef(
+                ":user/email".into(),
+                Box::new(Value::String("bob@ex.com".into())),
+            )),
+            valid_time: None,
+        }],
+        200,
+    )
+    .unwrap();
+
+    let a_friend = t.schema.get_id(":user/friend").unwrap();
+    assert_eq!(
+        t.resolve_current_value(alice_id, a_friend, 200).unwrap(),
+        Some(Value::Ref(bob_id))
+    );
+}
+
+#[tokio::test]
+async fn test_lookup_ref_rejects_non_unique_undefined_and_missing_value() {
+    let (mut t, _dir) = setup_phase5a_transactor().await;
+
+    // Non-unique attribute
+    let err_non_unique = t.transact_ops(vec![TxOp::Add {
+        e: EntityRef::LookupRef(":user/name".into(), Box::new(Value::String("Alice".into()))),
+        ident: ":user/name".into(),
+        v: Value::String("Alice2".into()).into(),
+        valid_time: None,
+    }]);
+    assert!(matches!(err_non_unique, Err(MesoError::InvalidQuery(_))));
+
+    // Undefined attribute
+    let err_undef = t.transact_ops(vec![TxOp::Add {
+        e: EntityRef::LookupRef(":no/such".into(), Box::new(Value::String("x".into()))),
+        ident: ":user/name".into(),
+        v: Value::String("Alice".into()).into(),
+        valid_time: None,
+    }]);
+    assert!(matches!(err_undef, Err(MesoError::InvalidQuery(_))));
+
+    // Unique attribute, value not found
+    let err_missing = t.transact_ops(vec![TxOp::Add {
+        e: EntityRef::LookupRef(
+            ":user/email".into(),
+            Box::new(Value::String("ghost@ex.com".into())),
+        ),
+        ident: ":user/name".into(),
+        v: Value::String("Ghost".into()).into(),
+        valid_time: None,
+    }]);
+    assert!(matches!(err_missing, Err(MesoError::InvalidQuery(_))));
+}
+
+#[tokio::test]
+async fn test_unique_identity_upsert_vs_unique_value_conflict() {
+    let (mut t, _dir) = setup_phase5a_transactor().await;
+
+    let r1 = t
+        .transact_ops_at(
+            vec![
+                TxOp::Add {
+                    e: EntityRef::TempId("u1".into()),
+                    ident: ":user/email".into(),
+                    v: Value::String("a@b.com".into()).into(),
+                    valid_time: None,
+                },
+                TxOp::Add {
+                    e: EntityRef::TempId("u1".into()),
+                    ident: ":user/ssn".into(),
+                    v: Value::String("111-11-1111".into()).into(),
+                    valid_time: None,
+                },
+                TxOp::Add {
+                    e: EntityRef::TempId("u1".into()),
+                    ident: ":user/name".into(),
+                    v: Value::String("Alice v1".into()).into(),
+                    valid_time: None,
+                },
+            ],
+            100,
+        )
+        .unwrap();
+    let alice_id = r1.tempids["u1"];
+
+    // Upsert via :user/email (UniqueMode::Identity) binds new TempId to existing alice_id
+    let r2 = t
+        .transact_ops_at(
+            vec![
+                TxOp::Add {
+                    e: EntityRef::TempId("upsert-alice".into()),
+                    ident: ":user/email".into(),
+                    v: Value::String("a@b.com".into()).into(),
+                    valid_time: None,
+                },
+                TxOp::Add {
+                    e: EntityRef::TempId("upsert-alice".into()),
+                    ident: ":user/name".into(),
+                    v: Value::String("Alice v2".into()).into(),
+                    valid_time: None,
+                },
+            ],
+            200,
+        )
+        .unwrap();
+    assert_eq!(r2.tempids["upsert-alice"], alice_id);
+
+    let a_name = t.schema.get_id(":user/name").unwrap();
+    assert_eq!(
+        t.resolve_current_value(alice_id, a_name, 200).unwrap(),
+        Some(Value::String("Alice v2".into()))
+    );
+
+    // TempId colliding on :user/ssn (UniqueMode::Value) MUST error, NOT upsert
+    let err_val = t.transact_ops_at(
+        vec![TxOp::Add {
+            e: EntityRef::TempId("new-user".into()),
+            ident: ":user/ssn".into(),
+            v: Value::String("111-11-1111".into()).into(),
+            valid_time: None,
+        }],
+        300,
+    );
+    assert!(matches!(
+        err_val,
+        Err(MesoError::UniqueConstraintViolation { owner, .. }) if owner == alice_id
+    ));
+}
+
+#[tokio::test]
+async fn test_conflicting_identity_upserts_on_same_tempid_abort_atomically() {
+    let (mut t, _dir) = setup_phase5a_transactor().await;
+
+    let r1 = t
+        .transact_ops_at(
+            vec![
+                TxOp::Add {
+                    e: EntityRef::TempId("e1".into()),
+                    ident: ":user/email".into(),
+                    v: Value::String("e1@ex.com".into()).into(),
+                    valid_time: None,
+                },
+                TxOp::Add {
+                    e: EntityRef::TempId("e1".into()),
+                    ident: ":user/name".into(),
+                    v: Value::String("One".into()).into(),
+                    valid_time: None,
+                },
+                TxOp::Add {
+                    e: EntityRef::TempId("e2".into()),
+                    ident: ":user/code".into(),
+                    v: Value::String("CODE-2".into()).into(),
+                    valid_time: None,
+                },
+            ],
+            100,
+        )
+        .unwrap();
+    let id1 = r1.tempids["e1"];
+
+    // Same TempId "conflict" matches id1 on :user/email AND id2 on :user/code -> atomic abort
+    let conflict = t.transact_ops_at(
+        vec![
+            TxOp::Add {
+                e: EntityRef::TempId("conflict".into()),
+                ident: ":user/email".into(),
+                v: Value::String("e1@ex.com".into()).into(),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: EntityRef::TempId("conflict".into()),
+                ident: ":user/code".into(),
+                v: Value::String("CODE-2".into()).into(),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: EntityRef::TempId("conflict".into()),
+                ident: ":user/name".into(),
+                v: Value::String("Corrupted".into()).into(),
+                valid_time: None,
+            },
+        ],
+        200,
+    );
+    assert!(matches!(
+        conflict,
+        Err(MesoError::UniqueConstraintViolation { .. })
+    ));
+
+    let a_name = t.schema.get_id(":user/name").unwrap();
+    assert_eq!(
+        t.resolve_current_value(id1, a_name, 200).unwrap(),
+        Some(Value::String("One".into()))
+    );
+}
+
+#[tokio::test]
+async fn test_tx_op_cas_nil_expects_absent_and_supports_jit_schema() {
+    let (mut t, _dir) = setup_phase5a_transactor().await;
+
+    // CAS with old_v: None on an unknown attribute creates JIT attribute and sets value
+    t.transact_ops_at(
+        vec![TxOp::Cas {
+            e: EntityRef::Id(1),
+            ident: ":user/stage".into(),
+            old_v: None,
+            new_v: Value::String("init".into()),
+            valid_time: None,
+        }],
+        100,
+    )
+    .unwrap();
+
+    let a_stage = t.schema.get_id(":user/stage").unwrap();
+    assert_eq!(
+        t.resolve_current_value(1, a_stage, 100).unwrap(),
+        Some(Value::String("init".into()))
+    );
+
+    // Second CAS expecting None MUST fail now that "init" is present
+    let err_non_nil = t.transact_ops_at(
+        vec![TxOp::Cas {
+            e: EntityRef::Id(1),
+            ident: ":user/stage".into(),
+            old_v: None,
+            new_v: Value::String("second".into()),
+            valid_time: None,
+        }],
+        200,
+    );
+    assert!(err_non_nil.is_err());
+
+    // CAS with old_v: Some(...) on an undefined attribute fails without JIT creation
+    let err_undef = t.transact_ops_at(
+        vec![TxOp::Cas {
+            e: EntityRef::Id(1),
+            ident: ":never/created".into(),
+            old_v: Some(Value::String("x".into())),
+            new_v: Value::String("y".into()),
+            valid_time: None,
+        }],
+        300,
+    );
+    assert!(err_undef.is_err());
+    assert!(!t.schema.contains_ident(":never/created"));
+}
+
+#[tokio::test]
+async fn test_tx_op_cas_cardinality_many_swaps_value_and_checks_absent() {
+    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let a_tag = t.schema.get_id(":user/tag").unwrap();
+
+    // old_v: None succeeds when many-attribute has no values
+    t.transact_ops_at(
+        vec![TxOp::Cas {
+            e: EntityRef::Id(1),
+            ident: ":user/tag".into(),
+            old_v: None,
+            new_v: Value::String("v1".into()),
+            valid_time: None,
+        }],
+        100,
+    )
+    .unwrap();
+    assert!(
+        t.resolve_has_many(1, a_tag, &Value::String("v1".into()), 100)
+            .unwrap()
+    );
+
+    // old_v: None fails once a value exists
+    assert!(
+        t.transact_ops_at(
+            vec![TxOp::Cas {
+                e: EntityRef::Id(1),
+                ident: ":user/tag".into(),
+                old_v: None,
+                new_v: Value::String("v2".into()),
+                valid_time: None,
+            }],
+            150,
+        )
+        .is_err()
+    );
+
+    // old_v: Some("v1") -> "v2" retracts "v1" and asserts "v2"
+    t.transact_ops_at(
+        vec![TxOp::Cas {
+            e: EntityRef::Id(1),
+            ident: ":user/tag".into(),
+            old_v: Some(Value::String("v1".into())),
+            new_v: Value::String("v2".into()),
+            valid_time: None,
+        }],
+        200,
+    )
+    .unwrap();
+    assert!(
+        !t.resolve_has_many(1, a_tag, &Value::String("v1".into()), 200)
+            .unwrap()
+    );
+    assert!(
+        t.resolve_has_many(1, a_tag, &Value::String("v2".into()), 200)
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn test_retract_entity_cascades_components_and_cleans_incoming_refs() {
+    let (mut t, _dir) = setup_phase5a_transactor().await;
+
+    // Graph:
+    //   External(10) --:user/friend--> Parent(1)
+    //   Parent(1) --:user/address (component)--> Addr(2) --:address/detail (component)--> Detail(3)
+    //   Parent(1) --:user/friend (NON-component)--> Buddy(4)
+    t.transact_ops_at(
+        vec![
+            TxOp::Add {
+                e: 1.into(),
+                ident: ":user/name".into(),
+                v: Value::String("Parent".into()).into(),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: 1.into(),
+                ident: ":user/address".into(),
+                v: Value::Ref(2).into(),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: 1.into(),
+                ident: ":user/friend".into(),
+                v: Value::Ref(4).into(),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: 2.into(),
+                ident: ":address/city".into(),
+                v: Value::String("Phoenix".into()).into(),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: 2.into(),
+                ident: ":address/detail".into(),
+                v: Value::Ref(3).into(),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: 3.into(),
+                ident: ":detail/note".into(),
+                v: Value::String("Suite 5".into()).into(),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: 4.into(),
+                ident: ":user/name".into(),
+                v: Value::String("Buddy".into()).into(),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: 10.into(),
+                ident: ":user/name".into(),
+                v: Value::String("External".into()).into(),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: 10.into(),
+                ident: ":user/friend".into(),
+                v: Value::Ref(1).into(),
+                valid_time: None,
+            },
+        ],
+        100,
+    )
+    .unwrap();
+
+    t.transact_ops_at(
+        vec![TxOp::RetractEntity {
+            e: EntityRef::Id(1),
+            valid_time: None,
+        }],
+        200,
+    )
+    .unwrap();
+
+    let a_name = t.schema.get_id(":user/name").unwrap();
+    let a_city = t.schema.get_id(":address/city").unwrap();
+    let a_note = t.schema.get_id(":detail/note").unwrap();
+    let a_friend = t.schema.get_id(":user/friend").unwrap();
+
+    // Parent(1), component Addr(2), and component Detail(3) are all retracted
+    assert_eq!(t.resolve_current_value(1, a_name, 200).unwrap(), None);
+    assert_eq!(t.resolve_current_value(2, a_city, 200).unwrap(), None);
+    assert_eq!(t.resolve_current_value(3, a_note, 200).unwrap(), None);
+    // Incoming ref from External(10) -> Parent(1) is cleaned up, while External(10)'s name survives
+    assert_eq!(t.resolve_current_value(10, a_friend, 200).unwrap(), None);
+    assert_eq!(
+        t.resolve_current_value(10, a_name, 200).unwrap(),
+        Some(Value::String("External".into()))
+    );
+    // Non-component Buddy(4) is NOT cascaded
+    assert_eq!(
+        t.resolve_current_value(4, a_name, 200).unwrap(),
+        Some(Value::String("Buddy".into()))
+    );
+}
+
+#[tokio::test]
+async fn test_retract_entity_cyclic_component_graph_terminates_cleanly() {
+    let (mut t, _dir) = setup_phase5a_transactor().await;
+
+    // Deliberate component cycle: 1 -> 2 -> 1
+    t.transact_ops_at(
+        vec![
+            TxOp::Add {
+                e: 1.into(),
+                ident: ":user/name".into(),
+                v: Value::String("A".into()).into(),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: 1.into(),
+                ident: ":user/address".into(),
+                v: Value::Ref(2).into(),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: 2.into(),
+                ident: ":address/city".into(),
+                v: Value::String("B".into()).into(),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: 2.into(),
+                ident: ":address/detail".into(),
+                v: Value::Ref(1).into(),
+                valid_time: None,
+            },
+        ],
+        100,
+    )
+    .unwrap();
+
+    t.transact_ops_at(
+        vec![TxOp::RetractEntity {
+            e: EntityRef::Id(1),
+            valid_time: None,
+        }],
+        200,
+    )
+    .unwrap();
+
+    let a_name = t.schema.get_id(":user/name").unwrap();
+    let a_city = t.schema.get_id(":address/city").unwrap();
+    let a_addr = t.schema.get_id(":user/address").unwrap();
+    let a_detail = t.schema.get_id(":address/detail").unwrap();
+    assert_eq!(t.resolve_current_value(1, a_name, 200).unwrap(), None);
+    assert_eq!(t.resolve_current_value(1, a_addr, 200).unwrap(), None);
+    assert_eq!(t.resolve_current_value(2, a_city, 200).unwrap(), None);
+    assert_eq!(t.resolve_current_value(2, a_detail, 200).unwrap(), None);
+}
+
+#[tokio::test]
+async fn test_retract_range_cancels_mid_interval_assertions_and_resumes_at_end() {
+    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let a_price = t.schema.get_id(":price/amount").unwrap();
+
+    // Timeline: t=100 -> 10, t=200 -> 20, t=300 -> 30
+    t.transact_ops_at(
+        vec![
+            TxOp::Add {
+                e: 1.into(),
+                ident: ":price/amount".into(),
+                v: Value::Int64(10).into(),
+                valid_time: Some(100),
+            },
+            TxOp::Add {
+                e: 1.into(),
+                ident: ":price/amount".into(),
+                v: Value::Int64(20).into(),
+                valid_time: Some(200),
+            },
+            TxOp::Add {
+                e: 1.into(),
+                ident: ":price/amount".into(),
+                v: Value::Int64(30).into(),
+                valid_time: Some(300),
+            },
+        ],
+        400,
+    )
+    .unwrap();
+
+    // Delete valid-time range [150, 350): must cancel 10 at 150, cancel 20 at 200, cancel 30 at 300,
+    // and resume 30 at valid_to = 350!
+    t.transact_ops_at(
+        vec![TxOp::RetractRange {
+            e: EntityRef::Id(1),
+            ident: ":price/amount".into(),
+            valid_from: 150,
+            valid_to: 350,
+        }],
+        500,
+    )
+    .unwrap();
+
+    assert_eq!(
+        t.resolve_current_value(1, a_price, 120).unwrap(),
+        Some(Value::Int64(10))
+    );
+    assert_eq!(t.resolve_current_value(1, a_price, 150).unwrap(), None);
+    assert_eq!(t.resolve_current_value(1, a_price, 200).unwrap(), None);
+    assert_eq!(t.resolve_current_value(1, a_price, 300).unwrap(), None);
+    assert_eq!(t.resolve_current_value(1, a_price, 349).unwrap(), None);
+    assert_eq!(
+        t.resolve_current_value(1, a_price, 350).unwrap(),
+        Some(Value::Int64(30))
+    );
+}
+
+#[tokio::test]
+async fn test_retract_range_cardinality_many_and_boundary_validation() {
+    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let a_tag = t.schema.get_id(":user/tag").unwrap();
+
+    t.transact_ops_at(
+        vec![
+            TxOp::Add {
+                e: 1.into(),
+                ident: ":user/tag".into(),
+                v: Value::String("t1".into()).into(),
+                valid_time: Some(100),
+            },
+            TxOp::Add {
+                e: 1.into(),
+                ident: ":user/tag".into(),
+                v: Value::String("t2".into()).into(),
+                valid_time: Some(200),
+            },
+        ],
+        300,
+    )
+    .unwrap();
+
+    // Inverted range errors
+    assert!(matches!(
+        t.transact_ops(vec![TxOp::RetractRange {
+            e: 1.into(),
+            ident: ":user/tag".into(),
+            valid_from: 300,
+            valid_to: 100,
+        }]),
+        Err(MesoError::InvalidQuery(_))
+    ));
+
+    // Empty range [200, 200) is a no-op
+    let noop = t
+        .transact_ops_at(
+            vec![TxOp::RetractRange {
+                e: 1.into(),
+                ident: ":user/tag".into(),
+                valid_from: 200,
+                valid_to: 200,
+            }],
+            350,
+        )
+        .unwrap();
+    assert_eq!(noop.datoms_written, 0);
+
+    // Delete [150, 250) on Cardinality::Many -> t1 & t2 absent inside [150, 250), resumed at 250
+    t.transact_ops_at(
+        vec![TxOp::RetractRange {
+            e: 1.into(),
+            ident: ":user/tag".into(),
+            valid_from: 150,
+            valid_to: 250,
+        }],
+        400,
+    )
+    .unwrap();
+
+    assert!(
+        t.resolve_has_many(1, a_tag, &Value::String("t1".into()), 120)
+            .unwrap()
+    );
+    assert!(
+        !t.resolve_has_many(1, a_tag, &Value::String("t1".into()), 200)
+            .unwrap()
+    );
+    assert!(
+        !t.resolve_has_many(1, a_tag, &Value::String("t2".into()), 200)
+            .unwrap()
+    );
+    assert!(
+        t.resolve_has_many(1, a_tag, &Value::String("t1".into()), 250)
+            .unwrap()
+    );
+    assert!(
+        t.resolve_has_many(1, a_tag, &Value::String("t2".into()), 250)
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn test_batch_overlay_retroactive_write_does_not_shadow_newer_committed_base() {
+    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let a_name = t.schema.get_id(":user/name").unwrap();
+
+    // Commit base value "newer" at t=300
+    t.transact_ops_at(
+        vec![TxOp::Add {
+            e: 1.into(),
+            ident: ":user/name".into(),
+            v: Value::String("newer".into()).into(),
+            valid_time: Some(300),
+        }],
+        300,
+    )
+    .unwrap();
+
+    // Single transaction: retroactive write "older" at t=150 FOLLOWED BY CAS at t=350 expecting "newer"
+    t.transact_ops_at(
+        vec![
+            TxOp::Add {
+                e: 1.into(),
+                ident: ":user/name".into(),
+                v: Value::String("older".into()).into(),
+                valid_time: Some(150),
+            },
+            TxOp::Cas {
+                e: 1.into(),
+                ident: ":user/name".into(),
+                old_v: Some(Value::String("newer".into())),
+                new_v: Value::String("newest".into()),
+                valid_time: Some(350),
+            },
+        ],
+        400,
+    )
+    .unwrap();
+
+    assert_eq!(
+        t.resolve_current_value(1, a_name, 200).unwrap(),
+        Some(Value::String("older".into()))
+    );
+    assert_eq!(
+        t.resolve_current_value(1, a_name, 300).unwrap(),
+        Some(Value::String("newer".into()))
+    );
+    assert_eq!(
+        t.resolve_current_value(1, a_name, 350).unwrap(),
+        Some(Value::String("newest".into()))
+    );
+}
+
+#[tokio::test]
+async fn test_batch_overlay_chained_cas_and_same_tx_unique_transfer() {
+    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let a_name = t.schema.get_id(":user/name").unwrap();
+    let a_ssn = t.schema.get_id(":user/ssn").unwrap();
+
+    t.transact_ops_at(
+        vec![TxOp::Add {
+            e: 1.into(),
+            ident: ":user/ssn".into(),
+            v: Value::String("999".into()).into(),
+            valid_time: None,
+        }],
+        100,
+    )
+    .unwrap();
+
+    // Single tx: chained CAS (nil -> "a" -> "b") AND unique SSN transfer (1 -> 2)
+    t.transact_ops_at(
+        vec![
+            TxOp::Cas {
+                e: 1.into(),
+                ident: ":user/name".into(),
+                old_v: None,
+                new_v: Value::String("a".into()),
+                valid_time: None,
+            },
+            TxOp::Cas {
+                e: 1.into(),
+                ident: ":user/name".into(),
+                old_v: Some(Value::String("a".into())),
+                new_v: Value::String("b".into()),
+                valid_time: None,
+            },
+            TxOp::Retract {
+                e: 1.into(),
+                ident: ":user/ssn".into(),
+                v: Value::String("999".into()).into(),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: 2.into(),
+                ident: ":user/ssn".into(),
+                v: Value::String("999".into()).into(),
+                valid_time: None,
+            },
+        ],
+        200,
+    )
+    .unwrap();
+
+    assert_eq!(
+        t.resolve_current_value(1, a_name, 200).unwrap(),
+        Some(Value::String("b".into()))
+    );
+    assert_eq!(t.resolve_current_value(1, a_ssn, 200).unwrap(), None);
+    assert_eq!(
+        t.resolve_current_value(2, a_ssn, 200).unwrap(),
+        Some(Value::String("999".into()))
+    );
+}
+
+#[tokio::test]
+async fn test_transact_schema_full_persists_unique_identity_and_component_to_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal_path = dir.path().join("wal");
+
+    {
+        let (mut t, _) = Transactor::new(&wal_path, SchemaMap::new(), Config::default()).unwrap();
+        let attr = t
+            .transact_schema_full(
+                ":order/item",
+                ValueType::Ref,
+                UniqueMode::Identity,
+                Cardinality::Many,
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(attr.unique, UniqueMode::Identity);
+        assert!(attr.is_component);
+        assert!(attr.no_history);
+        if let Some(rx) = t.take_sync_rx() {
+            let _ = rx.await;
+        }
+    }
+
+    let (reopened, _) = Transactor::new(&wal_path, SchemaMap::new(), Config::default()).unwrap();
+    let recovered = reopened.schema.get_by_ident(":order/item").unwrap();
+    assert_eq!(recovered.value_type, ValueType::Ref);
+    assert_eq!(recovered.unique, UniqueMode::Identity);
+    assert_eq!(recovered.cardinality, Cardinality::Many);
+    assert!(recovered.is_component);
+    assert!(recovered.no_history);
+}
+
+#[tokio::test]
+async fn test_transactor_evict_entity_clears_indices_and_frees_unique_key() {
+    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let a_ssn = t.schema.get_id(":user/ssn").unwrap();
+    let a_friend = t.schema.get_id(":user/friend").unwrap();
+
+    t.transact_ops_at(
+        vec![
+            TxOp::Add {
+                e: 99.into(),
+                ident: ":user/ssn".into(),
+                v: Value::String("555".into()).into(),
+                valid_time: None,
+            },
+            TxOp::Add {
+                e: 10.into(),
+                ident: ":user/friend".into(),
+                v: Value::Ref(99).into(),
+                valid_time: None,
+            },
+        ],
+        100,
+    )
+    .unwrap();
+
+    t.evict_entity(99);
+
+    assert_eq!(t.resolve_current_value(99, a_ssn, 100).unwrap(), None);
+    assert_eq!(t.resolve_current_value(10, a_friend, 100).unwrap(), None);
+    assert_eq!(
+        t.resolve_unique_owner(a_ssn, &Value::String("555".into()), 100)
+            .unwrap(),
+        None
+    );
+
+    // Another entity can now claim the previously held unique SSN without conflict
+    t.transact_ops_at(
+        vec![TxOp::Add {
+            e: 20.into(),
+            ident: ":user/ssn".into(),
+            v: Value::String("555".into()).into(),
+            valid_time: None,
+        }],
+        200,
+    )
+    .unwrap();
+    assert_eq!(
+        t.resolve_unique_owner(a_ssn, &Value::String("555".into()), 200)
+            .unwrap(),
+        Some(20)
+    );
+}
