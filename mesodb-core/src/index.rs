@@ -116,6 +116,46 @@ impl IndexManager {
             .and_then(|(_, opt_v)| opt_v.as_ref())
     }
 
+    pub fn insert_many_with_unique(
+        &mut self,
+        e: EntityId,
+        a: AttributeId,
+        v: Value,
+        is_unique: bool,
+        valid_time: i64,
+    ) {
+        if is_unique {
+            let unique_timeline = self
+                .unique_index
+                .entry(a)
+                .or_default()
+                .entry(v.clone())
+                .or_default();
+            Self::insert_timeline(unique_timeline, valid_time, Some(e));
+        }
+        self.insert_many(e, a, v, valid_time);
+    }
+
+    pub fn remove_many_with_unique(
+        &mut self,
+        e: EntityId,
+        a: AttributeId,
+        v: Value,
+        is_unique: bool,
+        valid_time: i64,
+    ) {
+        if is_unique {
+            let unique_timeline = self
+                .unique_index
+                .entry(a)
+                .or_default()
+                .entry(v.clone())
+                .or_default();
+            Self::insert_timeline(unique_timeline, valid_time, None);
+        }
+        self.remove_many(e, a, v, valid_time);
+    }
+
     pub fn get_owner_of_unique_at(
         &self,
         a: AttributeId,
@@ -126,7 +166,8 @@ impl IndexManager {
         for (t, opt_e) in timeline.iter().rev() {
             if *t <= valid_time
                 && let Some(owner) = opt_e
-                && self.get_value_at(*owner, a, valid_time) == Some(v)
+                && (self.get_value_at(*owner, a, valid_time) == Some(v)
+                    || self.has_many_value_at(*owner, a, v, valid_time))
             {
                 return Some(*owner);
             }
@@ -142,11 +183,20 @@ impl IndexManager {
         requester: EntityId,
         valid_time: i64,
     ) -> Option<EntityId> {
-        let end_vt = self
+        let end_vt_one = self
             .eavt
             .get(&(requester, a))
-            .and_then(|tl| tl.iter().find(|&&(t, _)| t > valid_time).map(|&(t, _)| t))
-            .unwrap_or(i64::MAX);
+            .and_then(|tl| tl.iter().find(|&&(t, _)| t > valid_time).map(|&(t, _)| t));
+        let end_vt_many = self
+            .eavt_many
+            .get(&(requester, a, v.clone()))
+            .and_then(|tl| tl.iter().find(|&&(t, _)| t > valid_time).map(|&(t, _)| t));
+        let end_vt = match (end_vt_one, end_vt_many) {
+            (Some(t1), Some(t2)) => t1.min(t2),
+            (Some(t1), None) => t1,
+            (None, Some(t2)) => t2,
+            (None, None) => i64::MAX,
+        };
 
         if let Some(timeline) = self.unique_index.get(&a).and_then(|m| m.get(v)) {
             for (t, opt_owner) in timeline.iter() {
@@ -154,13 +204,85 @@ impl IndexManager {
                     && *t < end_vt
                     && let Some(owner) = opt_owner
                     && *owner != requester
-                    && self.get_value_at(*owner, a, *t) == Some(v)
+                    && (self.get_value_at(*owner, a, *t) == Some(v)
+                        || self.has_many_value_at(*owner, a, v, *t))
                 {
                     return Some(*owner);
                 }
             }
         }
         None
+    }
+
+    /// Returns all `(AttributeId, Option<Value>)` candidate keys currently tracked in memory for `e`.
+    /// - `None` indicates a `Cardinality::One` key `(e, a)`.
+    /// - `Some(v)` indicates a `Cardinality::Many` key `(e, a, v)`.
+    pub fn entity_attr_candidates(&self, e: EntityId) -> Vec<(AttributeId, Option<Value>)> {
+        let mut out = Vec::new();
+        for &(ent, a) in self.eavt.keys() {
+            if ent == e {
+                out.push((a, None));
+            }
+        }
+        for (ent, a, v) in self.eavt_many.keys() {
+            if *ent == e {
+                out.push((*a, Some(v.clone())));
+            }
+        }
+        out
+    }
+
+    /// Returns all `(source_entity, attr_id)` pairs in memory that have referenced `target_e`.
+    pub fn incoming_ref_candidates(&self, target_e: EntityId) -> Vec<(EntityId, AttributeId)> {
+        let mut out = Vec::new();
+        for (&(src_e, a), timeline) in &self.eavt {
+            if timeline
+                .iter()
+                .any(|(_, opt_v)| matches!(opt_v, Some(Value::Ref(r)) if *r == target_e))
+            {
+                out.push((src_e, a));
+            }
+        }
+        for (src_e, a, v) in self.eavt_many.keys() {
+            if matches!(v, Value::Ref(r) if *r == target_e) {
+                out.push((*src_e, *a));
+            }
+        }
+        out
+    }
+
+    /// Returns all `(valid_from, Value)` assertions in memory for `(e, a)` whose `valid_from`
+    /// lies strictly within `(start_vt, end_vt)`.
+    pub fn assertions_in_open_range(
+        &self,
+        e: EntityId,
+        a: AttributeId,
+        start_vt: i64,
+        end_vt: i64,
+    ) -> Vec<(i64, Value)> {
+        let mut out = Vec::new();
+        if let Some(tl) = self.eavt.get(&(e, a)) {
+            for (t, opt_v) in tl {
+                if *t > start_vt
+                    && *t < end_vt
+                    && let Some(v) = opt_v
+                {
+                    out.push((*t, v.clone()));
+                }
+            }
+        }
+        for ((ent, attr, v), tl) in &self.eavt_many {
+            if *ent == e && *attr == a {
+                for (t, opt_present) in tl {
+                    if *t > start_vt && *t < end_vt && opt_present.is_some() {
+                        out.push((*t, v.clone()));
+                    }
+                }
+            }
+        }
+        out.sort_unstable_by(|lhs, rhs| (lhs.0, &lhs.1).cmp(&(rhs.0, &rhs.1)));
+        out.dedup();
+        out
     }
 
     /// Convenience method: gets the latest known value by querying at the end of time.

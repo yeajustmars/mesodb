@@ -1175,6 +1175,47 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
         let max_hops = self.pager.num_pages as usize;
         decode_cell_with(cell, max_hops, |pid| self.pager.get_overflow(pid))
     }
+
+    fn find_max_live_key_in_subtree(
+        &self,
+        page_id: u32,
+        depth: usize,
+    ) -> Result<Option<K>, MesoError> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(MesoError::CorruptedData(format!(
+                "BTreeSnapshot::max_key exceeded MAX_TREE_DEPTH ({})",
+                MAX_TREE_DEPTH
+            )));
+        }
+
+        let node = self.pager.get_node::<K>(page_id)?;
+        let num_cells = usize::from(node.header.num_cells);
+        if num_cells == 0 {
+            return Ok(None);
+        }
+
+        if node.header.is_leaf == 1 {
+            for i in (0..num_cells).rev() {
+                if node.values[i].type_tag != TAG_TOMBSTONE {
+                    return Ok(Some(node.keys[i]));
+                }
+            }
+            Ok(None)
+        } else {
+            for i in (0..num_cells).rev() {
+                let child_page_id = node.values[i].child_page_id()?;
+                if let Some(found) = self.find_max_live_key_in_subtree(child_page_id, depth + 1)? {
+                    return Ok(Some(found));
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    /// Returns the maximum live (non-tombstoned) key present in the B+Tree, if any.
+    pub fn max_key(&self) -> Result<Option<K>, MesoError> {
+        self.find_max_live_key_in_subtree(self.root_page_id, 1)
+    }
 }
 
 // ==============================================================================
@@ -1334,6 +1375,11 @@ impl EavtSnapshot {
             }
         }
         Ok(out)
+    }
+
+    /// Returns the highest live EntityId recorded in the EAVT B+Tree, if non-empty.
+    pub fn max_entity_id(&self) -> Result<Option<EntityId>, MesoError> {
+        Ok(self.core.max_key()?.map(|k| k.e))
     }
 
     // --- Phase 2A Compatibility Shims for NowIndexSnapshot ---
