@@ -11,7 +11,10 @@ use std::{
 
 use crate::{
     memtable::{COL_A, COL_E, COL_T, COL_TX_TIME, COL_VALID_FROM},
-    storage::{BatchDecoder, DatomRow},
+    storage::{
+        BatchDecoder, DatomRow, has_retraction_sidecar_format, retraction_sidecar_path,
+        sort_timeline_events,
+    },
     types::{AttributeId, EntityId, Result, TimestampMicros, TxId, Value},
 };
 
@@ -182,7 +185,7 @@ fn select_row_groups(
 fn row_passes_pushdown(
     decoder: &BatchDecoder<'_>,
     idx: usize,
-    source: Source,
+    retain_for_legacy_lookahead: bool,
     filter: &ScanFilter,
 ) -> bool {
     let e = decoder.e(idx);
@@ -204,11 +207,7 @@ fn row_passes_pushdown(
         return false;
     }
 
-    // In history mode on compacted sources, retain subsequent intervals in the group
-    // as lookahead metadata so `t_retract` can be accurately recovered and checked
-    // against `as_of_tx` / `as_of_tx_time`.
-    let retain_for_history_lookahead = filter.history && source == Source::Compacted;
-    if !retain_for_history_lookahead {
+    if !retain_for_legacy_lookahead {
         if let Some(max_t) = filter.as_of_tx
             && decoder.t(idx) > max_t
         {
@@ -233,7 +232,7 @@ fn row_passes_pushdown(
 
 fn collect_from_batch(
     batch: &RecordBatch,
-    source: Source,
+    retain_for_legacy_lookahead: bool,
     filter: &ScanFilter,
     out: &mut Vec<DatomRow>,
 ) -> Result<()> {
@@ -242,34 +241,35 @@ fn collect_from_batch(
     }
     let decoder = BatchDecoder::new(batch)?;
     for idx in 0..decoder.len() {
-        if row_passes_pushdown(&decoder, idx, source, filter) {
+        if row_passes_pushdown(&decoder, idx, retain_for_legacy_lookahead, filter) {
             out.push(decoder.row(idx)?);
         }
     }
     Ok(())
 }
 
-fn collect_from_parquet_file(
+fn scan_single_parquet_file(
     path: &Path,
-    source: Source,
+    retain_for_legacy_lookahead: bool,
     filter: &ScanFilter,
     out: &mut Vec<DatomRow>,
 ) -> Result<()> {
     let file = File::open(path)?;
     let mut builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
 
-    // In history mode on compacted files, avoid skipping row groups solely due to `as_of_tx`
-    // or `as_of_tx_time` if an earlier interval's closing `t_retract` lives in the next row group;
-    // entity/attribute pruning still applies at full strength.
-    let rg_filter = if filter.history && source == Source::Compacted {
+    let rg_filter = if retain_for_legacy_lookahead {
         ScanFilter {
             entity_id: filter.entity_id,
             entity_range: filter.entity_range,
             attr_id: filter.attr_id,
-            valid_at: None,
+            valid_at: if filter.history {
+                None
+            } else {
+                filter.valid_at
+            },
             as_of_tx: None,
             as_of_tx_time: None,
-            history: true,
+            history: filter.history,
         }
     } else {
         filter.clone()
@@ -287,25 +287,79 @@ fn collect_from_parquet_file(
 
     for batch_res in reader {
         let batch = batch_res?;
-        collect_from_batch(&batch, source, filter, out)?;
+        collect_from_batch(&batch, retain_for_legacy_lookahead, filter, out)?;
     }
 
     Ok(())
 }
 
-#[inline]
-fn within_tx_cutoffs(t: TxId, tx_time: TimestampMicros, filter: &ScanFilter) -> bool {
-    if let Some(max_t) = filter.as_of_tx
-        && t > max_t
-    {
-        return false;
+fn collect_from_parquet_file(
+    path: &Path,
+    source: Source,
+    filter: &ScanFilter,
+    exact_out: &mut Vec<DatomRow>,
+    legacy_compacted_out: &mut Vec<DatomRow>,
+) -> Result<()> {
+    if source == Source::Volatile {
+        return scan_single_parquet_file(path, false, filter, exact_out);
     }
-    if let Some(max_tx_time) = filter.as_of_tx_time
-        && tx_time > max_tx_time
-    {
-        return false;
+
+    let file = File::open(path)?;
+    let mut builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let has_sidecar = has_retraction_sidecar_format(builder.metadata());
+    let is_legacy_compacted = !has_sidecar;
+    let retain_for_legacy_lookahead = is_legacy_compacted
+        && (filter.history || filter.as_of_tx.is_some() || filter.as_of_tx_time.is_some());
+
+    let rg_filter = if retain_for_legacy_lookahead {
+        ScanFilter {
+            entity_id: filter.entity_id,
+            entity_range: filter.entity_range,
+            attr_id: filter.attr_id,
+            valid_at: if filter.history {
+                None
+            } else {
+                filter.valid_at
+            },
+            as_of_tx: None,
+            as_of_tx_time: None,
+            history: filter.history,
+        }
+    } else {
+        filter.clone()
+    };
+
+    let row_groups = select_row_groups(&mut builder, &rg_filter)?;
+    if !row_groups.is_empty() {
+        let reader = builder
+            .with_row_groups(row_groups)
+            .with_batch_size(SCAN_BATCH_SIZE)
+            .build()?;
+
+        for batch_res in reader {
+            let batch = batch_res?;
+            if is_legacy_compacted {
+                collect_from_batch(
+                    &batch,
+                    retain_for_legacy_lookahead,
+                    filter,
+                    legacy_compacted_out,
+                )?;
+            } else {
+                collect_from_batch(&batch, false, filter, exact_out)?;
+            }
+        }
     }
-    true
+
+    // Companion retraction sidecar benefits from full ZoneMap + BloomFilter pruning.
+    if has_sidecar
+        && let Some(sidecar_path) = retraction_sidecar_path(path)
+        && sidecar_path.exists()
+    {
+        scan_single_parquet_file(&sidecar_path, false, filter, exact_out)?;
+    }
+
+    Ok(())
 }
 
 pub fn scan_temporal(
@@ -322,69 +376,83 @@ pub fn scan_temporal(
     }
 
     // 1. Collect Filtered Candidate Rows
-    let mut compacted_rows = Vec::new();
+    let mut exact_rows = Vec::new();
+    let mut legacy_compacted_rows = Vec::new();
+
     for path in compacted_files {
-        collect_from_parquet_file(path, Source::Compacted, filter, &mut compacted_rows)?;
+        collect_from_parquet_file(
+            path,
+            Source::Compacted,
+            filter,
+            &mut exact_rows,
+            &mut legacy_compacted_rows,
+        )?;
     }
 
-    let mut volatile_rows = Vec::new();
     for path in volatile_files {
-        collect_from_parquet_file(path, Source::Volatile, filter, &mut volatile_rows)?;
+        collect_from_parquet_file(
+            path,
+            Source::Volatile,
+            filter,
+            &mut exact_rows,
+            &mut legacy_compacted_rows,
+        )?;
     }
     for (_batch_id, batch) in ram_batches {
-        collect_from_batch(batch, Source::Volatile, filter, &mut volatile_rows)?;
+        collect_from_batch(batch, false, filter, &mut exact_rows)?;
     }
 
     // 2. Mode A — `filter.history == true` (5-Tuple Audit Mode)
     if filter.history {
-        let mut out = Vec::with_capacity(compacted_rows.len() + volatile_rows.len());
+        let mut out = Vec::with_capacity(exact_rows.len() + legacy_compacted_rows.len());
 
-        let mut compacted_groups: AHashMap<TimelineKey, Vec<DatomRow>> = AHashMap::new();
-        for row in compacted_rows {
-            let key = TimelineKey::from_row(&row, many_attr_ids);
-            compacted_groups.entry(key).or_default().push(row);
-        }
+        if !legacy_compacted_rows.is_empty() {
+            let mut compacted_groups: AHashMap<TimelineKey, Vec<DatomRow>> = AHashMap::new();
+            for row in legacy_compacted_rows {
+                let key = TimelineKey::from_row(&row, many_attr_ids);
+                compacted_groups.entry(key).or_default().push(row);
+            }
 
-        for (_key, mut group) in compacted_groups {
-            group.sort_unstable_by(|lhs, rhs| {
-                (lhs.valid_from, lhs.t, lhs.op, &lhs.v).cmp(&(
-                    rhs.valid_from,
-                    rhs.t,
-                    rhs.op,
-                    &rhs.v,
-                ))
-            });
+            for (_key, mut group) in compacted_groups {
+                sort_timeline_events(&mut group);
 
-            for (i, row) in group.iter().enumerate() {
-                if !row.op {
-                    continue;
-                }
-                if within_tx_cutoffs(row.t, row.tx_time, filter) {
-                    out.push(row.clone());
-                }
+                for (i, row) in group.iter().enumerate() {
+                    if !row.op {
+                        continue;
+                    }
+                    if within_tx_cutoffs(row.t, row.tx_time, filter) {
+                        out.push(row.clone());
+                    }
 
-                if row.valid_to < i64::MAX {
-                    let next = group.get(i + 1);
-                    let t_retract = next.map(|n| n.t).unwrap_or(row.t);
-                    let tx_time_retract = next.map(|n| n.tx_time).unwrap_or(row.tx_time);
+                    if row.valid_to < i64::MAX {
+                        let closed_by_next =
+                            group.get(i + 1).filter(|n| n.valid_from == row.valid_to);
+                        let retroactive_abutment = closed_by_next.is_some_and(|n| n.t < row.t);
 
-                    if within_tx_cutoffs(t_retract, tx_time_retract, filter) {
-                        out.push(DatomRow {
-                            e: row.e,
-                            a: row.a,
-                            v: row.v.clone(),
-                            t: t_retract,
-                            tx_time: tx_time_retract,
-                            op: false,
-                            valid_from: row.valid_to,
-                            valid_to: row.valid_to,
-                        });
+                        if !retroactive_abutment {
+                            let t_retract = closed_by_next.map(|n| n.t).unwrap_or(row.t);
+                            let tx_time_retract =
+                                closed_by_next.map(|n| n.tx_time).unwrap_or(row.tx_time);
+
+                            if within_tx_cutoffs(t_retract, tx_time_retract, filter) {
+                                out.push(DatomRow {
+                                    e: row.e,
+                                    a: row.a,
+                                    v: row.v.clone(),
+                                    t: t_retract,
+                                    tx_time: tx_time_retract,
+                                    op: false,
+                                    valid_from: row.valid_to,
+                                    valid_to: row.valid_to,
+                                });
+                            }
+                        }
                     }
                 }
             }
         }
 
-        out.extend(volatile_rows);
+        out.extend(exact_rows);
 
         out.sort_unstable_by(|lhs, rhs| {
             (lhs.e, lhs.a, lhs.t, lhs.op, lhs.valid_from, &lhs.v).cmp(&(
@@ -396,62 +464,76 @@ pub fn scan_temporal(
                 &rhs.v,
             ))
         });
+        out.dedup_by(|dup, kept| {
+            kept.e == dup.e
+                && kept.a == dup.a
+                && kept.v == dup.v
+                && kept.t == dup.t
+                && kept.op == dup.op
+                && kept.valid_from == dup.valid_from
+        });
 
         return Ok(out);
     }
 
     // 3. Mode B — `!filter.history` (Current or Point-in-Time Snapshot Mode)
     let vt = filter.valid_at.unwrap_or(i64::MAX);
+    let mut merged_groups: AHashMap<TimelineKey, Vec<DatomRow>> = AHashMap::new();
 
-    let mut volatile_mask_one: AHashSet<(EntityId, AttributeId)> = AHashSet::new();
-    let mut volatile_mask_many: AHashSet<(EntityId, AttributeId, Value)> = AHashSet::new();
-    let mut volatile_groups: AHashMap<TimelineKey, Vec<DatomRow>> = AHashMap::new();
+    if !legacy_compacted_rows.is_empty() {
+        let mut compacted_groups: AHashMap<TimelineKey, Vec<DatomRow>> = AHashMap::new();
+        for row in legacy_compacted_rows {
+            let key = TimelineKey::from_row(&row, many_attr_ids);
+            compacted_groups.entry(key).or_default().push(row);
+        }
 
-    for row in volatile_rows {
-        if many_attr_ids.contains(&row.a) {
-            volatile_mask_many.insert((row.e, row.a, row.v.clone()));
-            volatile_groups
-                .entry(TimelineKey::Many(row.e, row.a, row.v.clone()))
-                .or_default()
-                .push(row);
-        } else {
-            volatile_mask_one.insert((row.e, row.a));
-            volatile_groups
-                .entry(TimelineKey::One(row.e, row.a))
-                .or_default()
-                .push(row);
+        for (key, mut group) in compacted_groups {
+            sort_timeline_events(&mut group);
+
+            let entry = merged_groups.entry(key).or_default();
+            for (i, row) in group.iter().enumerate() {
+                if !row.op {
+                    continue;
+                }
+                if row.valid_from <= vt && within_tx_cutoffs(row.t, row.tx_time, filter) {
+                    entry.push(row.clone());
+                }
+
+                if row.valid_to < i64::MAX && row.valid_to <= vt {
+                    let closed_by_next = group.get(i + 1).filter(|n| n.valid_from == row.valid_to);
+                    let retroactive_abutment = closed_by_next.is_some_and(|n| n.t < row.t);
+                    if !retroactive_abutment {
+                        let t_retract = closed_by_next.map(|n| n.t).unwrap_or(row.t);
+                        let tx_time_retract =
+                            closed_by_next.map(|n| n.tx_time).unwrap_or(row.tx_time);
+                        if within_tx_cutoffs(t_retract, tx_time_retract, filter) {
+                            entry.push(DatomRow {
+                                e: row.e,
+                                a: row.a,
+                                v: row.v.clone(),
+                                t: t_retract,
+                                tx_time: tx_time_retract,
+                                op: false,
+                                valid_from: row.valid_to,
+                                valid_to: row.valid_to,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for row in exact_rows {
+        if row.valid_from <= vt && within_tx_cutoffs(row.t, row.tx_time, filter) {
+            let key = TimelineKey::from_row(&row, many_attr_ids);
+            merged_groups.entry(key).or_default().push(row);
         }
     }
 
     let mut out = Vec::new();
-
-    // Surviving Compacted
-    for row in compacted_rows {
-        let shadowed = if many_attr_ids.contains(&row.a) {
-            volatile_mask_many.contains(&(row.e, row.a, row.v.clone()))
-        } else {
-            volatile_mask_one.contains(&(row.e, row.a))
-        };
-        if shadowed {
-            continue;
-        }
-
-        let visible = if filter.valid_at.is_some() {
-            row.op && row.valid_from <= vt && vt < row.valid_to
-        } else {
-            row.op && row.valid_to == i64::MAX
-        };
-
-        if visible {
-            out.push(row);
-        }
-    }
-
-    // Active Volatile
-    for (_key, mut group) in volatile_groups {
-        group.sort_unstable_by(|lhs, rhs| {
-            (lhs.valid_from, lhs.t, lhs.op, &lhs.v).cmp(&(rhs.valid_from, rhs.t, rhs.op, &rhs.v))
-        });
+    for (_key, mut group) in merged_groups {
+        sort_timeline_events(&mut group);
         group.dedup_by(|dup, kept| {
             kept.e == dup.e
                 && kept.a == dup.a
@@ -461,24 +543,18 @@ pub fn scan_temporal(
                 && kept.valid_from == dup.valid_from
         });
 
-        for (i, row) in group.iter().enumerate() {
-            if !row.op {
-                continue;
+        if let Some(last) = group.last()
+            && last.op
+        {
+            let mut resolved = last.clone();
+            if filter.valid_at.is_none()
+                || filter.as_of_tx.is_some()
+                || filter.as_of_tx_time.is_some()
+                || resolved.valid_to <= vt
+            {
+                resolved.valid_to = i64::MAX;
             }
-            let next_from = group.get(i + 1).map(|next| next.valid_from);
-            let effective_to = next_from.unwrap_or(row.valid_to);
-
-            let visible = if filter.valid_at.is_some() {
-                row.valid_from <= vt && vt < effective_to
-            } else {
-                next_from.is_none() && row.valid_to == i64::MAX
-            };
-
-            if visible {
-                let mut resolved = row.clone();
-                resolved.valid_to = effective_to;
-                out.push(resolved);
-            }
+            out.push(resolved);
         }
     }
 
@@ -494,6 +570,21 @@ pub fn scan_temporal(
     });
 
     Ok(out)
+}
+
+#[inline]
+fn within_tx_cutoffs(t: TxId, tx_time: TimestampMicros, filter: &ScanFilter) -> bool {
+    if let Some(max_t) = filter.as_of_tx
+        && t > max_t
+    {
+        return false;
+    }
+    if let Some(max_tx_time) = filter.as_of_tx_time
+        && tx_time > max_tx_time
+    {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]

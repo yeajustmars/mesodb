@@ -3023,6 +3023,7 @@ mod tests {
             bitmap_index: Arc::new(bmp.snapshot()),
             ram_overlay: Arc::new(RamOverlay::new()),
             dirty_entities: Arc::new(AHashMap::new()),
+            persisted_now_vt: Arc::default(),
         };
 
         TestFixture { _dir: dir, view }

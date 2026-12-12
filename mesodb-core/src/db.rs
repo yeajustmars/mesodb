@@ -27,7 +27,7 @@ use crate::{
         COL_V_INT, COL_V_KW, COL_V_REF, COL_V_STR, COL_V_TIME, COL_V_UUID, COL_VALID_FROM,
         MemTable,
     },
-    overlay::RamOverlay,
+    overlay::{NowVtTracker, RamOverlay},
     page::encode_value_sort_key,
     parser,
     planner::QueryPlanner,
@@ -83,6 +83,7 @@ impl MesoDb {
         let mut volatile = Vec::new();
         let mut max_tx_id = 0u64;
 
+        let mut orphan_retracts = Vec::new();
         if let Ok(entries) = std::fs::read_dir(pq_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -107,7 +108,18 @@ impl MesoDb {
                         max_tx_id = max_tx_id.max(tx_id);
                     }
                     volatile.push(path);
+                } else if let Some(stem) = name
+                    .strip_prefix("retract-")
+                    .and_then(|s| s.strip_suffix(".parquet"))
+                {
+                    orphan_retracts.push((stem.to_string(), path));
                 }
+            }
+        }
+
+        for (stem, path) in orphan_retracts {
+            if !pq_dir.join(format!("compacted-{stem}.parquet")).exists() {
+                let _ = std::fs::remove_file(path);
             }
         }
 
@@ -140,11 +152,192 @@ impl MesoDb {
             .map_or(0, |d| d.as_micros() as i64)
     }
 
+    fn persist_now_vt(data_dir: &Path, tracker: &NowVtTracker) -> Result<()> {
+        let final_path = data_dir.join("now_vt.idx");
+        let tmp_path = data_dir.join("now_vt.idx.tmp");
+
+        let cap = 24 + tracker.one.len() * 20 + tracker.many.len() * 36;
+        let mut buf = Vec::with_capacity(cap);
+        buf.extend_from_slice(b"MNVT0001");
+        buf.extend_from_slice(&(tracker.one.len() as u64).to_le_bytes());
+        for (&(e, a), &vt) in &tracker.one {
+            buf.extend_from_slice(&e.to_le_bytes());
+            buf.extend_from_slice(&a.to_le_bytes());
+            buf.extend_from_slice(&vt.to_le_bytes());
+        }
+        buf.extend_from_slice(&(tracker.many.len() as u64).to_le_bytes());
+        for (&(e, a, h), &vt) in &tracker.many {
+            buf.extend_from_slice(&e.to_le_bytes());
+            buf.extend_from_slice(&a.to_le_bytes());
+            buf.extend_from_slice(&h.to_le_bytes());
+            buf.extend_from_slice(&vt.to_le_bytes());
+        }
+
+        let mut file = std::fs::File::create(&tmp_path)?;
+        std::io::Write::write_all(&mut file, &buf)?;
+        file.sync_all()?;
+        std::fs::rename(tmp_path, final_path)?;
+        Ok(())
+    }
+
+    fn decode_now_vt_bytes(bytes: &[u8]) -> Option<NowVtTracker> {
+        if bytes.len() < 24 || &bytes[0..8] != b"MNVT0001" {
+            return None;
+        }
+        let one_len = u64::from_le_bytes(bytes[8..16].try_into().ok()?) as usize;
+        let one_bytes = one_len.checked_mul(20)?;
+        let many_len_offset = 16usize.checked_add(one_bytes)?;
+        let many_start = many_len_offset.checked_add(8)?;
+        if bytes.len() < many_start {
+            return None;
+        }
+        let many_len =
+            u64::from_le_bytes(bytes[many_len_offset..many_start].try_into().ok()?) as usize;
+        let many_bytes = many_len.checked_mul(36)?;
+        let total_expected = many_start.checked_add(many_bytes)?;
+        if bytes.len() != total_expected {
+            return None;
+        }
+
+        let mut one = AHashMap::new();
+        one.reserve(one_len);
+        let mut pos = 16;
+        for _ in 0..one_len {
+            let e = u64::from_le_bytes(bytes[pos..pos + 8].try_into().ok()?);
+            let a = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().ok()?);
+            let vt = i64::from_le_bytes(bytes[pos + 12..pos + 20].try_into().ok()?);
+            one.insert((e, a), vt);
+            pos += 20;
+        }
+
+        let mut many = AHashMap::new();
+        many.reserve(many_len);
+        pos = many_start;
+        for _ in 0..many_len {
+            let e = u64::from_le_bytes(bytes[pos..pos + 8].try_into().ok()?);
+            let a = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().ok()?);
+            let h = u128::from_le_bytes(bytes[pos + 12..pos + 28].try_into().ok()?);
+            let vt = i64::from_le_bytes(bytes[pos + 28..pos + 36].try_into().ok()?);
+            many.insert((e, a, h), vt);
+            pos += 36;
+        }
+
+        Some(NowVtTracker { one, many })
+    }
+
+    fn load_or_hydrate_now_vt(
+        data_dir: &Path,
+        compacted_files: &[PathBuf],
+        volatile_files: &[PathBuf],
+        schema: &SchemaMap,
+        eavt_snap: &EavtSnapshot,
+    ) -> Result<NowVtTracker> {
+        let _ = std::fs::remove_file(data_dir.join("now_vt.idx.tmp"));
+        if let Ok(bytes) = std::fs::read(data_dir.join("now_vt.idx"))
+            && let Some(tracker) = Self::decode_now_vt_bytes(&bytes)
+        {
+            return Ok(tracker);
+        }
+
+        let mut tracker = NowVtTracker::default();
+
+        for path in compacted_files {
+            let file = std::fs::File::open(path)?;
+            let reader =
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?
+                    .build()?;
+            for batch_res in reader {
+                let batch = batch_res?;
+                for row in crate::storage::decode_batch_rows(&batch)? {
+                    let is_many = schema
+                        .get_by_id(row.a)
+                        .is_some_and(|attr| attr.cardinality == Cardinality::Many);
+                    if row.valid_from <= row.tx_time {
+                        if is_many {
+                            let key = (row.e, row.a, hash_value(&row.v));
+                            tracker
+                                .many
+                                .entry(key)
+                                .and_modify(|cur| *cur = (*cur).max(row.valid_from))
+                                .or_insert(row.valid_from);
+                        } else {
+                            let key = (row.e, row.a);
+                            tracker
+                                .one
+                                .entry(key)
+                                .and_modify(|cur| *cur = (*cur).max(row.valid_from))
+                                .or_insert(row.valid_from);
+                        }
+                    }
+                    if row.valid_to < i64::MAX {
+                        if is_many {
+                            let still_live = eavt_snap
+                                .get_many(row.e, row.a)?
+                                .iter()
+                                .any(|dv| dv == &row.v);
+                            if !still_live {
+                                let key = (row.e, row.a, hash_value(&row.v));
+                                tracker
+                                    .many
+                                    .entry(key)
+                                    .and_modify(|cur| *cur = (*cur).max(row.valid_to))
+                                    .or_insert(row.valid_to);
+                            }
+                        } else if eavt_snap.get_one(row.e, row.a)?.as_ref() != Some(&row.v) {
+                            let key = (row.e, row.a);
+                            tracker
+                                .one
+                                .entry(key)
+                                .and_modify(|cur| *cur = (*cur).max(row.valid_to))
+                                .or_insert(row.valid_to);
+                        }
+                    }
+                }
+            }
+        }
+
+        for path in volatile_files {
+            let file = std::fs::File::open(path)?;
+            let reader =
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?
+                    .build()?;
+            for batch_res in reader {
+                let batch = batch_res?;
+                for row in crate::storage::decode_batch_rows(&batch)? {
+                    if row.valid_from > row.tx_time {
+                        continue;
+                    }
+                    let is_many = schema
+                        .get_by_id(row.a)
+                        .is_some_and(|attr| attr.cardinality == Cardinality::Many);
+                    if is_many {
+                        let key = (row.e, row.a, hash_value(&row.v));
+                        tracker
+                            .many
+                            .entry(key)
+                            .and_modify(|cur| *cur = (*cur).max(row.valid_from))
+                            .or_insert(row.valid_from);
+                    } else {
+                        let key = (row.e, row.a);
+                        tracker
+                            .one
+                            .entry(key)
+                            .and_modify(|cur| *cur = (*cur).max(row.valid_from))
+                            .or_insert(row.valid_from);
+                    }
+                }
+            }
+        }
+
+        Ok(tracker)
+    }
+
     fn rebuild_ram_overlay(
         ram_batches: &[(u64, RecordBatch)],
         schema: &SchemaMap,
+        base_vt: &NowVtTracker,
     ) -> Result<RamOverlay> {
-        let mut overlay = RamOverlay::new();
+        let mut overlay = RamOverlay::with_base_vt(base_vt);
         for (_, batch) in ram_batches {
             if batch.num_rows() > 0 {
                 let watermark = Self::batch_tx_watermark(batch);
@@ -204,17 +397,28 @@ impl MesoDb {
         let vaet_snap = Arc::new(vaet_index.snapshot());
         let bitmap_snap = Arc::new(bitmap_store.snapshot());
 
-        let (transactor, recovered_batch) = Transactor::new_with_persisted_tx(
+        let (mut transactor, recovered_batch) = Transactor::new_with_persisted_parquet(
             path,
             schema,
             config.clone(),
             max_persisted_tx_id,
             Some(eavt_snap.clone()),
             Some(avet_snap.clone()),
+            &initial_compacted,
+            &initial_volatile,
         )?;
 
         let recovered_schema = transactor.schema.clone();
         let recovered_timeline = transactor.timeline.clone();
+
+        let initial_now_vt = Arc::new(Self::load_or_hydrate_now_vt(
+            &data_dir,
+            &initial_compacted,
+            &initial_volatile,
+            &recovered_schema,
+            &eavt_snap,
+        )?);
+        transactor.persisted_now_vt = Some(initial_now_vt.clone());
 
         let mut initial_ram = Vec::new();
         let empty_batch = MemTable::new(0).finish()?;
@@ -232,7 +436,8 @@ impl MesoDb {
             });
         }
 
-        let initial_overlay = Self::rebuild_ram_overlay(&initial_ram, &recovered_schema)?;
+        let initial_overlay =
+            Self::rebuild_ram_overlay(&initial_ram, &recovered_schema, &initial_now_vt)?;
         let initial_dirty = Self::rebuild_dirty_entities(&initial_ram);
         let transactor = Arc::new(Mutex::new(transactor));
 
@@ -250,6 +455,7 @@ impl MesoDb {
             bitmap_index: bitmap_snap,
             ram_overlay: Arc::new(initial_overlay),
             dirty_entities: Arc::new(initial_dirty),
+            persisted_now_vt: initial_now_vt.clone(),
         })));
 
         let channel_cap = config.compactor.backpressure_threshold.max(1);
@@ -265,6 +471,7 @@ impl MesoDb {
         Self::spawn_background_worker(
             data_dir,
             max_persisted_tx_id,
+            initial_now_vt,
             flush_rx,
             transactor.clone(),
             world_view.clone(),
@@ -298,6 +505,7 @@ impl MesoDb {
     fn spawn_background_worker(
         data_dir: PathBuf,
         initial_flushed_tx_id: u64,
+        initial_now_vt: Arc<NowVtTracker>,
         mut flush_rx: mpsc::Receiver<WorkerCommand>,
         transactor: Arc<Mutex<Transactor>>,
         world_view: Arc<RwLock<Arc<WorldView>>>,
@@ -309,18 +517,19 @@ impl MesoDb {
         mut bitmap_store: BitmapStore,
     ) {
         tokio::spawn(async move {
-            let compactor = BackgroundCompactor::new(data_dir);
+            let compactor = BackgroundCompactor::new(data_dir.clone());
             let mut last_flushed_tx_id = initial_flushed_tx_id;
             let mut retired_files: RetiredManifestBatch = Vec::new();
-            let mut now_watermarks_one: AHashMap<(EntityId, AttributeId), i64> = AHashMap::new();
-            let mut now_watermarks_many: AHashMap<(EntityId, AttributeId, u128), i64> =
-                AHashMap::new();
+            let mut persisted_now_vt = initial_now_vt;
 
             let reap_retired = |retired: &mut RetiredManifestBatch| {
                 retired.retain(|(old_manifest, files)| {
                     if Arc::strong_count(old_manifest) == 1 {
                         for path in files {
                             let _ = std::fs::remove_file(path);
+                            if let Some(sidecar) = crate::storage::retraction_sidecar_path(path) {
+                                let _ = std::fs::remove_file(sidecar);
+                            }
                         }
                         false
                     } else {
@@ -413,6 +622,8 @@ impl MesoDb {
                         };
 
                         let schema_snap = world_view.read().schema.clone();
+                        let mut next_now_vt = (*persisted_now_vt).clone();
+                        let mut flushed_snaps = None;
                         let step_res: Result<()> = (|| {
                             Self::update_indexes_from_batch(
                                 &mut eavt_index,
@@ -420,18 +631,19 @@ impl MesoDb {
                                 &mut avet_index,
                                 &mut vaet_index,
                                 &mut bitmap_store,
-                                &mut now_watermarks_one,
-                                &mut now_watermarks_many,
+                                &mut next_now_vt.one,
+                                &mut next_now_vt.many,
                                 &schema_snap,
                                 &batch,
                             )?;
 
-                            // 1. Persist all Tier-1 quartet indexes + BitmapStore before Parquet
+                            // 1. Persist all Tier-1 quartet indexes + BitmapStore + NowVtTracker before Parquet
                             eavt_index.flush()?;
                             aevt_index.flush()?;
                             avet_index.flush()?;
                             vaet_index.flush()?;
                             bitmap_store.flush()?;
+                            Self::persist_now_vt(&data_dir, &next_now_vt)?;
 
                             // 2. Atomically write Parquet part file
                             let file_path = compactor.flush_to_parquet(batch, max_tx_id)?;
@@ -441,6 +653,7 @@ impl MesoDb {
                             let new_avet_snap = Arc::new(avet_index.snapshot());
                             let new_vaet_snap = Arc::new(vaet_index.snapshot());
                             let new_bitmap_snap = Arc::new(bitmap_store.snapshot());
+                            let new_now_vt = Arc::new(next_now_vt);
 
                             // 3. Atomically swap RAM batches, RamOverlay, Parquet manifest, and snapshots
                             {
@@ -450,8 +663,11 @@ impl MesoDb {
 
                                 ram_vec_mut.retain(|(id, _)| !evict_tx_ids.contains(id));
 
-                                let next_overlay =
-                                    Self::rebuild_ram_overlay(ram_vec_mut, &world_view_mut.schema)?;
+                                let next_overlay = Self::rebuild_ram_overlay(
+                                    ram_vec_mut,
+                                    &world_view_mut.schema,
+                                    &new_now_vt,
+                                )?;
                                 let remaining_dirty = Self::rebuild_dirty_entities(ram_vec_mut);
 
                                 let vol_mut = Arc::make_mut(&mut world_view_mut.volatile_files);
@@ -459,27 +675,36 @@ impl MesoDb {
 
                                 world_view_mut.ram_overlay = Arc::new(next_overlay);
                                 world_view_mut.dirty_entities = Arc::new(remaining_dirty);
+                                world_view_mut.persisted_now_vt = new_now_vt.clone();
 
-                                world_view_mut.eavt_index = new_eavt_snap;
+                                world_view_mut.eavt_index = new_eavt_snap.clone();
                                 world_view_mut.aevt_index = new_aevt_snap;
-                                world_view_mut.avet_index = new_avet_snap;
+                                world_view_mut.avet_index = new_avet_snap.clone();
                                 world_view_mut.vaet_index = new_vaet_snap;
                                 world_view_mut.bitmap_index = new_bitmap_snap;
                             }
 
+                            flushed_snaps = Some((new_eavt_snap, new_avet_snap, new_now_vt));
                             Ok(())
                         })();
 
                         if step_res.is_ok() {
                             last_flushed_tx_id = last_flushed_tx_id.max(max_tx_id);
 
-                            // 4. Prune WAL entries already persisted to Parquet + indexes
-                            let mut tx_guard = transactor.lock().await;
-                            if let Err(e) = tx_guard.wal.checkpoint(max_tx_id) {
-                                eprintln!(
-                                    "Warning: WAL checkpoint failed at Tx {}: {:?}",
-                                    max_tx_id, e
-                                );
+                            if let Some((eavt_s, avet_s, now_vt_s)) = flushed_snaps {
+                                persisted_now_vt = now_vt_s.clone();
+
+                                // 4. Refresh Transactor persisted snapshots/watermarks & checkpoint WAL
+                                let mut tx_guard = transactor.lock().await;
+                                tx_guard.persisted_eavt = Some(eavt_s);
+                                tx_guard.persisted_avet = Some(avet_s);
+                                tx_guard.persisted_now_vt = Some(now_vt_s);
+                                if let Err(e) = tx_guard.wal.checkpoint(max_tx_id) {
+                                    eprintln!(
+                                        "Warning: WAL checkpoint failed at Tx {}: {:?}",
+                                        max_tx_id, e
+                                    );
+                                }
                             }
                         } else if let Err(ref e) = step_res {
                             eprintln!(
@@ -804,8 +1029,11 @@ impl MesoDb {
                     let ram_vec_mut = Arc::make_mut(&mut world_view_mut.ram_batches);
                     ram_vec_mut.push((report.tx_id, batch_clone.clone()));
 
-                    let next_overlay =
-                        Self::rebuild_ram_overlay(ram_vec_mut, &world_view_mut.schema)?;
+                    let next_overlay = Self::rebuild_ram_overlay(
+                        ram_vec_mut,
+                        &world_view_mut.schema,
+                        &world_view_mut.persisted_now_vt,
+                    )?;
                     world_view_mut.ram_overlay = Arc::new(next_overlay);
                     world_view_mut.dirty_entities =
                         Arc::new(Self::rebuild_dirty_entities(ram_vec_mut));
@@ -1108,6 +1336,7 @@ pub struct WorldView {
     pub bitmap_index: Arc<BitmapSnapshot>,
     pub ram_overlay: Arc<RamOverlay>,
     pub dirty_entities: Arc<AHashMap<AttributeId, AHashSet<EntityId>>>,
+    pub persisted_now_vt: Arc<NowVtTracker>,
 }
 
 impl WorldView {
@@ -2074,5 +2303,499 @@ mod tests {
         }
 
         db.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_retroactive_write_after_compact_does_not_shadow_now() {
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("wal");
+        let db = MesoDb::open(&wal_path, test_schema(), Config::default()).unwrap();
+        let a_name = db.world_view().schema.get_id(":user/name").unwrap();
+
+        // 1. Assert "b" at tx_time = 1100 (valid_from = 1100)
+        db.transact_at(
+            vec![Fact {
+                e: 6,
+                ident: ":user/name".into(),
+                v: Value::String("b".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            }],
+            1_100,
+        )
+        .await
+        .unwrap();
+
+        // 2. Compact (flushes to Tier-1 B+Trees and evicts RAM batch)
+        db.compact().await.unwrap();
+
+        // 3. Retroactive assert "a" at valid_from = 100 (tx_time = 1900)
+        db.transact_at(
+            vec![Fact {
+                e: 6,
+                ident: ":user/name".into(),
+                v: Value::String("a".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(100),
+            }],
+            1_900,
+        )
+        .await
+        .unwrap();
+
+        // Now fast-path and Datalog query must still see "b"
+        assert_eq!(
+            db.world_view().now_get_one(6, a_name).unwrap(),
+            Some(Value::String("b".into()))
+        );
+        let now_rows = db
+            .query_native("[:find ?v :where [6 :user/name ?v]]")
+            .await
+            .unwrap();
+        assert_eq!(now_rows.len(), 1);
+        assert_eq!(now_rows[0].get("v"), Some(&Value::String("b".into())));
+
+        // Point-in-time at 100 sees "a"; at 1100 sees "b"
+        let at_100 = db
+            .query_native_with_options(
+                "[:find ?v :where [6 :user/name ?v]]",
+                QueryOptions {
+                    as_of: Some(100),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(at_100.len(), 1);
+        assert_eq!(at_100[0].get("v"), Some(&Value::String("a".into())));
+
+        let at_1100 = db
+            .query_native_with_options(
+                "[:find ?v :where [6 :user/name ?v]]",
+                QueryOptions {
+                    as_of: Some(1_100),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(at_1100.len(), 1);
+        assert_eq!(at_1100[0].get("v"), Some(&Value::String("b".into())));
+
+        // Flushing the retroactive write must also preserve "b" on disk
+        db.flush().await.unwrap();
+        assert_eq!(
+            db.world_view().now_get_one(6, a_name).unwrap(),
+            Some(Value::String("b".into()))
+        );
+
+        db.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_now_vt_persists_across_reopen_one_and_many() {
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("wal");
+
+        {
+            let db = MesoDb::open(&wal_path, test_schema(), Config::default()).unwrap();
+            db.transact_at(
+                vec![
+                    Fact {
+                        e: 1,
+                        ident: ":user/name".into(),
+                        v: Value::String("current".into()),
+                        op: true,
+                        cas_old_v: None,
+                        valid_time: None,
+                    },
+                    Fact {
+                        e: 1,
+                        ident: ":user/tag".into(),
+                        v: Value::String("keep".into()),
+                        op: true,
+                        cas_old_v: None,
+                        valid_time: None,
+                    },
+                    Fact {
+                        e: 1,
+                        ident: ":user/tag".into(),
+                        v: Value::String("removed".into()),
+                        op: true,
+                        cas_old_v: None,
+                        valid_time: None,
+                    },
+                ],
+                1_100,
+            )
+            .await
+            .unwrap();
+            db.transact_at(
+                vec![Fact {
+                    e: 1,
+                    ident: ":user/tag".into(),
+                    v: Value::String("removed".into()),
+                    op: false,
+                    cas_old_v: None,
+                    valid_time: None,
+                }],
+                1_200,
+            )
+            .await
+            .unwrap();
+            db.flush().await.unwrap();
+            db.shutdown().await.unwrap();
+        }
+
+        assert!(dir.path().join("now_vt.idx").exists());
+
+        let db = MesoDb::open(&wal_path, test_schema(), Config::default()).unwrap();
+        let a_name = db.world_view().schema.get_id(":user/name").unwrap();
+        let a_tag = db.world_view().schema.get_id(":user/tag").unwrap();
+
+        // Retroactive writes at valid_from = 100 after reopen must not shadow Now
+        db.transact_at(
+            vec![
+                Fact {
+                    e: 1,
+                    ident: ":user/name".into(),
+                    v: Value::String("stale".into()),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: Some(100),
+                },
+                Fact {
+                    e: 1,
+                    ident: ":user/tag".into(),
+                    v: Value::String("keep".into()),
+                    op: false,
+                    cas_old_v: None,
+                    valid_time: Some(100),
+                },
+                Fact {
+                    e: 1,
+                    ident: ":user/tag".into(),
+                    v: Value::String("removed".into()),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: Some(100),
+                },
+            ],
+            1_900,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            db.world_view().now_get_one(1, a_name).unwrap(),
+            Some(Value::String("current".into()))
+        );
+        assert_eq!(
+            db.world_view().now_get_many(1, a_tag).unwrap(),
+            vec![Value::String("keep".into())]
+        );
+
+        // Flush after reopen must also keep Tier-1 B+Trees intact
+        db.flush().await.unwrap();
+        assert_eq!(
+            db.world_view().now_get_one(1, a_name).unwrap(),
+            Some(Value::String("current".into()))
+        );
+        assert_eq!(
+            db.world_view().now_get_many(1, a_tag).unwrap(),
+            vec![Value::String("keep".into())]
+        );
+
+        db.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_now_vt_rehydrates_when_index_file_missing_or_corrupt() {
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("wal");
+
+        {
+            let db = MesoDb::open(&wal_path, test_schema(), Config::default()).unwrap();
+            db.transact_at(
+                vec![
+                    Fact {
+                        e: 2,
+                        ident: ":user/name".into(),
+                        v: Value::String("v1".into()),
+                        op: true,
+                        cas_old_v: None,
+                        valid_time: None,
+                    },
+                    Fact {
+                        e: 2,
+                        ident: ":user/tag".into(),
+                        v: Value::String("t1".into()),
+                        op: true,
+                        cas_old_v: None,
+                        valid_time: None,
+                    },
+                ],
+                1_000,
+            )
+            .await
+            .unwrap();
+            db.flush().await.unwrap();
+
+            db.transact_at(
+                vec![
+                    Fact {
+                        e: 2,
+                        ident: ":user/name".into(),
+                        v: Value::String("v2".into()),
+                        op: true,
+                        cas_old_v: None,
+                        valid_time: None,
+                    },
+                    Fact {
+                        e: 2,
+                        ident: ":user/tag".into(),
+                        v: Value::String("t1".into()),
+                        op: false,
+                        cas_old_v: None,
+                        valid_time: None,
+                    },
+                ],
+                1_200,
+            )
+            .await
+            .unwrap();
+            db.compact().await.unwrap();
+
+            db.transact_at(
+                vec![Fact {
+                    e: 2,
+                    ident: ":user/age".into(),
+                    v: Value::Int64(99),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: None,
+                }],
+                1_400,
+            )
+            .await
+            .unwrap();
+            db.flush().await.unwrap();
+            db.shutdown().await.unwrap();
+        }
+
+        // Case 1: missing now_vt.idx -> hydrate from compacted + volatile Parquet files
+        std::fs::remove_file(dir.path().join("now_vt.idx")).unwrap();
+        {
+            let db = MesoDb::open(&wal_path, test_schema(), Config::default()).unwrap();
+            let view = db.world_view();
+            let a_name = view.schema.get_id(":user/name").unwrap();
+            let a_tag = view.schema.get_id(":user/tag").unwrap();
+            let a_age = view.schema.get_id(":user/age").unwrap();
+
+            assert_eq!(view.persisted_now_vt.one.get(&(2, a_name)), Some(&1_200));
+            assert_eq!(view.persisted_now_vt.one.get(&(2, a_age)), Some(&1_400));
+            assert_eq!(
+                view.persisted_now_vt.many.get(&(
+                    2,
+                    a_tag,
+                    hash_value(&Value::String("t1".into()))
+                )),
+                Some(&1_200)
+            );
+            db.shutdown().await.unwrap();
+        }
+
+        // Case 2: corrupted now_vt.idx -> falls back to Parquet hydration cleanly
+        std::fs::write(dir.path().join("now_vt.idx"), b"CORRUPT_HEADER").unwrap();
+        {
+            let db = MesoDb::open(&wal_path, test_schema(), Config::default()).unwrap();
+            let a_name = db.world_view().schema.get_id(":user/name").unwrap();
+            let a_tag = db.world_view().schema.get_id(":user/tag").unwrap();
+
+            db.transact_at(
+                vec![
+                    Fact {
+                        e: 2,
+                        ident: ":user/name".into(),
+                        v: Value::String("old".into()),
+                        op: true,
+                        cas_old_v: None,
+                        valid_time: Some(100),
+                    },
+                    Fact {
+                        e: 2,
+                        ident: ":user/tag".into(),
+                        v: Value::String("t1".into()),
+                        op: true,
+                        cas_old_v: None,
+                        valid_time: Some(100),
+                    },
+                ],
+                2_000,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                db.world_view().now_get_one(2, a_name).unwrap(),
+                Some(Value::String("v2".into()))
+            );
+            assert!(db.world_view().now_get_many(2, a_tag).unwrap().is_empty());
+
+            db.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_transactor_cas_and_unique_respect_persisted_now_vt_after_reopen() {
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("wal");
+
+        {
+            let db = MesoDb::open(&wal_path, test_schema(), Config::default()).unwrap();
+            db.transact_at(
+                vec![
+                    Fact {
+                        e: 1,
+                        ident: ":user/age".into(),
+                        v: Value::Int64(10),
+                        op: true,
+                        cas_old_v: None,
+                        valid_time: None,
+                    },
+                    Fact {
+                        e: 1,
+                        ident: ":user/email".into(),
+                        v: Value::String("alice@example.com".into()),
+                        op: true,
+                        cas_old_v: None,
+                        valid_time: None,
+                    },
+                ],
+                1_100,
+            )
+            .await
+            .unwrap();
+            db.flush().await.unwrap();
+            db.shutdown().await.unwrap();
+        }
+
+        let db = MesoDb::open(&wal_path, test_schema(), Config::default()).unwrap();
+
+        // Retroactive writes at valid_from = 100 touch in-memory indices with mem_vt < disk_vt
+        db.transact_at(
+            vec![
+                Fact {
+                    e: 1,
+                    ident: ":user/age".into(),
+                    v: Value::Int64(5),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: Some(100),
+                },
+                Fact {
+                    e: 1,
+                    ident: ":user/email".into(),
+                    v: Value::String("old@example.com".into()),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: Some(100),
+                },
+            ],
+            1_900,
+        )
+        .await
+        .unwrap();
+
+        // CAS expecting the stale retroactive value (5) at Now (2000) MUST fail
+        let bad_cas = db
+            .transact_at(
+                vec![Fact {
+                    e: 1,
+                    ident: ":user/age".into(),
+                    v: Value::Int64(20),
+                    op: true,
+                    cas_old_v: Some(Value::Int64(5)),
+                    valid_time: None,
+                }],
+                2_000,
+            )
+            .await;
+        assert!(bad_cas.is_err());
+
+        // CAS expecting the persisted Now value (10) at Now (2100) MUST succeed
+        db.transact_at(
+            vec![Fact {
+                e: 1,
+                ident: ":user/age".into(),
+                v: Value::Int64(20),
+                op: true,
+                cas_old_v: Some(Value::Int64(10)),
+                valid_time: None,
+            }],
+            2_100,
+        )
+        .await
+        .unwrap();
+
+        let a_age = db.world_view().schema.get_id(":user/age").unwrap();
+        assert_eq!(
+            db.world_view().now_get_one(1, a_age).unwrap(),
+            Some(Value::Int64(20))
+        );
+
+        // Entity 2 claiming Entity 1's persisted unique email at Now (2200) MUST fail
+        let dup_email = db
+            .transact_at(
+                vec![Fact {
+                    e: 2,
+                    ident: ":user/email".into(),
+                    v: Value::String("alice@example.com".into()),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: None,
+                }],
+                2_200,
+            )
+            .await;
+        assert!(matches!(
+            dup_email,
+            Err(MesoError::UniqueConstraintViolation { owner: 1, .. })
+        ));
+
+        db.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn test_decode_now_vt_bytes_roundtrip_and_corruption() {
+        let dir = tempdir().unwrap();
+        let mut tracker = NowVtTracker::default();
+        tracker.one.insert((1, 10), 1_100);
+        tracker.one.insert((6, 2), -50);
+        tracker
+            .many
+            .insert((1, 4, 0xdead_beef_cafe_babe_u128), 2_500);
+
+        MesoDb::persist_now_vt(dir.path(), &tracker).unwrap();
+        let bytes = std::fs::read(dir.path().join("now_vt.idx")).unwrap();
+
+        let decoded = MesoDb::decode_now_vt_bytes(&bytes).expect("valid payload must decode");
+        assert_eq!(decoded.one, tracker.one);
+        assert_eq!(decoded.many, tracker.many);
+
+        // Reject bad magic
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        assert!(MesoDb::decode_now_vt_bytes(&bad_magic).is_none());
+
+        // Reject truncated payload
+        assert!(MesoDb::decode_now_vt_bytes(&bytes[..bytes.len() - 1]).is_none());
+
+        // Reject trailing garbage
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(MesoDb::decode_now_vt_bytes(&trailing).is_none());
     }
 }

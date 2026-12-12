@@ -677,6 +677,7 @@ mod tests {
             bitmap_index: Arc::new(bmp.snapshot()),
             ram_overlay: Arc::new(RamOverlay::new()),
             dirty_entities: Arc::new(AHashMap::new()),
+            persisted_now_vt: Arc::default(),
         };
 
         // Build a 70-level deep PullPattern on `:person/best_friend` to exercise MAX_PULL_DEPTH = 64

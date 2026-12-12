@@ -25,7 +25,8 @@ impl IndexManager {
     }
 
     /// Fast-path chronological insertion. If an out-of-order time-travel fact arrives,
-    /// it correctly shifts it into place, but 99.9% of the time it is a raw O(1) push.
+    /// it inserts strictly after any existing events at the same `valid_time` so newer
+    /// transactions win reverse lookups.
     #[inline(always)]
     fn insert_timeline<T>(timeline: &mut Timeline<T>, valid_time: i64, val: Option<T>) {
         if timeline
@@ -34,9 +35,7 @@ impl IndexManager {
         {
             timeline.push((valid_time, val));
         } else {
-            let pos = timeline
-                .binary_search_by_key(&valid_time, |&(t, _)| t)
-                .unwrap_or_else(|e| e);
+            let pos = timeline.partition_point(|&(t, _)| t <= valid_time);
             timeline.insert(pos, (valid_time, val));
         }
     }
@@ -119,15 +118,19 @@ impl IndexManager {
         v: &Value,
         valid_time: i64,
     ) -> Option<EntityId> {
-        self.unique_index
-            .get(&a)
-            .and_then(|val_map| val_map.get(v)) // ZERO CLONING!
-            .and_then(|timeline| timeline.iter().rev().find(|(t, _)| *t <= valid_time))
-            .and_then(|(_, opt_e)| opt_e.as_ref())
-            .copied()
+        let timeline = self.unique_index.get(&a)?.get(v)?;
+        for (t, opt_e) in timeline.iter().rev() {
+            if *t <= valid_time
+                && let Some(owner) = opt_e
+                && self.get_value_at(*owner, a, valid_time) == Some(v)
+            {
+                return Some(*owner);
+            }
+        }
+        None
     }
 
-    /// SQL:2011 WITHOUT OVERLAPS validation.
+    /// SQL:2011 WITHOUT OVERLAPS validation bounded by `requester`'s next event on `(requester, a)`.
     pub fn get_future_unique_conflict(
         &self,
         a: AttributeId,
@@ -135,11 +138,19 @@ impl IndexManager {
         requester: EntityId,
         valid_time: i64,
     ) -> Option<EntityId> {
+        let end_vt = self
+            .eavt
+            .get(&(requester, a))
+            .and_then(|tl| tl.iter().find(|&&(t, _)| t > valid_time).map(|&(t, _)| t))
+            .unwrap_or(i64::MAX);
+
         if let Some(timeline) = self.unique_index.get(&a).and_then(|m| m.get(v)) {
             for (t, opt_owner) in timeline.iter() {
                 if *t >= valid_time
+                    && *t < end_vt
                     && let Some(owner) = opt_owner
                     && *owner != requester
+                    && self.get_value_at(*owner, a, *t) == Some(v)
                 {
                     return Some(*owner);
                 }

@@ -8,7 +8,10 @@ use parquet::{
         arrow_writer::ArrowWriter,
     },
     basic::Compression,
-    file::properties::{EnabledStatistics, WriterProperties},
+    file::{
+        metadata::{KeyValue, ParquetMetaData},
+        properties::{EnabledStatistics, WriterProperties},
+    },
 };
 use std::{
     cmp::Ordering,
@@ -278,21 +281,142 @@ fn parquet_writer_properties() -> WriterProperties {
         .build()
 }
 
+const RETRACT_FORMAT_KEY: &str = "mesodb.retract_format";
+const RETRACT_FORMAT_SIDECAR: &str = "sidecar";
+
+pub(crate) fn retraction_sidecar_path(compacted_path: &Path) -> Option<PathBuf> {
+    let name = compacted_path.file_name()?.to_str()?;
+    let stem = name.strip_prefix("compacted-")?.strip_suffix(".parquet")?;
+    Some(compacted_path.with_file_name(format!("retract-{stem}.parquet")))
+}
+
+pub(crate) fn has_retraction_sidecar_format(metadata: &ParquetMetaData) -> bool {
+    metadata
+        .file_metadata()
+        .key_value_metadata()
+        .is_some_and(|kvs| {
+            kvs.iter().any(|kv| {
+                kv.key == RETRACT_FORMAT_KEY && kv.value.as_deref() == Some(RETRACT_FORMAT_SIDECAR)
+            })
+        })
+}
+
+pub(crate) fn read_parquet_with_sidecar(
+    path: &Path,
+) -> Result<(Vec<DatomRow>, Option<Vec<DatomRow>>)> {
+    let file = File::open(path)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let has_sidecar = has_retraction_sidecar_format(builder.metadata());
+    let reader = builder.build()?;
+    let mut rows = Vec::new();
+    for batch_res in reader {
+        let batch = batch_res?;
+        if batch.num_rows() > 0 {
+            rows.extend(decode_batch_rows(&batch)?);
+        }
+    }
+
+    if !has_sidecar {
+        return Ok((rows, None));
+    }
+
+    let mut retractions = Vec::new();
+    if let Some(sidecar_path) = retraction_sidecar_path(path)
+        && sidecar_path.exists()
+    {
+        let sidecar_file = File::open(&sidecar_path)?;
+        let sidecar_reader = ParquetRecordBatchReaderBuilder::try_new(sidecar_file)?.build()?;
+        for batch_res in sidecar_reader {
+            let batch = batch_res?;
+            if batch.num_rows() > 0 {
+                retractions.extend(decode_batch_rows(&batch)?);
+            }
+        }
+    }
+
+    Ok((rows, Some(retractions)))
+}
+
+/// Orders timeline events by `(valid_from, t, phase, &v)` where:
+/// - `phase 0`: retraction of a prior value (`op == false`, no same-`(valid_from, t)` assert of `v`)
+/// - `phase 1`: assertion (`op == true`)
+/// - `phase 2`: same-transaction retraction of a value also asserted at the same `(valid_from, t)`
+pub(crate) fn sort_timeline_events(rows: &mut [DatomRow]) {
+    if rows.len() <= 1 {
+        return;
+    }
+
+    let has_retract = rows.iter().any(|r| !r.op);
+    if !has_retract {
+        rows.sort_unstable_by(|lhs, rhs| {
+            (lhs.valid_from, lhs.t, &lhs.v).cmp(&(rhs.valid_from, rhs.t, &rhs.v))
+        });
+        return;
+    }
+
+    let asserted_keys: AHashSet<(TimestampMicros, TxId)> = rows
+        .iter()
+        .filter(|r| r.op)
+        .map(|r| (r.valid_from, r.t))
+        .collect();
+    let mut same_tx_cancels: AHashSet<(TimestampMicros, TxId, Value)> = AHashSet::new();
+    for r in rows.iter() {
+        if !r.op
+            && asserted_keys.contains(&(r.valid_from, r.t))
+            && rows
+                .iter()
+                .any(|a| a.op && a.valid_from == r.valid_from && a.t == r.t && a.v == r.v)
+        {
+            same_tx_cancels.insert((r.valid_from, r.t, r.v.clone()));
+        }
+    }
+
+    if same_tx_cancels.is_empty() {
+        rows.sort_unstable_by(|lhs, rhs| {
+            (lhs.valid_from, lhs.t, lhs.op, &lhs.v).cmp(&(rhs.valid_from, rhs.t, rhs.op, &rhs.v))
+        });
+        return;
+    }
+
+    rows.sort_unstable_by(|lhs, rhs| {
+        let l_phase: u8 = if lhs.op {
+            1
+        } else if same_tx_cancels.contains(&(lhs.valid_from, lhs.t, lhs.v.clone())) {
+            2
+        } else {
+            0
+        };
+        let r_phase: u8 = if rhs.op {
+            1
+        } else if same_tx_cancels.contains(&(rhs.valid_from, rhs.t, rhs.v.clone())) {
+            2
+        } else {
+            0
+        };
+        (lhs.valid_from, lhs.t, l_phase, &lhs.v).cmp(&(rhs.valid_from, rhs.t, r_phase, &rhs.v))
+    });
+}
+
 struct ParquetRowStream {
     reader: ParquetRecordBatchReader,
     buffer: VecDeque<DatomRow>,
+    reset_valid_to: bool,
 }
 
 impl ParquetRowStream {
-    fn open(path: &Path) -> Result<Self> {
+    fn open(path: &Path) -> Result<(Self, bool)> {
         let file = File::open(path)?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file)?
-            .with_batch_size(STREAM_BATCH_SIZE)
-            .build()?;
-        Ok(Self {
-            reader,
-            buffer: VecDeque::new(),
-        })
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+        let has_sidecar = has_retraction_sidecar_format(builder.metadata());
+        let reader = builder.with_batch_size(STREAM_BATCH_SIZE).build()?;
+        Ok((
+            Self {
+                reader,
+                buffer: VecDeque::new(),
+                reset_valid_to: has_sidecar,
+            },
+            has_sidecar,
+        ))
     }
 
     fn next_row(&mut self) -> Result<Option<DatomRow>> {
@@ -304,8 +428,13 @@ impl ParquetRowStream {
                         continue;
                     }
                     let mut rows = decode_batch_rows(&batch)?;
-                    // Defensive check for any single-batch legacy/unsorted input files:
-                    // canonically flushed/compacted batches already pass this check in O(N).
+                    if self.reset_valid_to {
+                        for row in &mut rows {
+                            if row.op {
+                                row.valid_to = i64::MAX;
+                            }
+                        }
+                    }
                     let ea_sorted = rows
                         .windows(2)
                         .all(|w| (w[0].e, w[0].a) <= (w[1].e, w[1].a));
@@ -365,12 +494,17 @@ fn dedup_sorted_group(rows: &mut Vec<DatomRow>) {
     });
 }
 
-fn resolve_timeline<F>(events: &[DatomRow], emit: &mut F) -> Result<()>
+fn resolve_timeline<F>(
+    events: &[DatomRow],
+    stripped_retractions: &mut Vec<DatomRow>,
+    emit: &mut F,
+) -> Result<()>
 where
     F: FnMut(DatomRow) -> Result<()>,
 {
     for (i, ev) in events.iter().enumerate() {
         if !ev.op {
+            stripped_retractions.push(ev.clone());
             continue;
         }
         let next_from = events.get(i + 1).map(|next| next.valid_from);
@@ -429,8 +563,19 @@ impl ChunkedParquetSink {
         Ok(())
     }
 
-    fn finish(mut self, tmp_path: &Path, final_path: &Path) -> Result<()> {
+    fn finish(
+        mut self,
+        tmp_path: &Path,
+        final_path: &Path,
+        mark_sidecar_format: bool,
+    ) -> Result<()> {
         self.flush_chunk()?;
+        if mark_sidecar_format {
+            self.writer.append_key_value_metadata(KeyValue {
+                key: RETRACT_FORMAT_KEY.to_string(),
+                value: Some(RETRACT_FORMAT_SIDECAR.to_string()),
+            });
+        }
         self.writer.close()?;
         self.sync_handle.sync_all()?;
         fs::rename(tmp_path, final_path)?;
@@ -465,7 +610,7 @@ impl BackgroundCompactor {
         for row in rows {
             sink.push(row)?;
         }
-        sink.finish(&tmp_path, &file_path)?;
+        sink.finish(&tmp_path, &file_path, false)?;
 
         Ok(file_path)
     }
@@ -481,31 +626,52 @@ impl BackgroundCompactor {
 
         let output_path = pq_dir.join(format!("compacted-{:012}.parquet", output_id));
         let tmp_path = pq_dir.join(format!("compacted-{:012}.parquet.tmp", output_id));
+        let retract_output_path = pq_dir.join(format!("retract-{:012}.parquet", output_id));
+        let retract_tmp_path = pq_dir.join(format!("retract-{:012}.parquet.tmp", output_id));
 
         let many_set: AHashSet<AttributeId> = many_attr_ids.iter().copied().collect();
 
-        let mut streams = Vec::with_capacity(file_paths.len());
-        let mut heap = BinaryHeap::with_capacity(file_paths.len());
+        let mut streams: Vec<ParquetRowStream> = Vec::with_capacity(file_paths.len() * 2);
+        let mut heap = BinaryHeap::with_capacity(file_paths.len() * 2);
 
-        for (idx, path) in file_paths.iter().enumerate() {
-            let mut stream = ParquetRowStream::open(path)?;
+        for path in file_paths {
+            let (mut stream, has_sidecar) = ParquetRowStream::open(path)?;
+            let stream_idx = streams.len();
             if let Some(first_row) = stream.next_row()? {
                 heap.push(HeapEntry {
-                    stream_idx: idx,
+                    stream_idx,
                     row: first_row,
                 });
             }
             streams.push(stream);
+
+            if has_sidecar
+                && let Some(sidecar_path) = retraction_sidecar_path(path)
+                && sidecar_path.exists()
+            {
+                let (mut retract_stream, _) = ParquetRowStream::open(&sidecar_path)?;
+                let r_idx = streams.len();
+                if let Some(first_row) = retract_stream.next_row()? {
+                    heap.push(HeapEntry {
+                        stream_idx: r_idx,
+                        row: first_row,
+                    });
+                }
+                streams.push(retract_stream);
+            }
         }
 
         let mut sink = ChunkedParquetSink::create(&tmp_path)?;
+        let mut retract_sink: Option<ChunkedParquetSink> = None;
         let mut group_rows: Vec<DatomRow> = Vec::new();
+        let mut group_retractions: Vec<DatomRow> = Vec::new();
 
         while let Some(head) = heap.pop() {
             let cur_e = head.row.e;
             let cur_a = head.row.a;
 
             group_rows.clear();
+            group_retractions.clear();
             if let Some(next_row) = streams[head.stream_idx].next_row()? {
                 heap.push(HeapEntry {
                     stream_idx: head.stream_idx,
@@ -546,24 +712,46 @@ impl BackgroundCompactor {
                     while end < group_rows.len() && group_rows[end].v == group_rows[start].v {
                         end += 1;
                     }
-                    resolve_timeline(&group_rows[start..end], &mut |row| sink.push(row))?;
+                    sort_timeline_events(&mut group_rows[start..end]);
+                    resolve_timeline(
+                        &group_rows[start..end],
+                        &mut group_retractions,
+                        &mut |row| sink.push(row),
+                    )?;
                     start = end;
                 }
             } else {
-                group_rows.sort_unstable_by(|lhs, rhs| {
-                    (lhs.valid_from, lhs.t, lhs.op, &lhs.v).cmp(&(
-                        rhs.valid_from,
-                        rhs.t,
-                        rhs.op,
-                        &rhs.v,
-                    ))
-                });
+                sort_timeline_events(&mut group_rows);
                 dedup_sorted_group(&mut group_rows);
-                resolve_timeline(&group_rows, &mut |row| sink.push(row))?;
+                resolve_timeline(&group_rows, &mut group_retractions, &mut |row| {
+                    sink.push(row)
+                })?;
+            }
+
+            if !group_retractions.is_empty() {
+                group_retractions.sort_unstable_by(flush_cmp);
+                let rsink = match retract_sink.as_mut() {
+                    Some(s) => s,
+                    None => {
+                        retract_sink = Some(ChunkedParquetSink::create(&retract_tmp_path)?);
+                        retract_sink.as_mut().unwrap()
+                    }
+                };
+                for r in group_retractions.drain(..) {
+                    rsink.push(r)?;
+                }
             }
         }
 
-        sink.finish(&tmp_path, &output_path)?;
+        // Release all open input Parquet handles before atomic rename.
+        drop(heap);
+        drop(streams);
+
+        // Crash-safe ordering: finalize retraction sidecar BEFORE publishing compacted file.
+        if let Some(rsink) = retract_sink {
+            rsink.finish(&retract_tmp_path, &retract_output_path, false)?;
+        }
+        sink.finish(&tmp_path, &output_path, true)?;
         Ok(output_path)
     }
 
@@ -583,6 +771,9 @@ impl BackgroundCompactor {
 
         for path in file_paths {
             let _ = fs::remove_file(path);
+            if let Some(sidecar) = retraction_sidecar_path(path) {
+                let _ = fs::remove_file(sidecar);
+            }
         }
 
         Ok(output_path)
