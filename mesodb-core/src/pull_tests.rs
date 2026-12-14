@@ -219,3 +219,562 @@ fn test_pull_engine_all_types_cardinality_many_and_cycles() {
     let tt_json: serde_json::Value = serde_json::from_str(tt_arr.value(0)).unwrap();
     assert_eq!(tt_json["person/age"], serde_json::json!(21));
 }
+
+fn parse_first_pull_pattern(q: &str) -> PullPattern {
+    let ast = crate::parser::parse_query(q).expect("query should parse");
+    match ast.find.into_iter().next().expect("find spec") {
+        crate::ast::FindSpec::Pull(_, pat) => pat,
+        other => panic!("Expected FindSpec::Pull, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_pull_db_id_reverse_vaet_options_and_time_travel() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+
+    let mut schema = SchemaMap::new();
+    let a_name = schema
+        .add_attribute(":emp/name", ValueType::String, false)
+        .id;
+    let a_role = schema
+        .add_attribute(":emp/role", ValueType::String, false)
+        .id;
+    let a_mgr = schema
+        .add_attribute(":emp/manager", ValueType::Ref, false)
+        .id;
+    let a_tags = schema
+        .add_attribute_with_cardinality(":emp/tags", ValueType::String, false, Cardinality::Many)
+        .id;
+
+    let mut eavt = EavtIndex::open(data_dir.join("eavt.idx")).unwrap();
+    let aevt = AevtIndex::open(data_dir.join("aevt.idx")).unwrap();
+    let avet = AvetIndex::open(data_dir.join("avet.idx")).unwrap();
+    let mut vaet = VaetIndex::open(data_dir.join("vaet.idx")).unwrap();
+    let bmp = BitmapStore::open(data_dir.join("bitmaps.idx")).unwrap();
+
+    // Manager 1; Reports 2 (Bob), 3 (Carol), 4 (Dave) on disk
+    eavt.put_one(1, a_name, &Value::String("Alice".into()))
+        .unwrap();
+    eavt.put_many(1, a_tags, &Value::String("zeta".into()))
+        .unwrap();
+    eavt.put_many(1, a_tags, &Value::String("alpha".into()))
+        .unwrap();
+    eavt.put_many(1, a_tags, &Value::String("mid".into()))
+        .unwrap();
+
+    eavt.put_one(2, a_name, &Value::String("Bob".into()))
+        .unwrap();
+    eavt.put_one(2, a_mgr, &Value::Ref(1)).unwrap();
+    vaet.put(1, a_mgr, 2, true).unwrap();
+
+    eavt.put_one(3, a_name, &Value::String("Carol".into()))
+        .unwrap();
+    eavt.put_one(3, a_mgr, &Value::Ref(1)).unwrap();
+    vaet.put(1, a_mgr, 3, true).unwrap();
+
+    eavt.put_one(4, a_name, &Value::String("Dave".into()))
+        .unwrap();
+    eavt.put_one(4, a_mgr, &Value::Ref(1)).unwrap();
+    vaet.put(1, a_mgr, 4, true).unwrap();
+
+    eavt.flush().unwrap();
+    vaet.flush().unwrap();
+
+    // Reassign Dave (4) in RamOverlay away from Alice (1) -> must be hidden by now_get_reverse_refs
+    let mut ram_mt = MemTable::new(2);
+    ram_mt.append(Datom::retract(4, a_mgr, Value::Ref(1), 2, 200, 200));
+    ram_mt.append(Datom::assert(4, a_mgr, Value::Ref(2), 2, 200, 200));
+    let ram_batch = ram_mt.finish().unwrap();
+    let mut overlay = RamOverlay::new();
+    overlay.apply_batch(&ram_batch, &schema, 200).unwrap();
+
+    let view = WorldView {
+        ram_batches: Arc::new(Vec::new()),
+        // Sentinel path proves Now mode NEVER touches Parquet (zero full scans)
+        compacted_files: Arc::new(vec![PathBuf::from("__must_not_open__.parquet")]),
+        volatile_files: Arc::new(Vec::new()),
+        data_dir,
+        schema: Arc::new(schema.clone()),
+        timeline: Arc::new(SchemaTimeline::new()),
+        eavt_index: Arc::new(eavt.snapshot()),
+        aevt_index: Arc::new(aevt.snapshot()),
+        avet_index: Arc::new(avet.snapshot()),
+        vaet_index: Arc::new(vaet.snapshot()),
+        bitmap_index: Arc::new(bmp.snapshot()),
+        ram_overlay: Arc::new(overlay),
+        dirty_entities: Arc::new(AHashMap::new()),
+        persisted_now_vt: Arc::default(),
+        next_tx_id: 3,
+        next_entity_id: crate::transactor::MIN_AUTO_ENTITY_ID,
+        last_tx_time: 200,
+        allow_jit_schema: false,
+    };
+
+    // 1. :db/id, :as (keyword & string), :default (scalar & vector), :limit, reverse ref simple & map
+    let pat = parse_first_pull_pattern(
+        r#"[:find (pull ?e [:db/id
+                            [:emp/name :as :full-name]
+                            [:emp/role :as "job title" :default "IC"]
+                            [:emp/tags :limit 2]
+                            [:emp/_manager :as :report-ids]
+                            {[:emp/_manager :as :reports :limit 1] [:db/id :emp/name]}])
+            :where [?e :emp/name ?n]]"#,
+    );
+
+    let json_engine = PullEngine::new(&view, &schema, &OutputFormat::Json, None, None);
+    let json_arr = json_engine.execute_pull_sync(&[1], &pat).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(json_arr.value(0)).unwrap();
+
+    assert_eq!(parsed["db/id"], serde_json::json!(1));
+    assert_eq!(parsed["full-name"], serde_json::json!("Alice"));
+    assert_eq!(parsed["job title"], serde_json::json!("IC"));
+    assert_eq!(parsed["emp/tags"], serde_json::json!(["alpha", "mid"]));
+    assert_eq!(parsed["report-ids"], serde_json::json!([2, 3]));
+    assert_eq!(
+        parsed["reports"],
+        serde_json::json!([{"db/id": 2, "emp/name": "Bob"}])
+    );
+
+    // 2. EDN output preserves string aliases with spaces & keyword keys
+    let edn_engine = PullEngine::new(&view, &schema, &OutputFormat::Edn, None, None);
+    let edn_arr = edn_engine.execute_pull_sync(&[1], &pat).unwrap();
+    let edn_str = edn_arr.value(0);
+    assert!(edn_str.contains(":db/id 1"));
+    assert!(edn_str.contains(":full-name \"Alice\""));
+    assert!(edn_str.contains("\"job title\" \"IC\""));
+    assert!(edn_str.contains(":report-ids [2 3]"));
+    assert!(edn_str.contains(":reports [{:db/id 2, :emp/name \"Bob\"}]"));
+
+    // 3. Reverse ref on a non-Ref attribute errors cleanly
+    let bad_rev =
+        parse_first_pull_pattern(r#"[:find (pull ?e [:emp/_name]) :where [?e :emp/name ?n]]"#);
+    assert!(matches!(
+        json_engine.execute_pull_sync(&[1], &bad_rev),
+        Err(MesoError::InvalidQuery(_))
+    ));
+
+    // 4. Time-travel reverse navigation via TemporalScanner
+    let mut tt_mt = MemTable::new(6);
+    tt_mt.append(Datom::assert(
+        1,
+        a_name,
+        Value::String("Alice".into()),
+        1,
+        100,
+        100,
+    ));
+    tt_mt.append(Datom::assert(
+        2,
+        a_name,
+        Value::String("Bob".into()),
+        1,
+        100,
+        100,
+    ));
+    tt_mt.append(Datom::assert(2, a_mgr, Value::Ref(1), 1, 100, 100));
+    tt_mt.append(Datom::assert(
+        3,
+        a_name,
+        Value::String("Carol".into()),
+        1,
+        100,
+        100,
+    ));
+    tt_mt.append(Datom::assert(3, a_mgr, Value::Ref(1), 1, 100, 100));
+    tt_mt.append(Datom::retract(3, a_mgr, Value::Ref(1), 2, 200, 200));
+
+    let mut tt_view = view.clone();
+    tt_view.compacted_files = Arc::new(Vec::new());
+    tt_view.ram_batches = Arc::new(vec![(2, tt_mt.finish().unwrap())]);
+
+    let rev_pat = parse_first_pull_pattern(
+        r#"[:find (pull ?e [:db/id {:emp/_manager [:emp/name]}]) :where [?e :emp/name ?n]]"#,
+    );
+
+    let tt_t150 = PullEngine::new(&tt_view, &schema, &OutputFormat::Json, Some(150), None);
+    let r150: serde_json::Value =
+        serde_json::from_str(tt_t150.execute_pull_sync(&[1], &rev_pat).unwrap().value(0)).unwrap();
+    assert_eq!(
+        r150["emp/_manager"],
+        serde_json::json!([{"emp/name": "Bob"}, {"emp/name": "Carol"}])
+    );
+
+    let tt_t250 = PullEngine::new(&tt_view, &schema, &OutputFormat::Json, Some(250), None);
+    let r250: serde_json::Value =
+        serde_json::from_str(tt_t250.execute_pull_sync(&[1], &rev_pat).unwrap().value(0)).unwrap();
+    assert_eq!(
+        r250["emp/_manager"],
+        serde_json::json!([{"emp/name": "Bob"}])
+    );
+
+    // Silence unused variable warning for `a_role`
+    assert!(a_role > 0);
+}
+
+#[test]
+fn test_pull_component_auto_expansion_and_recursion() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+
+    let mut schema = SchemaMap::new();
+    let a_name = schema
+        .add_attribute(":node/name", ValueType::String, false)
+        .id;
+    let a_parent = schema
+        .add_attribute(":node/parent", ValueType::Ref, false)
+        .id;
+    let a_links = schema
+        .add_attribute_with_cardinality(":node/links", ValueType::Ref, false, Cardinality::Many)
+        .id;
+    let a_items = schema
+        .add_attribute_full(
+            ":order/items",
+            ValueType::Ref,
+            crate::schema::UniqueMode::None,
+            Cardinality::Many,
+            true,
+            false,
+        )
+        .id;
+    let a_meta = schema
+        .add_attribute_full(
+            ":item/meta",
+            ValueType::Ref,
+            crate::schema::UniqueMode::None,
+            Cardinality::One,
+            true,
+            false,
+        )
+        .id;
+    let a_owner = schema
+        .add_attribute(":order/owner", ValueType::Ref, false)
+        .id;
+
+    let mut eavt = EavtIndex::open(data_dir.join("eavt.idx")).unwrap();
+    let aevt = AevtIndex::open(data_dir.join("aevt.idx")).unwrap();
+    let avet = AvetIndex::open(data_dir.join("avet.idx")).unwrap();
+    let vaet = VaetIndex::open(data_dir.join("vaet.idx")).unwrap();
+    let bmp = BitmapStore::open(data_dir.join("bitmaps.idx")).unwrap();
+
+    // 1. Component hierarchy with a nested component cycle:
+    // Order 10 -> items [11, 12], owner 99 (non-component)
+    // Item 11 -> meta 13; Meta 13 -> meta 11 (component cycle!)
+    eavt.put_one(10, a_name, &Value::String("Order10".into()))
+        .unwrap();
+    eavt.put_one(10, a_owner, &Value::Ref(99)).unwrap();
+    eavt.put_many(10, a_items, &Value::Ref(11)).unwrap();
+    eavt.put_many(10, a_items, &Value::Ref(12)).unwrap();
+    eavt.put_one(11, a_name, &Value::String("Item11".into()))
+        .unwrap();
+    eavt.put_one(11, a_meta, &Value::Ref(13)).unwrap();
+    eavt.put_one(12, a_name, &Value::String("Item12".into()))
+        .unwrap();
+    eavt.put_one(13, a_name, &Value::String("Meta13".into()))
+        .unwrap();
+    eavt.put_one(13, a_meta, &Value::Ref(11)).unwrap();
+    eavt.put_one(99, a_name, &Value::String("Customer99".into()))
+        .unwrap();
+
+    // 2. Linear chain: 1 -> 2 -> 3 -> 4
+    eavt.put_one(1, a_name, &Value::String("n1".into()))
+        .unwrap();
+    eavt.put_one(1, a_parent, &Value::Ref(2)).unwrap();
+    eavt.put_one(2, a_name, &Value::String("n2".into()))
+        .unwrap();
+    eavt.put_one(2, a_parent, &Value::Ref(3)).unwrap();
+    eavt.put_one(3, a_name, &Value::String("n3".into()))
+        .unwrap();
+    eavt.put_one(3, a_parent, &Value::Ref(4)).unwrap();
+    eavt.put_one(4, a_name, &Value::String("n4".into()))
+        .unwrap();
+
+    // 3. Cycle: 20 -> 21 -> 20
+    eavt.put_one(20, a_name, &Value::String("c20".into()))
+        .unwrap();
+    eavt.put_one(20, a_parent, &Value::Ref(21)).unwrap();
+    eavt.put_one(21, a_name, &Value::String("c21".into()))
+        .unwrap();
+    eavt.put_one(21, a_parent, &Value::Ref(20)).unwrap();
+
+    // 4. Diamond DAG: 30 -> [31, 32], 31 -> [33], 32 -> [33]
+    eavt.put_one(30, a_name, &Value::String("d30".into()))
+        .unwrap();
+    eavt.put_many(30, a_links, &Value::Ref(31)).unwrap();
+    eavt.put_many(30, a_links, &Value::Ref(32)).unwrap();
+    eavt.put_one(31, a_name, &Value::String("d31".into()))
+        .unwrap();
+    eavt.put_many(31, a_links, &Value::Ref(33)).unwrap();
+    eavt.put_one(32, a_name, &Value::String("d32".into()))
+        .unwrap();
+    eavt.put_many(32, a_links, &Value::Ref(33)).unwrap();
+    eavt.put_one(33, a_name, &Value::String("d33".into()))
+        .unwrap();
+
+    eavt.flush().unwrap();
+
+    let view = WorldView {
+        ram_batches: Arc::new(Vec::new()),
+        compacted_files: Arc::new(Vec::new()),
+        volatile_files: Arc::new(Vec::new()),
+        data_dir,
+        schema: Arc::new(schema.clone()),
+        timeline: Arc::new(SchemaTimeline::new()),
+        eavt_index: Arc::new(eavt.snapshot()),
+        aevt_index: Arc::new(aevt.snapshot()),
+        avet_index: Arc::new(avet.snapshot()),
+        vaet_index: Arc::new(vaet.snapshot()),
+        bitmap_index: Arc::new(bmp.snapshot()),
+        ram_overlay: Arc::new(RamOverlay::new()),
+        dirty_entities: Arc::new(AHashMap::new()),
+        persisted_now_vt: Arc::default(),
+        next_tx_id: 1,
+        next_entity_id: crate::transactor::MIN_AUTO_ENTITY_ID,
+        last_tx_time: 0,
+        allow_jit_schema: false,
+    };
+
+    let engine = PullEngine::new(&view, &schema, &OutputFormat::Json, None, None);
+
+    // Test A: `[*]` auto-expands `:order/items` & `:item/meta`, terminates component cycle with `{"db/id": 11}`,
+    // and leaves non-component `:order/owner` as bare integer `99`.
+    let star_pat = parse_first_pull_pattern(r#"[:find (pull ?e [*]) :where [?e :node/name ?n]]"#);
+    let comp_json: serde_json::Value =
+        serde_json::from_str(engine.execute_pull_sync(&[10], &star_pat).unwrap().value(0)).unwrap();
+    assert_eq!(comp_json["db/id"], serde_json::json!(10));
+    assert_eq!(comp_json["order/owner"], serde_json::json!(99));
+    assert_eq!(
+        comp_json["order/items"],
+        serde_json::json!([
+            {
+                "db/id": 11,
+                "node/name": "Item11",
+                "item/meta": {
+                    "db/id": 13,
+                    "node/name": "Meta13",
+                    "item/meta": {"db/id": 11}
+                }
+            },
+            {
+                "db/id": 12,
+                "node/name": "Item12"
+            }
+        ])
+    );
+
+    // Test B: Bounded(2) stops at depth 0 emitting `{"db/id": 4}`
+    let bounded_2 = parse_first_pull_pattern(
+        r#"[:find (pull ?e [:node/name {:node/parent 2}]) :where [?e :node/name ?n]]"#,
+    );
+    let b2: serde_json::Value =
+        serde_json::from_str(engine.execute_pull_sync(&[1], &bounded_2).unwrap().value(0)).unwrap();
+    assert_eq!(
+        b2,
+        serde_json::json!({
+            "node/name": "n1",
+            "node/parent": {
+                "node/name": "n2",
+                "node/parent": {
+                    "node/name": "n3",
+                    "node/parent": {"db/id": 4}
+                }
+            }
+        })
+    );
+
+    // Test C: Bounded(0) immediately stops with `{"db/id": 2}`
+    let bounded_0 = parse_first_pull_pattern(
+        r#"[:find (pull ?e [:node/name {:node/parent 0}]) :where [?e :node/name ?n]]"#,
+    );
+    let b0: serde_json::Value =
+        serde_json::from_str(engine.execute_pull_sync(&[1], &bounded_0).unwrap().value(0)).unwrap();
+    assert_eq!(
+        b0,
+        serde_json::json!({"node/name": "n1", "node/parent": {"db/id": 2}})
+    );
+
+    // Test D: Unbounded `...` terminates cycles cleanly with `{"db/id": 20}`
+    let unbounded = parse_first_pull_pattern(
+        r#"[:find (pull ?e [:db/id :node/name {:node/parent ...}]) :where [?e :node/name ?n]]"#,
+    );
+    let cyc: serde_json::Value = serde_json::from_str(
+        engine
+            .execute_pull_sync(&[20], &unbounded)
+            .unwrap()
+            .value(0),
+    )
+    .unwrap();
+    assert_eq!(
+        cyc,
+        serde_json::json!({
+            "db/id": 20,
+            "node/name": "c20",
+            "node/parent": {
+                "db/id": 21,
+                "node/name": "c21",
+                "node/parent": {"db/id": 20}
+            }
+        })
+    );
+
+    // Test E: Unbounded `...` expands diamond DAGs completely on both branches
+    let dag_pat = parse_first_pull_pattern(
+        r#"[:find (pull ?e [:node/name {:node/links ...}]) :where [?e :node/name ?n]]"#,
+    );
+    let dag: serde_json::Value =
+        serde_json::from_str(engine.execute_pull_sync(&[30], &dag_pat).unwrap().value(0)).unwrap();
+    assert_eq!(
+        dag,
+        serde_json::json!({
+            "node/name": "d30",
+            "node/links": [
+                {"node/name": "d31", "node/links": [{"node/name": "d33"}]},
+                {"node/name": "d32", "node/links": [{"node/name": "d33"}]}
+            ]
+        })
+    );
+}
+
+#[test]
+fn test_pull_db_id_json_and_edn_parity() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+
+    let mut schema = SchemaMap::new();
+    let a_name = schema
+        .add_attribute(":node/name", ValueType::String, false)
+        .id;
+    let a_parent = schema
+        .add_attribute(":node/parent", ValueType::Ref, false)
+        .id;
+
+    let mut eavt = EavtIndex::open(data_dir.join("eavt.idx")).unwrap();
+    let aevt = AevtIndex::open(data_dir.join("aevt.idx")).unwrap();
+    let avet = AvetIndex::open(data_dir.join("avet.idx")).unwrap();
+    let vaet = VaetIndex::open(data_dir.join("vaet.idx")).unwrap();
+    let bmp = BitmapStore::open(data_dir.join("bitmaps.idx")).unwrap();
+
+    eavt.put_one(1, a_name, &Value::String("Root".into()))
+        .unwrap();
+    eavt.put_one(1, a_parent, &Value::Ref(2)).unwrap();
+    eavt.put_one(2, a_name, &Value::String("Child".into()))
+        .unwrap();
+    eavt.put_one(2, a_parent, &Value::Ref(1)).unwrap();
+    eavt.flush().unwrap();
+
+    let view = WorldView {
+        ram_batches: Arc::new(Vec::new()),
+        compacted_files: Arc::new(Vec::new()),
+        volatile_files: Arc::new(Vec::new()),
+        data_dir,
+        schema: Arc::new(schema.clone()),
+        timeline: Arc::new(SchemaTimeline::new()),
+        eavt_index: Arc::new(eavt.snapshot()),
+        aevt_index: Arc::new(aevt.snapshot()),
+        avet_index: Arc::new(avet.snapshot()),
+        vaet_index: Arc::new(vaet.snapshot()),
+        bitmap_index: Arc::new(bmp.snapshot()),
+        ram_overlay: Arc::new(RamOverlay::new()),
+        dirty_entities: Arc::new(AHashMap::new()),
+        persisted_now_vt: Arc::default(),
+        next_tx_id: 1,
+        next_entity_id: crate::transactor::MIN_AUTO_ENTITY_ID,
+        last_tx_time: 0,
+        allow_jit_schema: false,
+    };
+
+    let json_engine = PullEngine::new(&view, &schema, &OutputFormat::Json, None, None);
+    let edn_engine = PullEngine::new(&view, &schema, &OutputFormat::Edn, None, None);
+
+    // 1. Wildcard `[*]` emits `"db/id"` (JSON) and `:db/id` (EDN)
+    let star = parse_first_pull_pattern(r#"[:find (pull ?e [*]) :where [?e :node/name ?n]]"#);
+    let star_json: serde_json::Value =
+        serde_json::from_str(json_engine.execute_pull_sync(&[1], &star).unwrap().value(0)).unwrap();
+    assert_eq!(
+        star_json,
+        serde_json::json!({"db/id": 1, "node/name": "Root", "node/parent": 2})
+    );
+    assert_eq!(
+        edn_engine.execute_pull_sync(&[1], &star).unwrap().value(0),
+        r#"{:db/id 1, :node/name "Root", :node/parent 2}"#
+    );
+
+    // 2. Non-existent entity with `[*]` and explicit `[:db/id]`
+    let explicit_id =
+        parse_first_pull_pattern(r#"[:find (pull ?e [:db/id]) :where [?e :node/name ?n]]"#);
+    for pat in [&star, &explicit_id] {
+        let j: serde_json::Value =
+            serde_json::from_str(json_engine.execute_pull_sync(&[999], pat).unwrap().value(0))
+                .unwrap();
+        assert_eq!(j, serde_json::json!({"db/id": 999}));
+        assert_eq!(
+            edn_engine.execute_pull_sync(&[999], pat).unwrap().value(0),
+            "{:db/id 999}"
+        );
+    }
+
+    // 3. Aliased `:db/id` (keyword and string aliases) in JSON & EDN
+    let aliased_kw = parse_first_pull_pattern(
+        r#"[:find (pull ?e [[:db/id :as :id] :node/name]) :where [?e :node/name ?n]]"#,
+    );
+    let kw_json: serde_json::Value = serde_json::from_str(
+        json_engine
+            .execute_pull_sync(&[1], &aliased_kw)
+            .unwrap()
+            .value(0),
+    )
+    .unwrap();
+    assert_eq!(kw_json, serde_json::json!({"id": 1, "node/name": "Root"}));
+    assert_eq!(
+        edn_engine
+            .execute_pull_sync(&[1], &aliased_kw)
+            .unwrap()
+            .value(0),
+        r#"{:id 1, :node/name "Root"}"#
+    );
+
+    let aliased_str = parse_first_pull_pattern(
+        r#"[:find (pull ?e [[:db/id :as "entity_id"] :node/name]) :where [?e :node/name ?n]]"#,
+    );
+    let str_json: serde_json::Value = serde_json::from_str(
+        json_engine
+            .execute_pull_sync(&[1], &aliased_str)
+            .unwrap()
+            .value(0),
+    )
+    .unwrap();
+    assert_eq!(
+        str_json,
+        serde_json::json!({"entity_id": 1, "node/name": "Root"})
+    );
+    assert_eq!(
+        edn_engine
+            .execute_pull_sync(&[1], &aliased_str)
+            .unwrap()
+            .value(0),
+        r#"{:node/name "Root", "entity_id" 1}"#
+    );
+
+    // 4. Recursion stubs (`Bounded(0)` and `Unbounded` cycle) in EDN mode
+    let bounded_0 = parse_first_pull_pattern(
+        r#"[:find (pull ?e [:node/name {:node/parent 0}]) :where [?e :node/name ?n]]"#,
+    );
+    assert_eq!(
+        edn_engine
+            .execute_pull_sync(&[1], &bounded_0)
+            .unwrap()
+            .value(0),
+        r#"{:node/name "Root", :node/parent {:db/id 2}}"#
+    );
+
+    let unbounded = parse_first_pull_pattern(
+        r#"[:find (pull ?e [:db/id :node/name {:node/parent ...}]) :where [?e :node/name ?n]]"#,
+    );
+    assert_eq!(
+        edn_engine
+            .execute_pull_sync(&[1], &unbounded)
+            .unwrap()
+            .value(0),
+        r#"{:db/id 1, :node/name "Root", :node/parent {:db/id 2, :node/name "Child", :node/parent {:db/id 1}}}"#
+    );
+}

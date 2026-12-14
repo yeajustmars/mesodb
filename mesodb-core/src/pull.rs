@@ -4,7 +4,7 @@ use ahash::{AHashMap, AHashSet};
 use arrow::array::StringArray as ArrowStringArray;
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 use crate::{
@@ -29,10 +29,15 @@ enum PullDocValue {
     Many(Vec<PullDocValue>),
 }
 
+static WILDCARD_PATTERN: LazyLock<PullPattern> =
+    LazyLock::new(|| PullPattern(vec![PullAttribute::Wildcard]));
+
 struct PullContext {
     many_attrs: AHashSet<AttributeId>,
     entity_cache: AHashMap<EntityId, Vec<(AttributeId, Value)>>,
     reverse_cache: AHashMap<AttributeId, AHashMap<EntityId, Vec<EntityId>>>,
+    active_path: AHashSet<EntityId>,
+    subpattern_ancestors: HashSet<(EntityId, usize)>,
 }
 
 pub struct PullEngine<'a> {
@@ -93,17 +98,19 @@ impl<'a> PullEngine<'a> {
             many_attrs,
             entity_cache: AHashMap::new(),
             reverse_cache: AHashMap::new(),
+            active_path: AHashSet::new(),
+            subpattern_ancestors: HashSet::new(),
         };
         self.prefetch_entities(entity_ids, &mut ctx)?;
 
+        let empty_budgets: AHashMap<usize, usize> = AHashMap::new();
         let mut results = Vec::with_capacity(entity_ids.len());
         let mut built_docs: AHashMap<EntityId, BTreeMap<String, PullDocValue>> =
             AHashMap::with_capacity(ctx.entity_cache.len());
 
         for &e in entity_ids {
             if !built_docs.contains_key(&e) {
-                let mut ancestors = HashSet::new();
-                let doc = self.build_entity_doc(e, pattern, 0, &mut ancestors, &mut ctx)?;
+                let doc = self.build_entity_doc(e, pattern, 0, &empty_budgets, &mut ctx)?;
                 built_docs.insert(e, doc);
             }
 
@@ -320,22 +327,29 @@ impl<'a> PullEngine<'a> {
         Ok(())
     }
 
+    #[inline]
+    fn id_stub(target_e: EntityId) -> BTreeMap<String, PullDocValue> {
+        let mut stub = BTreeMap::new();
+        stub.insert(
+            ":db/id".to_string(),
+            PullDocValue::Scalar(Value::Ref(target_e)),
+        );
+        stub
+    }
+
     fn build_entity_doc(
         &self,
         e: EntityId,
         pattern: &PullPattern,
         depth: usize,
-        ancestors: &mut HashSet<(u64, usize)>,
+        budgets: &AHashMap<usize, usize>,
         ctx: &mut PullContext,
     ) -> Result<BTreeMap<String, PullDocValue>, MesoError> {
         if depth >= MAX_PULL_DEPTH {
             return Ok(BTreeMap::new());
         }
 
-        let pat_key = (e, std::ptr::from_ref(pattern) as usize);
-        if !ancestors.insert(pat_key) {
-            return Ok(BTreeMap::new());
-        }
+        let inserted_path = ctx.active_path.insert(e);
 
         let res = (|| {
             if !ctx.entity_cache.contains_key(&e) {
@@ -369,6 +383,40 @@ impl<'a> PullEngine<'a> {
             if requested_wildcard {
                 doc.insert(":db/id".to_string(), PullDocValue::Scalar(Value::Ref(e)));
 
+                // Batch-prefetch `:db/isComponent` Ref targets before recursing
+                let mut component_prefetch = Vec::new();
+                if depth + 1 < MAX_PULL_DEPTH {
+                    for (&a_id, raw_vals) in &grouped {
+                        let Some(attr_meta) = self.schema.get_by_id(a_id) else {
+                            continue;
+                        };
+                        if !attr_meta.is_component
+                            || attr_meta.value_type != ValueType::Ref
+                            || unaliased_explicit_forwards.contains(attr_meta.ident.as_str())
+                        {
+                            continue;
+                        }
+                        if attr_meta.cardinality == Cardinality::Many {
+                            for val in raw_vals {
+                                if let Value::Ref(target_e) = val
+                                    && !ctx.active_path.contains(target_e)
+                                {
+                                    component_prefetch.push(*target_e);
+                                }
+                            }
+                        } else if let Some(Value::Ref(target_e)) = raw_vals.last()
+                            && !ctx.active_path.contains(target_e)
+                        {
+                            component_prefetch.push(*target_e);
+                        }
+                    }
+                    if !component_prefetch.is_empty() {
+                        self.prefetch_entities(&component_prefetch, ctx)?;
+                    }
+                }
+
+                let empty_budgets: AHashMap<usize, usize> = AHashMap::new();
+
                 for (&a_id, raw_vals) in &grouped {
                     let Some(attr_meta) = self.schema.get_by_id(a_id) else {
                         continue;
@@ -376,6 +424,56 @@ impl<'a> PullEngine<'a> {
                     if unaliased_explicit_forwards.contains(attr_meta.ident.as_str()) {
                         continue;
                     }
+
+                    if attr_meta.is_component && attr_meta.value_type == ValueType::Ref {
+                        if attr_meta.cardinality == Cardinality::Many {
+                            let mut refs = Vec::new();
+                            for val in raw_vals {
+                                if let Value::Ref(target_e) = val {
+                                    refs.push(*target_e);
+                                }
+                            }
+                            refs.sort_unstable();
+                            refs.dedup();
+                            if !refs.is_empty() {
+                                let mut items = Vec::with_capacity(refs.len());
+                                for target_e in refs {
+                                    let sub_doc = if depth + 1 >= MAX_PULL_DEPTH
+                                        || ctx.active_path.contains(&target_e)
+                                    {
+                                        Self::id_stub(target_e)
+                                    } else {
+                                        self.build_entity_doc(
+                                            target_e,
+                                            &WILDCARD_PATTERN,
+                                            depth + 1,
+                                            &empty_budgets,
+                                            ctx,
+                                        )?
+                                    };
+                                    items.push(PullDocValue::Object(sub_doc));
+                                }
+                                doc.insert(attr_meta.ident.clone(), PullDocValue::Many(items));
+                            }
+                        } else if let Some(Value::Ref(target_e)) = raw_vals.last() {
+                            let sub_doc = if depth + 1 >= MAX_PULL_DEPTH
+                                || ctx.active_path.contains(target_e)
+                            {
+                                Self::id_stub(*target_e)
+                            } else {
+                                self.build_entity_doc(
+                                    *target_e,
+                                    &WILDCARD_PATTERN,
+                                    depth + 1,
+                                    &empty_budgets,
+                                    ctx,
+                                )?
+                            };
+                            doc.insert(attr_meta.ident.clone(), PullDocValue::Object(sub_doc));
+                        }
+                        continue;
+                    }
+
                     if attr_meta.cardinality == Cardinality::Many {
                         let mut vals = raw_vals.clone();
                         vals.sort();
@@ -389,7 +487,7 @@ impl<'a> PullEngine<'a> {
             }
 
             // 2. Evaluate explicit pattern items in order
-            for attr in &pattern.0 {
+            for (item_idx, attr) in pattern.0.iter().enumerate() {
                 match attr {
                     PullAttribute::Wildcard => {}
                     PullAttribute::Simple(spec) => {
@@ -486,45 +584,130 @@ impl<'a> PullEngine<'a> {
                             target_ids.truncate(lim);
                         }
 
+                        let mut resolved_docs: Vec<BTreeMap<String, PullDocValue>> =
+                            Vec::with_capacity(if is_multi { target_ids.len() } else { 1 });
+
                         match recursion {
                             PullRecursion::SubPattern(sub_pattern) => {
-                                if depth + 1 < MAX_PULL_DEPTH && !target_ids.is_empty() {
-                                    self.prefetch_entities(&target_ids, ctx)?;
+                                let sub_ptr = std::ptr::from_ref(sub_pattern) as usize;
+                                let empty_budgets: AHashMap<usize, usize> = AHashMap::new();
+                                let iter_targets: &[EntityId] = if is_multi {
+                                    &target_ids
+                                } else {
+                                    &target_ids[..1]
+                                };
+
+                                if depth + 1 < MAX_PULL_DEPTH {
+                                    let to_fetch: Vec<EntityId> = iter_targets
+                                        .iter()
+                                        .copied()
+                                        .filter(|&tid| {
+                                            !ctx.subpattern_ancestors.contains(&(tid, sub_ptr))
+                                        })
+                                        .collect();
+                                    if !to_fetch.is_empty() {
+                                        self.prefetch_entities(&to_fetch, ctx)?;
+                                    }
                                 }
 
-                                if is_multi {
-                                    let mut items = Vec::with_capacity(target_ids.len());
-                                    for target_e in target_ids {
-                                        let sub_doc = self.build_entity_doc(
+                                for &target_e in iter_targets {
+                                    let anc_key = (target_e, sub_ptr);
+                                    let sub_doc = if depth + 1 >= MAX_PULL_DEPTH
+                                        || !ctx.subpattern_ancestors.insert(anc_key)
+                                    {
+                                        BTreeMap::new()
+                                    } else {
+                                        let built = self.build_entity_doc(
                                             target_e,
                                             sub_pattern,
                                             depth + 1,
-                                            ancestors,
+                                            &empty_budgets,
                                             ctx,
-                                        )?;
-                                        items.push(PullDocValue::Object(sub_doc));
-                                    }
-                                    doc.insert(
-                                        spec.output_key().to_string(),
-                                        PullDocValue::Many(items),
-                                    );
-                                } else if let Some(&target_e) = target_ids.first() {
-                                    let sub_doc = self.build_entity_doc(
-                                        target_e,
-                                        sub_pattern,
-                                        depth + 1,
-                                        ancestors,
-                                        ctx,
-                                    )?;
-                                    doc.insert(
-                                        spec.output_key().to_string(),
-                                        PullDocValue::Object(sub_doc),
-                                    );
+                                        );
+                                        ctx.subpattern_ancestors.remove(&anc_key);
+                                        built?
+                                    };
+                                    resolved_docs.push(sub_doc);
                                 }
                             }
-                            PullRecursion::Bounded(_) | PullRecursion::Unbounded => {
-                                // Implemented in Chunk 3
+                            PullRecursion::Bounded(limit_depth) => {
+                                let remaining =
+                                    budgets.get(&item_idx).copied().unwrap_or(*limit_depth);
+                                let iter_targets: &[EntityId] = if is_multi {
+                                    &target_ids
+                                } else {
+                                    &target_ids[..1]
+                                };
+
+                                if remaining == 0 || depth + 1 >= MAX_PULL_DEPTH {
+                                    for &target_e in iter_targets {
+                                        resolved_docs.push(Self::id_stub(target_e));
+                                    }
+                                } else {
+                                    self.prefetch_entities(iter_targets, ctx)?;
+                                    let mut next_budgets = budgets.clone();
+                                    next_budgets.insert(item_idx, remaining - 1);
+
+                                    for &target_e in iter_targets {
+                                        let sub_doc = self.build_entity_doc(
+                                            target_e,
+                                            pattern,
+                                            depth + 1,
+                                            &next_budgets,
+                                            ctx,
+                                        )?;
+                                        resolved_docs.push(sub_doc);
+                                    }
+                                }
                             }
+                            PullRecursion::Unbounded => {
+                                let iter_targets: &[EntityId] = if is_multi {
+                                    &target_ids
+                                } else {
+                                    &target_ids[..1]
+                                };
+
+                                if depth + 1 < MAX_PULL_DEPTH {
+                                    let to_fetch: Vec<EntityId> = iter_targets
+                                        .iter()
+                                        .copied()
+                                        .filter(|tid| !ctx.active_path.contains(tid))
+                                        .collect();
+                                    if !to_fetch.is_empty() {
+                                        self.prefetch_entities(&to_fetch, ctx)?;
+                                    }
+                                }
+
+                                for &target_e in iter_targets {
+                                    let sub_doc = if depth + 1 >= MAX_PULL_DEPTH
+                                        || ctx.active_path.contains(&target_e)
+                                    {
+                                        Self::id_stub(target_e)
+                                    } else {
+                                        self.build_entity_doc(
+                                            target_e,
+                                            pattern,
+                                            depth + 1,
+                                            budgets,
+                                            ctx,
+                                        )?
+                                    };
+                                    resolved_docs.push(sub_doc);
+                                }
+                            }
+                        }
+
+                        if is_multi {
+                            let items = resolved_docs
+                                .into_iter()
+                                .map(PullDocValue::Object)
+                                .collect();
+                            doc.insert(spec.output_key().to_string(), PullDocValue::Many(items));
+                        } else if let Some(sub_doc) = resolved_docs.into_iter().next() {
+                            doc.insert(
+                                spec.output_key().to_string(),
+                                PullDocValue::Object(sub_doc),
+                            );
                         }
                     }
                 }
@@ -533,7 +716,9 @@ impl<'a> PullEngine<'a> {
             Ok(doc)
         })();
 
-        ancestors.remove(&pat_key);
+        if inserted_path {
+            ctx.active_path.remove(&e);
+        }
         res
     }
 
