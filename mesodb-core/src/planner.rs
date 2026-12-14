@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    ast::{FindReturnShape, FindSpec, InSpec, Query, RuleDef, RuleSet, Term, WhereClause},
+    ast::{Binding, FindReturnShape, FindSpec, InSpec, Query, RuleDef, RuleSet, Term, WhereClause},
     bitmap::hash_value,
     db::{OutputFormat, QueryInput, WorldView},
     error::MesoError,
@@ -18,7 +18,7 @@ use crate::{
         AggAccumulator, AggKind, Relation, VarId, VarInterner, anti_join_with_deadline,
         check_deadline, compare_values_pred, eval_function_clause, hash_join_with_deadline,
         project_query_rows, rows_to_record_batches, union_relations_dedup, value_as_entity_id,
-        values_join_equal, values_to_arrow_column,
+        values_join_equal, values_pred_equal, values_to_arrow_column,
     },
     page::{AevtKey, EavtKey, encode_value_sort_key},
     schema::{Attribute, Cardinality, SchemaMap, ValueType},
@@ -251,7 +251,7 @@ impl<'a> QueryPlanner<'a> {
                 param: None,
             } = fs
             {
-                let kind = AggKind::parse(func)?;
+                let kind = AggKind::parse(func, None)?;
                 let slot = if var == e_var {
                     SourceSlot::Entity
                 } else if var == v_var {
@@ -265,8 +265,10 @@ impl<'a> QueryPlanner<'a> {
                 };
                 // Only bypass pre-aggregation set dedup for duplicate-insensitive aggregates
                 // or Cardinality::One entity-slot aggregates where `e` is already unique.
-                let dup_insensitive =
-                    matches!(kind, AggKind::Min | AggKind::Max | AggKind::CountDistinct);
+                let dup_insensitive = matches!(
+                    kind,
+                    AggKind::Min | AggKind::Max | AggKind::CountDistinct | AggKind::Distinct
+                );
                 if !dup_insensitive && !(matches!(slot, SourceSlot::Entity) && is_card_one) {
                     safe_without_dedup = false;
                 }
@@ -597,23 +599,35 @@ impl<'a> QueryPlanner<'a> {
                                 }
                             }
                         }
-                        WhereClause::Function {
-                            fn_name,
-                            args,
-                            binding,
-                        } => {
-                            // If `coalesce`, execute now (`eval_function_clause` handles unbound args);
-                            // otherwise `eval_function_clause` raises the exact unbound variable PlanError.
-                            current_rel = eval_function_clause(
-                                &current_rel,
-                                fn_name,
-                                args,
-                                binding.as_ref(),
+                        WhereClause::Function { .. } => {
+                            // Execute via `execute_single_clause` so both pure built-ins (including
+                            // `coalesce`) and DB-backed built-ins (`get-else`/`get-some`/`missing?`)
+                            // surface exact unbound-variable diagnostics.
+                            current_rel = self.execute_single_clause(
+                                clause,
+                                current_rel,
+                                &static_ranges,
                                 interner,
+                                active_schema,
+                                use_now_indexes,
+                                many_attrs,
+                                rules,
+                                deadline,
                             )?;
                             scheduled[idx] = true;
                             remaining_count -= 1;
                             break;
+                        }
+                        WhereClause::DataPattern {
+                            e: Term::LookupRef(_, inner),
+                            ..
+                        } => {
+                            if let Term::Variable(v) = inner.as_ref() {
+                                return Err(MesoError::PlanError(format!(
+                                    "Unbound variable {} in lookup ref",
+                                    v
+                                )));
+                            }
                         }
                         _ => {}
                     }
@@ -689,6 +703,9 @@ impl<'a> QueryPlanner<'a> {
                         Term::Vector(elems) => elems.iter().all(|e| {
                             term_ready(e, fn_name, bound_vars, future_positive_vars, interner)
                         }),
+                        Term::LookupRef(_, inner) => {
+                            term_ready(inner, fn_name, bound_vars, future_positive_vars, interner)
+                        }
                         _ => true,
                     }
                 }
@@ -699,6 +716,9 @@ impl<'a> QueryPlanner<'a> {
 
                 if !all_args_ready {
                     return Ok(None);
+                }
+                if is_db_builtin_function(fn_name) {
+                    return Ok(Some(3));
                 }
                 Ok(Some(if binding.is_none() { 0 } else { 1 }))
             }
@@ -729,6 +749,15 @@ impl<'a> QueryPlanner<'a> {
                 let e_bound = match e {
                     Term::Integer(_) => true,
                     Term::Variable(var) => is_var_bound(var),
+                    Term::LookupRef(_, val_term) => match val_term.as_ref() {
+                        Term::Variable(var) => {
+                            if !is_var_bound(var) {
+                                return Ok(None);
+                            }
+                            true
+                        }
+                        _ => true,
+                    },
                     _ => false,
                 };
 
@@ -858,8 +887,23 @@ impl<'a> QueryPlanner<'a> {
                 fn_name,
                 args,
                 binding,
-            } => eval_function_clause(&current_rel, fn_name, args, binding.as_ref(), interner),
-
+            } => {
+                if is_db_builtin_function(fn_name) {
+                    self.execute_db_builtin(
+                        fn_name,
+                        args,
+                        binding.as_ref(),
+                        &current_rel,
+                        interner,
+                        active_schema,
+                        use_now_indexes,
+                        many_attrs,
+                        deadline,
+                    )
+                } else {
+                    eval_function_clause(&current_rel, fn_name, args, binding.as_ref(), interner)
+                }
+            }
             WhereClause::DataPattern {
                 src: _,
                 e,
@@ -1188,6 +1232,24 @@ impl<'a> QueryPlanner<'a> {
     ) -> Result<Relation, MesoError> {
         check_deadline(deadline)?;
 
+        if let Term::LookupRef(lref_attr_kw, lref_val_term) = e_term {
+            return self.execute_lookup_ref_data_pattern(
+                lref_attr_kw,
+                lref_val_term,
+                a_term,
+                v_term,
+                tx_term,
+                op_term,
+                current_rel,
+                static_ranges,
+                interner,
+                active_schema,
+                use_now_indexes,
+                many_attrs,
+                deadline,
+            );
+        }
+
         // 1. Validate constant terms & resolve schema attribute upfront
         let e_const: Option<Option<EntityId>> = match e_term {
             Term::Integer(id) => {
@@ -1396,6 +1458,781 @@ impl<'a> QueryPlanner<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn lookup_entity_attr_values(
+        &self,
+        view: &WorldView,
+        active_schema: &SchemaMap,
+        eid: EntityId,
+        a_id: AttributeId,
+        use_now_indexes: bool,
+        many_attrs: &AHashSet<AttributeId>,
+    ) -> Result<Vec<Value>, MesoError> {
+        if use_now_indexes {
+            let is_many = active_schema
+                .get_by_id(a_id)
+                .is_some_and(|attr| attr.cardinality == Cardinality::Many);
+            if is_many {
+                view.now_get_many(eid, a_id)
+            } else {
+                Ok(view.now_get_one(eid, a_id)?.into_iter().collect())
+            }
+        } else {
+            let filter = ScanFilter {
+                entity_id: Some(eid),
+                attr_id: Some(a_id),
+                valid_at: self.as_of,
+                as_of_tx: self.as_of_tx,
+                history: self.history,
+                ..Default::default()
+            };
+            let rows = temporal::scan_temporal(
+                &view.compacted_files,
+                &view.volatile_files,
+                &view.ram_batches,
+                many_attrs,
+                &filter,
+            )?;
+            Ok(rows
+                .into_iter()
+                .filter(|r| self.history || r.op)
+                .map(|r| r.v)
+                .collect())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_lookup_ref_entities(
+        &self,
+        view: &WorldView,
+        lref_attr_kw: &str,
+        raw_val: &Value,
+        active_schema: &SchemaMap,
+        use_now_indexes: bool,
+        many_attrs: &AHashSet<AttributeId>,
+    ) -> Result<Vec<EntityId>, MesoError> {
+        let a_id = active_schema
+            .get_id(lref_attr_kw)
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", lref_attr_kw)))?;
+        let attr = active_schema
+            .get_by_id(a_id)
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", lref_attr_kw)))?;
+
+        let Some(coerced) = coerce_value_for_attr(raw_val, &attr.value_type) else {
+            return Ok(Vec::new());
+        };
+
+        if use_now_indexes {
+            if attr.value_type == ValueType::Ref
+                && let Value::Ref(target_e) = coerced
+            {
+                now_reverse_refs(view, active_schema, target_e, attr.id)
+            } else {
+                view.now_get_avet_exact(attr.id, &coerced)
+            }
+        } else {
+            let filter = ScanFilter {
+                attr_id: Some(attr.id),
+                valid_at: self.as_of,
+                as_of_tx: self.as_of_tx,
+                history: self.history,
+                ..Default::default()
+            };
+            let rows = temporal::scan_temporal(
+                &view.compacted_files,
+                &view.volatile_files,
+                &view.ram_batches,
+                many_attrs,
+                &filter,
+            )?;
+            let mut eids = BTreeSet::new();
+            for row in rows {
+                if (self.history || row.op) && row.v == coerced {
+                    eids.insert(row.e);
+                }
+            }
+            Ok(eids.into_iter().collect())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_lookup_ref_data_pattern(
+        &self,
+        lref_attr_kw: &str,
+        lref_val_term: &Term,
+        a_term: &Term,
+        v_term: &Term,
+        tx_term: Option<&Term>,
+        op_term: Option<&Term>,
+        current_rel: Relation,
+        static_ranges: &AHashMap<VarId, Vec<RangeBound>>,
+        interner: &mut VarInterner,
+        active_schema: &SchemaMap,
+        use_now_indexes: bool,
+        many_attrs: &AHashSet<AttributeId>,
+        deadline: Option<Instant>,
+    ) -> Result<Relation, MesoError> {
+        // Validate lookup ref attribute and pattern attribute upfront
+        if active_schema.get_id(lref_attr_kw).is_none() {
+            return Err(MesoError::PlanError(format!(
+                "Unknown attribute: {}",
+                lref_attr_kw
+            )));
+        }
+        if let Term::Keyword(kw) = a_term
+            && active_schema.get_id(kw).is_none()
+        {
+            return Err(MesoError::PlanError(format!("Unknown attribute: {}", kw)));
+        }
+
+        // Case 1: Lookup ref value is a bound variable (e.g. `[[:user/email ?email] :user/name ?n]`)
+        if let Term::Variable(var_name) = lref_val_term {
+            let vid = interner.lookup(var_name).ok_or_else(|| {
+                MesoError::PlanError(format!("Unbound variable {} in lookup ref", var_name))
+            })?;
+            let col_idx = current_rel.col_index(vid).ok_or_else(|| {
+                MesoError::PlanError(format!("Unbound variable {} in lookup ref", var_name))
+            })?;
+
+            if current_rel.is_empty() {
+                return extend_empty_relation(
+                    &current_rel,
+                    &[a_term, v_term],
+                    tx_term,
+                    op_term,
+                    interner,
+                );
+            }
+
+            let mut out_opt: Option<Relation> = None;
+            for r in 0..current_rel.rows {
+                if (r & 0xFF) == 0 {
+                    check_deadline(deadline)?;
+                }
+                let row_slice = current_rel.row(r);
+                let matched_eids = self.resolve_lookup_ref_entities(
+                    self.view,
+                    lref_attr_kw,
+                    &row_slice[col_idx],
+                    active_schema,
+                    use_now_indexes,
+                    many_attrs,
+                )?;
+                if matched_eids.is_empty() {
+                    continue;
+                }
+                let mut single = Relation::with_capacity(current_rel.vars.clone(), 1);
+                single.push_row_slice(row_slice);
+                for eid in matched_eids {
+                    let Ok(eid_i64) = i64::try_from(eid) else {
+                        continue;
+                    };
+                    let part = self.execute_data_pattern(
+                        &Term::Integer(eid_i64),
+                        a_term,
+                        v_term,
+                        tx_term,
+                        op_term,
+                        single.clone(),
+                        static_ranges,
+                        interner,
+                        active_schema,
+                        use_now_indexes,
+                        many_attrs,
+                        deadline,
+                    )?;
+                    match &mut out_opt {
+                        None => out_opt = Some(part),
+                        Some(acc) => {
+                            for pr in 0..part.rows {
+                                acc.push_row_slice(part.row(pr));
+                            }
+                        }
+                    }
+                }
+            }
+
+            return match out_opt {
+                Some(rel) => Ok(rel),
+                None => extend_empty_relation(
+                    &current_rel,
+                    &[a_term, v_term],
+                    tx_term,
+                    op_term,
+                    interner,
+                ),
+            };
+        }
+
+        // Case 2: Lookup ref value is a constant literal (e.g. `[[:user/email "a@b.com"] :user/name ?n]`)
+        let Some(lit_val) = literal_term_to_value(lref_val_term) else {
+            return Err(MesoError::InvalidQuery(format!(
+                "Invalid value term in lookup ref: {:?}",
+                lref_val_term
+            )));
+        };
+
+        if current_rel.is_empty() {
+            return extend_empty_relation(
+                &current_rel,
+                &[a_term, v_term],
+                tx_term,
+                op_term,
+                interner,
+            );
+        }
+
+        let matched_eids = self.resolve_lookup_ref_entities(
+            self.view,
+            lref_attr_kw,
+            &lit_val,
+            active_schema,
+            use_now_indexes,
+            many_attrs,
+        )?;
+        if matched_eids.is_empty() {
+            return extend_empty_relation(
+                &current_rel,
+                &[a_term, v_term],
+                tx_term,
+                op_term,
+                interner,
+            );
+        }
+
+        if matched_eids.len() == 1
+            && let Ok(eid_i64) = i64::try_from(matched_eids[0])
+        {
+            return self.execute_data_pattern(
+                &Term::Integer(eid_i64),
+                a_term,
+                v_term,
+                tx_term,
+                op_term,
+                current_rel,
+                static_ranges,
+                interner,
+                active_schema,
+                use_now_indexes,
+                many_attrs,
+                deadline,
+            );
+        }
+
+        let mut out_opt: Option<Relation> = None;
+        for eid in matched_eids {
+            check_deadline(deadline)?;
+            let Ok(eid_i64) = i64::try_from(eid) else {
+                continue;
+            };
+            let part = self.execute_data_pattern(
+                &Term::Integer(eid_i64),
+                a_term,
+                v_term,
+                tx_term,
+                op_term,
+                current_rel.clone(),
+                static_ranges,
+                interner,
+                active_schema,
+                use_now_indexes,
+                many_attrs,
+                deadline,
+            )?;
+            match &mut out_opt {
+                None => out_opt = Some(part),
+                Some(acc) => {
+                    for pr in 0..part.rows {
+                        acc.push_row_slice(part.row(pr));
+                    }
+                }
+            }
+        }
+
+        match out_opt {
+            Some(rel) => Ok(rel),
+            None => {
+                extend_empty_relation(&current_rel, &[a_term, v_term], tx_term, op_term, interner)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_db_builtin_entity(
+        &self,
+        view: &WorldView,
+        e_term: &Term,
+        row: &[Value],
+        rel: &Relation,
+        interner: &VarInterner,
+        active_schema: &SchemaMap,
+        use_now_indexes: bool,
+        many_attrs: &AHashSet<AttributeId>,
+    ) -> Result<Option<EntityId>, MesoError> {
+        match e_term {
+            Term::Integer(id) => Ok((*id >= 0).then_some(*id as u64)),
+            Term::Variable(v) => {
+                let vid = interner.lookup(v).ok_or_else(|| {
+                    MesoError::PlanError(format!("Unbound variable {} in DB function", v))
+                })?;
+                let ci = rel.col_index(vid).ok_or_else(|| {
+                    MesoError::PlanError(format!("Unbound variable {} in DB function", v))
+                })?;
+                Ok(value_as_entity_id(&row[ci]))
+            }
+            Term::LookupRef(attr_kw, val_term) => {
+                let Some(val) = eval_term_for_row(val_term, row, rel, interner)? else {
+                    return Ok(None);
+                };
+                if active_schema.get_id(attr_kw).is_none() {
+                    return Ok(None);
+                }
+                let eids = self.resolve_lookup_ref_entities(
+                    view,
+                    attr_kw,
+                    &val,
+                    active_schema,
+                    use_now_indexes,
+                    many_attrs,
+                )?;
+                Ok(eids.into_iter().next())
+            }
+            _ => Ok(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_db_builtin(
+        &self,
+        fn_name: &str,
+        args: &[Term],
+        binding: Option<&Binding>,
+        rel: &Relation,
+        interner: &mut VarInterner,
+        active_schema: &SchemaMap,
+        use_now_indexes: bool,
+        many_attrs: &AHashSet<AttributeId>,
+        deadline: Option<Instant>,
+    ) -> Result<Relation, MesoError> {
+        check_deadline(deadline)?;
+
+        let (_src_name, rest_args): (&str, &[Term]) = match args.first() {
+            Some(Term::DataSource(ds)) => (ds.as_str(), &args[1..]),
+            _ => ("$", args),
+        };
+        let target_view = self.view;
+
+        // Validate all variable arguments are bound upfront (even when `rel` is empty)
+        for term in rest_args {
+            validate_term_vars_bound(term, fn_name, rel, interner)?;
+        }
+
+        match fn_name {
+            "missing?" => {
+                if rest_args.len() != 2 {
+                    return Err(MesoError::InvalidQuery(
+                        "missing? expects ($ ?e :attr) or (?e :attr)".into(),
+                    ));
+                }
+                let e_term = &rest_args[0];
+                let a_term = &rest_args[1];
+
+                match binding {
+                    None => {
+                        if rel.is_empty() {
+                            return Ok(rel.clone());
+                        }
+                        let mut out = Relation::with_capacity(rel.vars.clone(), rel.rows);
+                        for r in 0..rel.rows {
+                            if (r & 0xFF) == 0 {
+                                check_deadline(deadline)?;
+                            }
+                            let row = rel.row(r);
+                            let eid_opt = self.resolve_db_builtin_entity(
+                                target_view,
+                                e_term,
+                                row,
+                                rel,
+                                interner,
+                                active_schema,
+                                use_now_indexes,
+                                many_attrs,
+                            )?;
+                            let (_, aid_opt) = resolve_attr_term_for_row(
+                                a_term,
+                                row,
+                                rel,
+                                interner,
+                                active_schema,
+                            )?;
+                            let is_missing = match (eid_opt, aid_opt) {
+                                (Some(eid), Some(aid)) => self
+                                    .lookup_entity_attr_values(
+                                        target_view,
+                                        active_schema,
+                                        eid,
+                                        aid,
+                                        use_now_indexes,
+                                        many_attrs,
+                                    )?
+                                    .is_empty(),
+                                _ => true,
+                            };
+                            if is_missing {
+                                out.push_row_slice(row);
+                            }
+                        }
+                        Ok(out)
+                    }
+                    Some(Binding::Scalar(var_name)) => {
+                        let target_vid = interner.get_or_intern(var_name)?;
+                        let existing_col = rel.col_index(target_vid);
+                        let mut out_vars = rel.vars.clone();
+                        if existing_col.is_none() {
+                            out_vars.push(target_vid);
+                        }
+                        if rel.is_empty() {
+                            return Ok(Relation::empty(out_vars));
+                        }
+                        let mut out = Relation::with_capacity(out_vars.clone(), rel.rows);
+                        let mut row_buf = Vec::with_capacity(out_vars.len());
+                        for r in 0..rel.rows {
+                            if (r & 0xFF) == 0 {
+                                check_deadline(deadline)?;
+                            }
+                            let row = rel.row(r);
+                            let eid_opt = self.resolve_db_builtin_entity(
+                                target_view,
+                                e_term,
+                                row,
+                                rel,
+                                interner,
+                                active_schema,
+                                use_now_indexes,
+                                many_attrs,
+                            )?;
+                            let (_, aid_opt) = resolve_attr_term_for_row(
+                                a_term,
+                                row,
+                                rel,
+                                interner,
+                                active_schema,
+                            )?;
+                            let is_missing = match (eid_opt, aid_opt) {
+                                (Some(eid), Some(aid)) => self
+                                    .lookup_entity_attr_values(
+                                        target_view,
+                                        active_schema,
+                                        eid,
+                                        aid,
+                                        use_now_indexes,
+                                        many_attrs,
+                                    )?
+                                    .is_empty(),
+                                _ => true,
+                            };
+                            let val = Value::Boolean(is_missing);
+                            if let Some(existing_idx) = existing_col {
+                                if values_pred_equal(&row[existing_idx], &val) {
+                                    out.push_row_slice(row);
+                                }
+                            } else {
+                                row_buf.clear();
+                                row_buf.extend_from_slice(row);
+                                row_buf.push(val);
+                                out.push_row_slice(&row_buf);
+                            }
+                        }
+                        Ok(out)
+                    }
+                    _ => Err(MesoError::PlanError(
+                        "missing? supports only predicate or scalar binding".into(),
+                    )),
+                }
+            }
+
+            "get-else" => {
+                if rest_args.len() != 3 {
+                    return Err(MesoError::InvalidQuery(
+                        "get-else expects ($ ?e :attr default) or (?e :attr default)".into(),
+                    ));
+                }
+                let e_term = &rest_args[0];
+                let a_term = &rest_args[1];
+                let default_term = &rest_args[2];
+
+                let target_var = match binding {
+                    Some(Binding::Scalar(v)) => Some(v),
+                    None => None,
+                    _ => {
+                        return Err(MesoError::PlanError(
+                            "get-else requires a scalar binding".into(),
+                        ));
+                    }
+                };
+
+                let (existing_col, out_vars) = if let Some(vname) = target_var {
+                    let vid = interner.get_or_intern(vname)?;
+                    let existing = rel.col_index(vid);
+                    let mut vars = rel.vars.clone();
+                    if existing.is_none() {
+                        vars.push(vid);
+                    }
+                    (existing, vars)
+                } else {
+                    (None, rel.vars.clone())
+                };
+
+                if rel.is_empty() {
+                    return Ok(Relation::empty(out_vars));
+                }
+
+                let mut out = Relation::with_capacity(out_vars.clone(), rel.rows);
+                let mut row_buf = Vec::with_capacity(out_vars.len());
+
+                for r in 0..rel.rows {
+                    if (r & 0xFF) == 0 {
+                        check_deadline(deadline)?;
+                    }
+                    let row = rel.row(r);
+                    let eid_opt = self.resolve_db_builtin_entity(
+                        target_view,
+                        e_term,
+                        row,
+                        rel,
+                        interner,
+                        active_schema,
+                        use_now_indexes,
+                        many_attrs,
+                    )?;
+                    let (_, aid_opt) =
+                        resolve_attr_term_for_row(a_term, row, rel, interner, active_schema)?;
+
+                    let mut found_val: Option<Value> = None;
+                    if let (Some(eid), Some(aid)) = (eid_opt, aid_opt) {
+                        let mut vals = self.lookup_entity_attr_values(
+                            target_view,
+                            active_schema,
+                            eid,
+                            aid,
+                            use_now_indexes,
+                            many_attrs,
+                        )?;
+                        if !vals.is_empty() {
+                            vals.sort();
+                            found_val = vals.into_iter().next();
+                        }
+                    }
+
+                    let resolved_val = match found_val {
+                        Some(v) => Some(v),
+                        None => eval_term_for_row(default_term, row, rel, interner)?,
+                    };
+
+                    if let Some(val) = resolved_val {
+                        if target_var.is_none() {
+                            if val == Value::Boolean(true) {
+                                out.push_row_slice(row);
+                            }
+                        } else if let Some(existing_idx) = existing_col {
+                            if values_pred_equal(&row[existing_idx], &val) {
+                                out.push_row_slice(row);
+                            }
+                        } else {
+                            row_buf.clear();
+                            row_buf.extend_from_slice(row);
+                            row_buf.push(val);
+                            out.push_row_slice(&row_buf);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+
+            "get-some" => {
+                if rest_args.len() < 2 {
+                    return Err(MesoError::InvalidQuery(
+                        "get-some expects ($ ?e :a1 ...) or (?e :a1 ...)".into(),
+                    ));
+                }
+                let e_term = &rest_args[0];
+                let attr_terms = &rest_args[1..];
+
+                match binding {
+                    Some(Binding::Tuple(var_names)) if var_names.len() == 2 => {
+                        let mut target_cols: Vec<(VarId, Option<usize>)> = Vec::with_capacity(2);
+                        let mut out_vars = rel.vars.clone();
+                        for vname in var_names {
+                            let vid = interner.get_or_intern(vname)?;
+                            let existing = out_vars.iter().position(|&v| v == vid);
+                            if existing.is_none() {
+                                out_vars.push(vid);
+                            }
+                            target_cols.push((vid, existing));
+                        }
+
+                        if rel.is_empty() {
+                            return Ok(Relation::empty(out_vars));
+                        }
+
+                        let mut out = Relation::with_capacity(out_vars.clone(), rel.rows);
+                        let mut row_buf = Vec::with_capacity(out_vars.len());
+
+                        for r in 0..rel.rows {
+                            if (r & 0xFF) == 0 {
+                                check_deadline(deadline)?;
+                            }
+                            let row = rel.row(r);
+                            let Some(eid) = self.resolve_db_builtin_entity(
+                                target_view,
+                                e_term,
+                                row,
+                                rel,
+                                interner,
+                                active_schema,
+                                use_now_indexes,
+                                many_attrs,
+                            )?
+                            else {
+                                continue;
+                            };
+
+                            let mut matched_pair: Option<(Value, Value)> = None;
+                            for a_term in attr_terms {
+                                let (attr_val, aid_opt) = resolve_attr_term_for_row(
+                                    a_term,
+                                    row,
+                                    rel,
+                                    interner,
+                                    active_schema,
+                                )?;
+                                if let Some(aid) = aid_opt {
+                                    let mut vals = self.lookup_entity_attr_values(
+                                        target_view,
+                                        active_schema,
+                                        eid,
+                                        aid,
+                                        use_now_indexes,
+                                        many_attrs,
+                                    )?;
+                                    if !vals.is_empty() {
+                                        vals.sort();
+                                        if let Some(first_val) = vals.into_iter().next() {
+                                            matched_pair = Some((attr_val, first_val));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let Some((attr_val, val)) = matched_pair {
+                                row_buf.clear();
+                                row_buf.extend_from_slice(row);
+                                let mut matches_existing = true;
+                                for ((_, existing), elem) in target_cols.iter().zip([attr_val, val])
+                                {
+                                    if let Some(idx) = existing {
+                                        if !values_pred_equal(&row_buf[*idx], &elem) {
+                                            matches_existing = false;
+                                            break;
+                                        }
+                                    } else {
+                                        row_buf.push(elem);
+                                    }
+                                }
+                                if matches_existing {
+                                    out.push_row_slice(&row_buf);
+                                }
+                            }
+                        }
+                        Ok(out)
+                    }
+                    Some(Binding::Scalar(var_name)) => {
+                        let target_vid = interner.get_or_intern(var_name)?;
+                        let existing_col = rel.col_index(target_vid);
+                        let mut out_vars = rel.vars.clone();
+                        if existing_col.is_none() {
+                            out_vars.push(target_vid);
+                        }
+
+                        if rel.is_empty() {
+                            return Ok(Relation::empty(out_vars));
+                        }
+
+                        let mut out = Relation::with_capacity(out_vars.clone(), rel.rows);
+                        let mut row_buf = Vec::with_capacity(out_vars.len());
+
+                        for r in 0..rel.rows {
+                            if (r & 0xFF) == 0 {
+                                check_deadline(deadline)?;
+                            }
+                            let row = rel.row(r);
+                            let Some(eid) = self.resolve_db_builtin_entity(
+                                target_view,
+                                e_term,
+                                row,
+                                rel,
+                                interner,
+                                active_schema,
+                                use_now_indexes,
+                                many_attrs,
+                            )?
+                            else {
+                                continue;
+                            };
+
+                            for a_term in attr_terms {
+                                let (attr_val, aid_opt) = resolve_attr_term_for_row(
+                                    a_term,
+                                    row,
+                                    rel,
+                                    interner,
+                                    active_schema,
+                                )?;
+                                if let Some(aid) = aid_opt {
+                                    let mut vals = self.lookup_entity_attr_values(
+                                        target_view,
+                                        active_schema,
+                                        eid,
+                                        aid,
+                                        use_now_indexes,
+                                        many_attrs,
+                                    )?;
+                                    if !vals.is_empty() {
+                                        vals.sort();
+                                        if let Some(first_val) = vals.into_iter().next() {
+                                            let pair = Value::List(vec![attr_val, first_val]);
+                                            if let Some(existing_idx) = existing_col {
+                                                if values_pred_equal(&row[existing_idx], &pair) {
+                                                    out.push_row_slice(row);
+                                                }
+                                            } else {
+                                                row_buf.clear();
+                                                row_buf.extend_from_slice(row);
+                                                row_buf.push(pair);
+                                                out.push_row_slice(&row_buf);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(out)
+                    }
+                    _ => Err(MesoError::PlanError(
+                        "get-some requires a 2-tuple [?attr ?v] or scalar binding".into(),
+                    )),
+                }
+            }
+
+            _ => Err(MesoError::PlanError(format!(
+                "Unknown DB built-in function: {}",
+                fn_name
+            ))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn probe_now_index(
         &self,
         current_rel: &Relation,
@@ -1441,16 +2278,21 @@ impl<'a> QueryPlanner<'a> {
             let resolved_a: Option<AttributeId> = if let Some(attr) = a_const {
                 Some(attr.id)
             } else if let Some(ci) = a_col {
-                let Some(aid_u64) = value_as_entity_id(&base_row[ci]) else {
-                    continue;
-                };
-                let Ok(aid) = AttributeId::try_from(aid_u64) else {
-                    continue;
-                };
-                if active_schema.get_by_id(aid).is_none() {
-                    continue;
+                match &base_row[ci] {
+                    Value::Keyword(kw) => active_schema.get_id(kw),
+                    other => {
+                        let Some(aid_u64) = value_as_entity_id(other) else {
+                            continue;
+                        };
+                        let Ok(aid) = AttributeId::try_from(aid_u64) else {
+                            continue;
+                        };
+                        if active_schema.get_by_id(aid).is_none() {
+                            continue;
+                        }
+                        Some(aid)
+                    }
                 }
-                Some(aid)
             } else {
                 None
             };
@@ -1462,10 +2304,14 @@ impl<'a> QueryPlanner<'a> {
                 {
                     return;
                 }
-                if let Some(ci) = a_col
-                    && !values_join_equal(&base_row[ci], &Value::Int64(i64::from(cand_a)))
-                {
-                    return;
+                if let Some(ci) = a_col {
+                    let a_matches = match &base_row[ci] {
+                        Value::Keyword(kw) => active_schema.get_id(kw) == Some(cand_a),
+                        other => values_join_equal(other, &Value::Int64(i64::from(cand_a))),
+                    };
+                    if !a_matches {
+                        return;
+                    }
                 }
                 if let Some(ci) = v_col
                     && !values_join_equal(&base_row[ci], &cand_v)
@@ -2447,10 +3293,142 @@ fn clauses_use_tx_or_op(clauses: &[WhereClause]) -> bool {
 }
 
 #[inline]
+fn is_db_builtin_function(fn_name: &str) -> bool {
+    matches!(fn_name, "get-else" | "get-some" | "missing?")
+}
+
+fn validate_term_vars_bound(
+    term: &Term,
+    fn_name: &str,
+    rel: &Relation,
+    interner: &VarInterner,
+) -> Result<(), MesoError> {
+    match term {
+        Term::Variable(v) => {
+            let bound = interner
+                .lookup(v)
+                .is_some_and(|vid| rel.col_index(vid).is_some());
+            if !bound {
+                return Err(MesoError::PlanError(format!(
+                    "Unbound variable {} in function {}",
+                    v, fn_name
+                )));
+            }
+            Ok(())
+        }
+        Term::Vector(elems) => {
+            for e in elems {
+                validate_term_vars_bound(e, fn_name, rel, interner)?;
+            }
+            Ok(())
+        }
+        Term::LookupRef(_, inner) => validate_term_vars_bound(inner, fn_name, rel, interner),
+        _ => Ok(()),
+    }
+}
+
+fn eval_term_for_row(
+    term: &Term,
+    row: &[Value],
+    rel: &Relation,
+    interner: &VarInterner,
+) -> Result<Option<Value>, MesoError> {
+    match term {
+        Term::Variable(v) => {
+            let vid = interner.lookup(v).ok_or_else(|| {
+                MesoError::PlanError(format!("Unbound variable {} in expression", v))
+            })?;
+            let ci = rel.col_index(vid).ok_or_else(|| {
+                MesoError::PlanError(format!("Unbound variable {} in expression", v))
+            })?;
+            Ok(Some(row[ci].clone()))
+        }
+        Term::Vector(elems) => {
+            let mut items = Vec::with_capacity(elems.len());
+            for e in elems {
+                let Some(v) = eval_term_for_row(e, row, rel, interner)? else {
+                    return Ok(None);
+                };
+                items.push(v);
+            }
+            Ok(Some(Value::List(items)))
+        }
+        other => Ok(literal_term_to_value(other)),
+    }
+}
+
+fn resolve_attr_term_for_row(
+    a_term: &Term,
+    row: &[Value],
+    rel: &Relation,
+    interner: &VarInterner,
+    active_schema: &SchemaMap,
+) -> Result<(Value, Option<AttributeId>), MesoError> {
+    match a_term {
+        Term::Keyword(kw) => Ok((Value::Keyword(kw.clone()), active_schema.get_id(kw))),
+        Term::Integer(id) => {
+            let aid = if *id >= 0 {
+                AttributeId::try_from(*id as u64).ok()
+            } else {
+                None
+            };
+            Ok((Value::Int64(*id), aid))
+        }
+        Term::Variable(v) => {
+            let vid = interner.lookup(v).ok_or_else(|| {
+                MesoError::PlanError(format!("Unbound variable {} in attribute position", v))
+            })?;
+            let ci = rel.col_index(vid).ok_or_else(|| {
+                MesoError::PlanError(format!("Unbound variable {} in attribute position", v))
+            })?;
+            let val = row[ci].clone();
+            let aid = match &val {
+                Value::Keyword(kw) => active_schema.get_id(kw),
+                other => value_as_entity_id(other).and_then(|u| AttributeId::try_from(u).ok()),
+            };
+            Ok((val, aid))
+        }
+        other => Err(MesoError::InvalidQuery(format!(
+            "Invalid attribute argument in DB function: {:?}",
+            other
+        ))),
+    }
+}
+
+fn coerce_value_for_attr(val: &Value, vt: &ValueType) -> Option<Value> {
+    match (vt, val) {
+        (ValueType::Boolean, Value::Boolean(b)) => Some(Value::Boolean(*b)),
+        (ValueType::Int64, Value::Int64(i)) => Some(Value::Int64(*i)),
+        (ValueType::Int64, Value::Ref(u)) => i64::try_from(*u).ok().map(Value::Int64),
+        (ValueType::Float64, Value::Float64(f)) => Some(Value::Float64(canonicalize_f64(*f))),
+        (ValueType::Float64, Value::Int64(i)) => Some(Value::Float64(canonicalize_f64(*i as f64))),
+        (ValueType::String, Value::String(s)) => Some(Value::String(s.clone())),
+        (ValueType::Ref, Value::Ref(u)) => Some(Value::Ref(*u)),
+        (ValueType::Ref, Value::Int64(i)) if *i >= 0 => Some(Value::Ref(*i as u64)),
+        (ValueType::Timestamp, Value::Timestamp(t)) => Some(Value::Timestamp(*t)),
+        (ValueType::Timestamp, Value::Int64(i)) => Some(Value::Timestamp(*i)),
+        (ValueType::Uuid, Value::Uuid(u)) => Some(Value::Uuid(*u)),
+        (ValueType::Keyword, Value::Keyword(k)) => Some(Value::Keyword(k.clone())),
+        (ValueType::Decimal, Value::Decimal { mantissa, scale }) => {
+            Some(Value::decimal(*mantissa, *scale))
+        }
+        (ValueType::Decimal, Value::Int64(i)) => Some(Value::decimal(i128::from(*i), 0)),
+        (ValueType::Bytes, Value::Bytes(b)) => Some(Value::Bytes(b.clone())),
+        _ => None,
+    }
+}
+
+#[inline]
 fn is_literal_term(term: &Term) -> bool {
     matches!(
         term,
-        Term::String(_) | Term::Integer(_) | Term::Float(_) | Term::Boolean(_) | Term::Keyword(_)
+        Term::String(_)
+            | Term::Integer(_)
+            | Term::Float(_)
+            | Term::Boolean(_)
+            | Term::Keyword(_)
+            | Term::Timestamp(_)
+            | Term::Uuid(_)
     )
 }
 
@@ -2462,6 +3440,8 @@ fn literal_term_to_value(term: &Term) -> Option<Value> {
         Term::Float(f) => Some(Value::Float64(canonicalize_f64(*f))),
         Term::Boolean(b) => Some(Value::Boolean(*b)),
         Term::Keyword(k) => Some(Value::Keyword(k.clone())),
+        Term::Timestamp(t) => Some(Value::Timestamp(*t)),
+        Term::Uuid(u) => Some(Value::Uuid(*u)),
         _ => None,
     }
 }
@@ -2474,7 +3454,9 @@ fn coerce_literal_for_attr(term: &Term, vt: &ValueType) -> Option<Value> {
         (ValueType::Float64, Term::Integer(i)) => Some(Value::Float64(canonicalize_f64(*i as f64))),
         (ValueType::String, Term::String(s)) => Some(Value::String(s.clone())),
         (ValueType::Ref, Term::Integer(i)) if *i >= 0 => Some(Value::Ref(*i as u64)),
+        (ValueType::Timestamp, Term::Timestamp(t)) => Some(Value::Timestamp(*t)),
         (ValueType::Timestamp, Term::Integer(i)) => Some(Value::Timestamp(*i)),
+        (ValueType::Uuid, Term::Uuid(u)) => Some(Value::Uuid(*u)),
         (ValueType::Keyword, Term::Keyword(k)) => Some(Value::Keyword(k.clone())),
         _ => None,
     }
@@ -2485,6 +3467,8 @@ fn untyped_literal_matches(term: &Term, val: &Value) -> bool {
         Term::String(s) => matches!(val, Value::String(vs) if vs == s),
         Term::Keyword(k) => matches!(val, Value::Keyword(vk) if vk == k),
         Term::Boolean(b) => matches!(val, Value::Boolean(vb) if vb == b),
+        Term::Timestamp(t) => matches!(val, Value::Timestamp(vt) if vt == t),
+        Term::Uuid(u) => matches!(val, Value::Uuid(vu) if vu == u),
         Term::Float(f) => match val {
             Value::Float64(vf) => canonicalize_f64(*vf).to_bits() == canonicalize_f64(*f).to_bits(),
             _ => false,
@@ -2618,6 +3602,11 @@ fn collect_positive_vars_in_clause(
         WhereClause::DataPattern {
             e, a, v, tx, op, ..
         } => {
+            if let Term::LookupRef(_, inner) = e
+                && let Term::Variable(name) = inner.as_ref()
+            {
+                let _ = interner.get_or_intern(name)?;
+            }
             for t in [Some(e), Some(a), Some(v), tx.as_ref(), op.as_ref()]
                 .into_iter()
                 .flatten()
@@ -2645,6 +3634,7 @@ fn collect_positive_vars_in_clause(
                             intern_term_vars(e, interner)?;
                         }
                     }
+                    Term::LookupRef(_, inner) => intern_term_vars(inner, interner)?,
                     _ => {}
                 }
                 Ok(())
@@ -2736,6 +3726,11 @@ fn collect_all_var_names_in_clauses(clauses: &[WhereClause], out: &mut Vec<Strin
             WhereClause::DataPattern {
                 e, a, v, tx, op, ..
             } => {
+                if let Term::LookupRef(_, inner) = e
+                    && let Term::Variable(s) = inner.as_ref()
+                {
+                    push_unique(out, s);
+                }
                 for t in [Some(e), Some(a), Some(v), tx.as_ref(), op.as_ref()]
                     .into_iter()
                     .flatten()
@@ -2765,6 +3760,7 @@ fn collect_all_var_names_in_clauses(clauses: &[WhereClause], out: &mut Vec<Strin
                                 collect_term_vars(e, out);
                             }
                         }
+                        Term::LookupRef(_, inner) => collect_term_vars(inner, out),
                         _ => {}
                     }
                 }
@@ -2979,6 +3975,7 @@ fn compute_avet_sort_bounds(bounds: &[RangeBound], vt: &ValueType) -> Option<(u6
             (ValueType::Keyword, Value::Keyword(k)) => Some(Value::Keyword(k.clone())),
             (ValueType::Timestamp, Value::Int64(i)) => Some(Value::Timestamp(*i)),
             (ValueType::Timestamp, Value::Timestamp(t)) => Some(Value::Timestamp(*t)),
+            (ValueType::Uuid, Value::Uuid(u)) => Some(Value::Uuid(*u)),
             (ValueType::Ref, Value::Int64(i)) if *i >= 0 => Some(Value::Ref(*i as u64)),
             (ValueType::Ref, Value::Ref(u)) => Some(Value::Ref(*u)),
             (ValueType::Decimal, Value::Int64(i)) => Some(Value::decimal(i128::from(*i), 0)),

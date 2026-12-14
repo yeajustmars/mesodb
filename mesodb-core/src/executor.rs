@@ -12,7 +12,7 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use chrono::{DateTime, Datelike, Timelike};
-use std::{cmp::Ordering, sync::Arc, time::Instant};
+use std::{cmp::Ordering, collections::BTreeSet, sync::Arc, time::Instant};
 
 use crate::{
     ast::{Binding, FindReturnShape, FindSpec, Query, SortDir, Term},
@@ -1654,23 +1654,73 @@ pub enum AggKind {
     Min,
     Max,
     Avg,
+    Distinct,
+    Median,
+    Variance,
+    Stddev,
+    MinN(usize),
+    MaxN(usize),
+    SampleN(usize),
 }
 
 impl AggKind {
-    pub fn parse(func: &str) -> Result<Self, MesoError> {
-        match func.to_ascii_lowercase().as_str() {
-            "count" => Ok(AggKind::Count),
-            "count-distinct" | "count_distinct" => Ok(AggKind::CountDistinct),
-            "sum" => Ok(AggKind::Sum),
-            "min" => Ok(AggKind::Min),
-            "max" => Ok(AggKind::Max),
-            "avg" => Ok(AggKind::Avg),
+    pub fn parse(func: &str, param: Option<usize>) -> Result<Self, MesoError> {
+        if param == Some(0) {
+            return Err(MesoError::InvalidQuery(format!(
+                "Parametric aggregate '{}' count must be positive",
+                func
+            )));
+        }
+        match (func.to_ascii_lowercase().as_str(), param) {
+            ("count", None) => Ok(AggKind::Count),
+            ("count-distinct" | "count_distinct", None) => Ok(AggKind::CountDistinct),
+            ("sum", None) => Ok(AggKind::Sum),
+            ("avg", None) => Ok(AggKind::Avg),
+            ("distinct", None) => Ok(AggKind::Distinct),
+            ("median", None) => Ok(AggKind::Median),
+            ("variance", None) => Ok(AggKind::Variance),
+            ("stddev", None) => Ok(AggKind::Stddev),
+            ("min", None) => Ok(AggKind::Min),
+            ("min", Some(n)) => Ok(AggKind::MinN(n)),
+            ("max", None) => Ok(AggKind::Max),
+            ("max", Some(n)) => Ok(AggKind::MaxN(n)),
+            ("sample", Some(n)) => Ok(AggKind::SampleN(n)),
+            ("sample", None) => Err(MesoError::PlanError(
+                "Aggregate 'sample' requires a count parameter, e.g. (sample 5 ?x)".into(),
+            )),
+            (name, Some(_)) => Err(MesoError::PlanError(format!(
+                "Aggregate '{}' does not accept a count parameter",
+                name
+            ))),
             _ => Err(MesoError::PlanError(format!(
                 "Unknown aggregate function: {}",
                 func
             ))),
         }
     }
+}
+
+#[inline]
+fn value_as_finite_f64(val: &Value) -> Option<f64> {
+    match val {
+        Value::Int64(i) => Some(*i as f64),
+        Value::Ref(u) => Some(*u as f64),
+        Value::Float64(f) if f.is_finite() => Some(*f),
+        Value::Decimal { mantissa, scale } => {
+            let f = decimal_to_f64(*mantissa, *scale);
+            f.is_finite().then_some(f)
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 #[derive(Clone, Debug)]
@@ -1688,7 +1738,32 @@ pub enum AggAccumulator {
     Sum(SumState),
     Min(Option<Value>),
     Max(Option<Value>),
-    Avg { sum: f64, count: u64 },
+    Avg {
+        sum: f64,
+        count: u64,
+    },
+    Distinct(BTreeSet<Value>),
+    Median(Vec<f64>),
+    Welford {
+        count: u64,
+        mean: f64,
+        m2: f64,
+        is_stddev: bool,
+    },
+    MinN {
+        n: usize,
+        set: BTreeSet<Value>,
+    },
+    MaxN {
+        n: usize,
+        set: BTreeSet<Value>,
+    },
+    SampleN {
+        k: usize,
+        seen: u64,
+        rng_state: u64,
+        reservoir: Vec<Value>,
+    },
 }
 
 impl AggAccumulator {
@@ -1700,6 +1775,34 @@ impl AggAccumulator {
             AggKind::Min => AggAccumulator::Min(None),
             AggKind::Max => AggAccumulator::Max(None),
             AggKind::Avg => AggAccumulator::Avg { sum: 0.0, count: 0 },
+            AggKind::Distinct => AggAccumulator::Distinct(BTreeSet::new()),
+            AggKind::Median => AggAccumulator::Median(Vec::new()),
+            AggKind::Variance => AggAccumulator::Welford {
+                count: 0,
+                mean: 0.0,
+                m2: 0.0,
+                is_stddev: false,
+            },
+            AggKind::Stddev => AggAccumulator::Welford {
+                count: 0,
+                mean: 0.0,
+                m2: 0.0,
+                is_stddev: true,
+            },
+            AggKind::MinN(n) => AggAccumulator::MinN {
+                n,
+                set: BTreeSet::new(),
+            },
+            AggKind::MaxN(n) => AggAccumulator::MaxN {
+                n,
+                set: BTreeSet::new(),
+            },
+            AggKind::SampleN(k) => AggAccumulator::SampleN {
+                k,
+                seen: 0,
+                rng_state: 0x243f_6a88_85a3_08d3 ^ (k as u64),
+                reservoir: Vec::with_capacity(k.min(1024)),
+            },
         }
     }
 
@@ -1831,16 +1934,66 @@ impl AggAccumulator {
                 }
             }
             AggAccumulator::Avg { sum, count } => {
-                let numeric = match val {
-                    Value::Int64(i) => Some(*i as f64),
-                    Value::Ref(u) => Some(*u as f64),
-                    Value::Float64(f) if !f.is_nan() => Some(*f),
-                    Value::Decimal { mantissa, scale } => Some(decimal_to_f64(*mantissa, *scale)),
-                    _ => None,
-                };
-                if let Some(n) = numeric {
+                if let Some(n) = value_as_finite_f64(val) {
                     *sum += n;
                     *count += 1;
+                }
+            }
+            AggAccumulator::Distinct(set) => {
+                set.insert(val.clone());
+            }
+            AggAccumulator::Median(vals) => {
+                if let Some(n) = value_as_finite_f64(val) {
+                    vals.push(n);
+                }
+            }
+            AggAccumulator::Welford {
+                count, mean, m2, ..
+            } => {
+                if let Some(x) = value_as_finite_f64(val) {
+                    *count += 1;
+                    let delta = x - *mean;
+                    *mean += delta / (*count as f64);
+                    let delta2 = x - *mean;
+                    *m2 += delta * delta2;
+                }
+            }
+            AggAccumulator::MinN { n, set } => {
+                if let Value::Float64(f) = val
+                    && f.is_nan()
+                {
+                    return;
+                }
+                set.insert(val.clone());
+                while set.len() > *n {
+                    let _ = set.pop_last();
+                }
+            }
+            AggAccumulator::MaxN { n, set } => {
+                if let Value::Float64(f) = val
+                    && f.is_nan()
+                {
+                    return;
+                }
+                set.insert(val.clone());
+                while set.len() > *n {
+                    let _ = set.pop_first();
+                }
+            }
+            AggAccumulator::SampleN {
+                k,
+                seen,
+                rng_state,
+                reservoir,
+            } => {
+                *seen += 1;
+                if reservoir.len() < *k {
+                    reservoir.push(val.clone());
+                } else if *k > 0 {
+                    let j = (splitmix64(rng_state) % *seen) as usize;
+                    if j < *k {
+                        reservoir[j] = val.clone();
+                    }
                 }
             }
         }
@@ -1862,6 +2015,61 @@ impl AggAccumulator {
                     None
                 } else {
                     Some(Value::Float64(canonicalize_f64(*sum / (*count as f64))))
+                }
+            }
+            AggAccumulator::Distinct(set) => {
+                if set.is_empty() {
+                    None
+                } else {
+                    Some(Value::List(set.iter().cloned().collect()))
+                }
+            }
+            AggAccumulator::Median(vals) => {
+                if vals.is_empty() {
+                    return None;
+                }
+                let mut sorted = vals.clone();
+                sorted.sort_by(f64::total_cmp);
+                let len = sorted.len();
+                let med = if len % 2 == 1 {
+                    sorted[len / 2]
+                } else {
+                    (sorted[len / 2 - 1] + sorted[len / 2]) / 2.0
+                };
+                Some(Value::Float64(canonicalize_f64(med)))
+            }
+            AggAccumulator::Welford {
+                count,
+                m2,
+                is_stddev,
+                ..
+            } => {
+                if *count == 0 {
+                    return None;
+                }
+                let var = (*m2 / (*count as f64)).max(0.0);
+                let out = if *is_stddev { var.sqrt() } else { var };
+                Some(Value::Float64(canonicalize_f64(out)))
+            }
+            AggAccumulator::MinN { set, .. } => {
+                if set.is_empty() {
+                    None
+                } else {
+                    Some(Value::List(set.iter().cloned().collect()))
+                }
+            }
+            AggAccumulator::MaxN { set, .. } => {
+                if set.is_empty() {
+                    None
+                } else {
+                    Some(Value::List(set.iter().rev().cloned().collect()))
+                }
+            }
+            AggAccumulator::SampleN { reservoir, .. } => {
+                if reservoir.is_empty() {
+                    None
+                } else {
+                    Some(Value::List(reservoir.clone()))
                 }
             }
         }
@@ -2034,21 +2242,20 @@ pub fn project_query_rows(
                     });
                 }
             }
-            FindSpec::Aggregate {
-                func,
-                arg,
-                param: _,
-            } => {
-                let kind = AggKind::parse(func)?;
+            FindSpec::Aggregate { func, arg, param } => {
+                let kind = AggKind::parse(func, *param)?;
                 let vid = interner.lookup(arg).ok_or_else(|| {
                     MesoError::PlanError(format!("Unbound aggregate variable: {}", arg))
                 })?;
                 let ci = rel.col_index(vid).ok_or_else(|| {
                     MesoError::PlanError(format!("Unbound aggregate variable: {}", arg))
                 })?;
+                let default_name = match param {
+                    Some(n) => format!("{}_{}_{}", func, n, arg.replace('?', "")),
+                    None => format!("{}_{}", func, arg.replace('?', "")),
+                };
                 resolved_finds.push(ResolvedFind::Agg {
-                    col_name: override_name
-                        .unwrap_or_else(|| format!("{}_{}", func, arg.replace('?', ""))),
+                    col_name: override_name.unwrap_or(default_name),
                     kind,
                     col_idx: ci,
                 });
