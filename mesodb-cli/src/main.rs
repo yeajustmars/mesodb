@@ -9,7 +9,6 @@ use mesodb_doc::print_doc_to_terminal;
 mod commands;
 mod edn;
 mod repl;
-mod tutor;
 
 #[derive(Parser, Debug)]
 #[command(name = "mesodb", version, about = "MesoDB Interactive Thin Client")]
@@ -32,7 +31,6 @@ enum Commands {
 pub enum SessionState {
     Disconnected,
     Connected { uri: String, client: Client },
-    Tutor(Box<tutor::TutorSession>),
 }
 
 #[tokio::main]
@@ -87,7 +85,6 @@ async fn main() -> color_eyre::Result<()> {
         let prompt_str = match &session {
             SessionState::Disconnected => "meso(offline)".to_string(),
             SessionState::Connected { .. } => "meso(active)".to_string(),
-            SessionState::Tutor(_) => "meso(tutor)".to_string(), // Update this line!
         };
 
         let prompt = repl::MesoPrompt::new(prompt_str);
@@ -108,15 +105,6 @@ async fn main() -> color_eyre::Result<()> {
                     break;
                 }
 
-                // 2. State Interceptors (Tutor gets first dibs)
-                if let SessionState::Tutor(ref mut tutor_session) = session {
-                    let is_active = tutor_session.process_input(input).await; // <-- Added .await
-                    if !is_active {
-                        session = SessionState::Disconnected;
-                    }
-                    continue;
-                }
-
                 // 3. Normal Meta-Commands (Shell Control)
                 if input.starts_with('.') {
                     match cmd {
@@ -127,12 +115,6 @@ async fn main() -> color_eyre::Result<()> {
                             print_doc_to_terminal(name)?
                         }
                         ".help" => println!("TODO: impl help"),
-                        ".learn" => {
-                            let session_machine =
-                                tutor::TutorSession::new(tutor::hr_story::build()).await;
-                            session_machine.start();
-                            session = SessionState::Tutor(Box::new(session_machine)); // Box it!
-                        }
                         _ => eprintln!("Unknown shell command. Type .doc for help."),
                     }
                     continue;
@@ -154,7 +136,6 @@ async fn main() -> color_eyre::Result<()> {
                         SessionState::Disconnected => {
                             eprintln!("⚠️ Not Connected. Use .connect :host <uri> or .learn.")
                         }
-                        SessionState::Tutor(_) => unreachable!(), // Already handled by Block 2
                     }
                 } else {
                     eprintln!(
