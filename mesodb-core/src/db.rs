@@ -1963,7 +1963,7 @@ impl MesoDb {
             ..Default::default()
         };
         let batches = self.query_with_options(query_str, opts).await?;
-        Ok(formatter::to_json_string(&batches, &ast.find))
+        Ok(formatter::to_json_string_for_query(&batches, &ast))
     }
 
     pub async fn query_json_with_options(
@@ -1974,7 +1974,7 @@ impl MesoDb {
         let ast = parser::parse_query(query_str)?;
         options.format = OutputFormat::Json; // Enforce JSON for this pipeline
         let batches = self.query_with_options(query_str, options).await?;
-        Ok(formatter::to_json_string(&batches, &ast.find))
+        Ok(formatter::to_json_string_for_query(&batches, &ast))
     }
 
     pub async fn query_edn(&self, query_str: &str) -> Result<String> {
@@ -1984,7 +1984,7 @@ impl MesoDb {
             ..Default::default()
         };
         let batches = self.query_with_options(query_str, opts).await?;
-        Ok(formatter::to_edn_string(&batches, &ast.find))
+        Ok(formatter::to_edn_string_for_query(&batches, &ast))
     }
 
     pub async fn query_edn_with_options(
@@ -1995,7 +1995,7 @@ impl MesoDb {
         let ast = parser::parse_query(query_str)?;
         options.format = OutputFormat::Edn; // Enforce EDN for this pipeline
         let batches = self.query_with_options(query_str, options).await?;
-        Ok(formatter::to_edn_string(&batches, &ast.find))
+        Ok(formatter::to_edn_string_for_query(&batches, &ast))
     }
 
     // =====================================================================
@@ -2029,7 +2029,7 @@ impl MesoDb {
             ..Default::default()
         };
         let batches = self.query_with_options(query_str, opts).await?;
-        Ok(formatter::to_json_string(&batches, &ast.find))
+        Ok(formatter::to_json_string_for_query(&batches, &ast))
     }
 
     pub async fn history_edn(&self, query_str: &str) -> Result<String> {
@@ -2040,7 +2040,7 @@ impl MesoDb {
             ..Default::default()
         };
         let batches = self.query_with_options(query_str, opts).await?;
-        Ok(formatter::to_edn_string(&batches, &ast.find))
+        Ok(formatter::to_edn_string_for_query(&batches, &ast))
     }
 
     fn seal_pending_flush(&self) -> Result<Option<FlushPayload>> {
@@ -2263,7 +2263,7 @@ impl SpeculativeDb {
             ..Default::default()
         };
         let batches = self.query_with_options(query_str, opts).await?;
-        Ok(formatter::to_json_string(&batches, &ast.find))
+        Ok(formatter::to_json_string_for_query(&batches, &ast))
     }
 
     pub async fn query_json_with_options(
@@ -2274,7 +2274,7 @@ impl SpeculativeDb {
         let ast = parser::parse_query(query_str)?;
         options.format = OutputFormat::Json;
         let batches = self.query_with_options(query_str, options).await?;
-        Ok(formatter::to_json_string(&batches, &ast.find))
+        Ok(formatter::to_json_string_for_query(&batches, &ast))
     }
 
     pub async fn query_edn(&self, query_str: &str) -> Result<String> {
@@ -2284,7 +2284,7 @@ impl SpeculativeDb {
             ..Default::default()
         };
         let batches = self.query_with_options(query_str, opts).await?;
-        Ok(formatter::to_edn_string(&batches, &ast.find))
+        Ok(formatter::to_edn_string_for_query(&batches, &ast))
     }
 
     pub async fn query_edn_with_options(
@@ -2295,7 +2295,7 @@ impl SpeculativeDb {
         let ast = parser::parse_query(query_str)?;
         options.format = OutputFormat::Edn;
         let batches = self.query_with_options(query_str, options).await?;
-        Ok(formatter::to_edn_string(&batches, &ast.find))
+        Ok(formatter::to_edn_string_for_query(&batches, &ast))
     }
 
     pub async fn history(&self, query_str: &str) -> Result<Vec<RecordBatch>> {
@@ -2325,7 +2325,7 @@ impl SpeculativeDb {
             ..Default::default()
         };
         let batches = self.query_with_options(query_str, opts).await?;
-        Ok(formatter::to_json_string(&batches, &ast.find))
+        Ok(formatter::to_json_string_for_query(&batches, &ast))
     }
 
     pub async fn history_edn(&self, query_str: &str) -> Result<String> {
@@ -2336,7 +2336,7 @@ impl SpeculativeDb {
             ..Default::default()
         };
         let batches = self.query_with_options(query_str, opts).await?;
-        Ok(formatter::to_edn_string(&batches, &ast.find))
+        Ok(formatter::to_edn_string_for_query(&batches, &ast))
     }
 }
 

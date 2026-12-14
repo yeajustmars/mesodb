@@ -6,17 +6,19 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use crate::{
-    ast::{FindSpec, InSpec, Query, RuleDef, RuleSet, Term, WhereClause},
+    ast::{FindReturnShape, FindSpec, InSpec, Query, RuleDef, RuleSet, Term, WhereClause},
     bitmap::hash_value,
     db::{OutputFormat, QueryInput, WorldView},
     error::MesoError,
     executor::{
-        AggAccumulator, AggKind, Relation, VarId, VarInterner, anti_join, compare_values_pred,
-        eval_function_clause, hash_join, materialize_query_output, union_relations_dedup,
-        value_as_entity_id, values_join_equal, values_to_arrow_column,
+        AggAccumulator, AggKind, Relation, VarId, VarInterner, anti_join_with_deadline,
+        check_deadline, compare_values_pred, eval_function_clause, hash_join_with_deadline,
+        project_query_rows, rows_to_record_batches, union_relations_dedup, value_as_entity_id,
+        values_join_equal, values_to_arrow_column,
     },
     page::{AevtKey, EavtKey, encode_value_sort_key},
     schema::{Attribute, Cardinality, SchemaMap, ValueType},
@@ -108,6 +110,12 @@ impl<'a> QueryPlanner<'a> {
     }
 
     pub fn execute_sync(&self, query: &Query) -> Result<Vec<RecordBatch>, MesoError> {
+        let deadline = match query.timeout_ms {
+            Some(0) => return Err(MesoError::InvalidQuery("Query timed out".into())),
+            Some(ms) => Some(Instant::now() + Duration::from_millis(ms)),
+            None => None,
+        };
+
         let active_schema = self.resolve_active_schema();
         let use_now_indexes = !self.history
             && self.as_of.is_none()
@@ -131,10 +139,10 @@ impl<'a> QueryPlanner<'a> {
         }
 
         let mut interner = VarInterner::new();
-        let init_rel = self.bind_in_clause(query, &mut interner)?;
+        let init_rel = self.bind_in_clause(query, &mut interner, deadline)?;
 
         let rules = if let Some(rs) = &self.ruleset {
-            self.evaluate_ruleset(rs, &active_schema, use_now_indexes, &many_attrs)?
+            self.evaluate_ruleset(rs, &active_schema, use_now_indexes, &many_attrs, deadline)?
         } else {
             AHashMap::new()
         };
@@ -147,10 +155,11 @@ impl<'a> QueryPlanner<'a> {
             use_now_indexes,
             &many_attrs,
             &rules,
+            deadline,
         )?;
 
-        materialize_query_output(
-            &query.find,
+        let projected = project_query_rows(
+            query,
             &final_rel,
             &interner,
             self.view,
@@ -158,7 +167,9 @@ impl<'a> QueryPlanner<'a> {
             &self.format,
             self.as_of,
             self.as_of_tx,
-        )
+            deadline,
+        )?;
+        rows_to_record_batches(&projected)
     }
 
     fn resolve_active_schema(&self) -> Arc<SchemaMap> {
@@ -186,6 +197,13 @@ impl<'a> QueryPlanner<'a> {
     ) -> Result<Option<Vec<RecordBatch>>, MesoError> {
         if query.find.is_empty()
             || query.where_clauses.len() != 1
+            || query.find_shape != FindReturnShape::Relation
+            || query.return_keys.is_some()
+            || !query.with_vars.is_empty()
+            || !query.order_by.is_empty()
+            || query.limit.is_some()
+            || query.offset.is_some()
+            || query.timeout_ms.is_some()
             || !query
                 .find
                 .iter()
@@ -195,12 +213,12 @@ impl<'a> QueryPlanner<'a> {
         }
 
         let WhereClause::DataPattern {
+            src: None,
             e: Term::Variable(e_var),
             a: Term::Keyword(a_kw),
             v: Term::Variable(v_var),
             tx: None,
             op: None,
-            src: None,
         } = &query.where_clauses[0]
         else {
             return Ok(None);
@@ -213,6 +231,9 @@ impl<'a> QueryPlanner<'a> {
         let a_id = active_schema
             .get_id(a_kw)
             .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", a_kw)))?;
+        let is_card_one = active_schema
+            .get_by_id(a_id)
+            .is_some_and(|attr| attr.cardinality == Cardinality::One);
 
         #[derive(Clone, Copy)]
         enum SourceSlot {
@@ -222,8 +243,14 @@ impl<'a> QueryPlanner<'a> {
 
         let mut specs: Vec<(String, AggKind, SourceSlot)> = Vec::with_capacity(query.find.len());
         let mut needs_val = false;
+        let mut safe_without_dedup = true;
         for fs in &query.find {
-            if let FindSpec::Aggregate { func, arg: var, .. } = fs {
+            if let FindSpec::Aggregate {
+                func,
+                arg: var,
+                param: None,
+            } = fs
+            {
                 let kind = AggKind::parse(func)?;
                 let slot = if var == e_var {
                     SourceSlot::Entity
@@ -236,8 +263,19 @@ impl<'a> QueryPlanner<'a> {
                         var
                     )));
                 };
+                // Only bypass pre-aggregation set dedup for duplicate-insensitive aggregates
+                // or Cardinality::One entity-slot aggregates where `e` is already unique.
+                let dup_insensitive =
+                    matches!(kind, AggKind::Min | AggKind::Max | AggKind::CountDistinct);
+                if !dup_insensitive && !(matches!(slot, SourceSlot::Entity) && is_card_one) {
+                    safe_without_dedup = false;
+                }
                 specs.push((format!("{}_{}", func, var.replace('?', "")), kind, slot));
             }
+        }
+
+        if !safe_without_dedup {
+            return Ok(None);
         }
 
         let has_ram_for_attr = self
@@ -330,6 +368,7 @@ impl<'a> QueryPlanner<'a> {
         &self,
         query: &Query,
         interner: &mut VarInterner,
+        deadline: Option<Instant>,
     ) -> Result<Relation, MesoError> {
         let Some(in_specs) = &query.in_vars else {
             if !self.inputs.is_empty() {
@@ -362,7 +401,7 @@ impl<'a> QueryPlanner<'a> {
                     let vid = interner.get_or_intern(var)?;
                     let mut single = Relation::with_capacity(vec![vid], 1);
                     single.push_row_slice(std::slice::from_ref(val));
-                    rel = hash_join(&rel, &single);
+                    rel = hash_join_with_deadline(&rel, &single, deadline)?;
                 }
                 InSpec::Collection(var) => {
                     let input = self.inputs.get(input_idx).ok_or_else(|| {
@@ -386,7 +425,7 @@ impl<'a> QueryPlanner<'a> {
                     for v in vals {
                         coll_rel.push_row_slice(std::slice::from_ref(v));
                     }
-                    rel = hash_join(&rel, &coll_rel);
+                    rel = hash_join_with_deadline(&rel, &coll_rel, deadline)?;
                 }
                 InSpec::Tuple(vars) => {
                     let input = self.inputs.get(input_idx).ok_or_else(|| {
@@ -407,7 +446,7 @@ impl<'a> QueryPlanner<'a> {
 
                     let tup_rel =
                         build_dedup_var_relation(vars, std::slice::from_ref(vals), interner)?;
-                    rel = hash_join(&rel, &tup_rel);
+                    rel = hash_join_with_deadline(&rel, &tup_rel, deadline)?;
                 }
                 InSpec::Relation(vars) => {
                     let input = self.inputs.get(input_idx).ok_or_else(|| {
@@ -445,7 +484,7 @@ impl<'a> QueryPlanner<'a> {
                     }
 
                     let in_rel = build_dedup_var_relation(vars, rows, interner)?;
-                    rel = hash_join(&rel, &in_rel);
+                    rel = hash_join_with_deadline(&rel, &in_rel, deadline)?;
                 }
             }
         }
@@ -475,6 +514,7 @@ impl<'a> QueryPlanner<'a> {
         use_now_indexes: bool,
         many_attrs: &AHashSet<AttributeId>,
         rules: &RuleStore,
+        deadline: Option<Instant>,
     ) -> Result<Relation, MesoError> {
         if clauses.is_empty() {
             return Ok(current_rel);
@@ -495,6 +535,8 @@ impl<'a> QueryPlanner<'a> {
         let mut remaining_count = clauses.len();
 
         while remaining_count > 0 {
+            check_deadline(deadline)?;
+
             let bound_set: AHashSet<VarId> = current_rel.vars.iter().copied().collect();
 
             // Union of positive variables produced by remaining unscheduled positive clauses
@@ -591,6 +633,7 @@ impl<'a> QueryPlanner<'a> {
                 use_now_indexes,
                 many_attrs,
                 rules,
+                deadline,
             )?;
         }
 
@@ -789,7 +832,10 @@ impl<'a> QueryPlanner<'a> {
         use_now_indexes: bool,
         many_attrs: &AHashSet<AttributeId>,
         rules: &RuleStore,
+        deadline: Option<Instant>,
     ) -> Result<Relation, MesoError> {
+        check_deadline(deadline)?;
+
         match clause {
             WhereClause::Function {
                 fn_name,
@@ -816,6 +862,7 @@ impl<'a> QueryPlanner<'a> {
                 active_schema,
                 use_now_indexes,
                 many_attrs,
+                deadline,
             ),
 
             WhereClause::RuleExpr { rule_name, args } => {
@@ -897,7 +944,7 @@ impl<'a> QueryPlanner<'a> {
                 };
 
                 rule_rel = rule_rel.deduplicate();
-                Ok(hash_join(&current_rel, &rule_rel))
+                hash_join_with_deadline(&current_rel, &rule_rel, deadline)
             }
 
             WhereClause::Or {
@@ -962,6 +1009,7 @@ impl<'a> QueryPlanner<'a> {
                             use_now_indexes,
                             many_attrs,
                             rules,
+                            deadline,
                         )?;
                     }
                     let mut out_vars = current_rel.vars;
@@ -995,6 +1043,7 @@ impl<'a> QueryPlanner<'a> {
                         use_now_indexes,
                         many_attrs,
                         rules,
+                        deadline,
                     )?;
 
                     if join_vars.is_some() {
@@ -1013,7 +1062,8 @@ impl<'a> QueryPlanner<'a> {
                 }
 
                 let unioned = union_relations_dedup(&branch_rels, &projected_vars);
-                Ok(hash_join(&current_rel, &unioned))
+
+                hash_join_with_deadline(&current_rel, &unioned, deadline)
             }
 
             WhereClause::Not {
@@ -1072,6 +1122,7 @@ impl<'a> QueryPlanner<'a> {
                     use_now_indexes,
                     many_attrs,
                     rules,
+                    deadline,
                 )?;
 
                 if let Some(jvars) = join_vars {
@@ -1087,7 +1138,7 @@ impl<'a> QueryPlanner<'a> {
                     }
                 }
 
-                anti_join(&current_rel, &inner_rel, &corr_vars)
+                anti_join_with_deadline(&current_rel, &inner_rel, &corr_vars, deadline)
             }
             WhereClause::And(_) => Err(MesoError::PlanError(
                 "And clause execution is not yet implemented".into(),
@@ -1116,7 +1167,10 @@ impl<'a> QueryPlanner<'a> {
         active_schema: &SchemaMap,
         use_now_indexes: bool,
         many_attrs: &AHashSet<AttributeId>,
+        deadline: Option<Instant>,
     ) -> Result<Relation, MesoError> {
+        check_deadline(deadline)?;
+
         // 1. Validate constant terms & resolve schema attribute upfront
         let e_const: Option<Option<EntityId>> = match e_term {
             Term::Integer(id) => {
@@ -1281,6 +1335,7 @@ impl<'a> QueryPlanner<'a> {
                     v_var,
                     v_col_in_curr,
                     active_schema,
+                    deadline,
                 );
             }
 
@@ -1295,8 +1350,9 @@ impl<'a> QueryPlanner<'a> {
                 v_var,
                 static_ranges,
                 active_schema,
+                deadline,
             )?;
-            return Ok(hash_join(&current_rel, &pat_rel));
+            return hash_join_with_deadline(&current_rel, &pat_rel, deadline);
         }
 
         // --- TEMPORAL / HISTORY MODE EXECUTION ---
@@ -1316,9 +1372,10 @@ impl<'a> QueryPlanner<'a> {
             static_ranges,
             active_schema,
             many_attrs,
+            deadline,
         )?;
 
-        Ok(hash_join(&current_rel, &pat_rel))
+        hash_join_with_deadline(&current_rel, &pat_rel, deadline)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1336,6 +1393,7 @@ impl<'a> QueryPlanner<'a> {
         v_var: Option<VarId>,
         v_col: Option<usize>,
         active_schema: &SchemaMap,
+        deadline: Option<Instant>,
     ) -> Result<Relation, MesoError> {
         let mut out_vars = current_rel.vars.clone();
         let e_new_pos = append_new_var(&mut out_vars, e_var);
@@ -1346,6 +1404,10 @@ impl<'a> QueryPlanner<'a> {
         let mut row_buf = vec![Value::Boolean(false); out_vars.len()];
 
         for r in 0..current_rel.rows {
+            if (r & 0xFF) == 0 {
+                check_deadline(deadline)?;
+            }
+
             let base_row = current_rel.row(r);
 
             let resolved_e: Option<EntityId> = if let Some(eid) = e_const {
@@ -1512,7 +1574,10 @@ impl<'a> QueryPlanner<'a> {
         v_var: Option<VarId>,
         static_ranges: &AHashMap<VarId, Vec<RangeBound>>,
         active_schema: &SchemaMap,
+        deadline: Option<Instant>,
     ) -> Result<Relation, MesoError> {
+        check_deadline(deadline)?;
+
         let mut out_vars = Vec::with_capacity(3);
         let e_pos = append_new_var(&mut out_vars, e_var);
         let a_pos = append_new_var(&mut out_vars, a_var);
@@ -1614,10 +1679,15 @@ impl<'a> QueryPlanner<'a> {
                 if v_min_sort > v_max_sort {
                     return Ok(Relation::empty(out_vars));
                 }
-                for (eid, val) in self
+                for (idx, (eid, val)) in self
                     .view
                     .now_range_scan_avet(attr.id, v_min_sort, v_max_sort)?
+                    .into_iter()
+                    .enumerate()
                 {
+                    if (idx & 0xFF) == 0 {
+                        check_deadline(deadline)?;
+                    }
                     if value_satisfies_bounds(&val, v_bounds) {
                         emit(eid, attr.id, val);
                     }
@@ -1626,15 +1696,27 @@ impl<'a> QueryPlanner<'a> {
             }
 
             // Scan attribute via AEVT (+ entity range pushdown if any)
-            for (eid, val) in now_scan_aevt_range(self.view, active_schema, attr.id, e_min, e_max)?
+            for (idx, (eid, val)) in
+                now_scan_aevt_range(self.view, active_schema, attr.id, e_min, e_max)?
+                    .into_iter()
+                    .enumerate()
             {
+                if (idx & 0xFF) == 0 {
+                    check_deadline(deadline)?;
+                }
                 emit(eid, attr.id, val);
             }
             return Ok(out);
         }
 
         // Unbound `e` and unbound `a`: full EAVT + RamOverlay Now scan
-        for (eid, aid, val) in now_scan_all_datoms(self.view, active_schema, e_min, e_max)? {
+        for (idx, (eid, aid, val)) in now_scan_all_datoms(self.view, active_schema, e_min, e_max)?
+            .into_iter()
+            .enumerate()
+        {
+            if (idx & 0xFF) == 0 {
+                check_deadline(deadline)?;
+            }
             emit(eid, aid, val);
         }
 
@@ -1659,7 +1741,10 @@ impl<'a> QueryPlanner<'a> {
         static_ranges: &AHashMap<VarId, Vec<RangeBound>>,
         active_schema: &SchemaMap,
         many_attrs: &AHashSet<AttributeId>,
+        deadline: Option<Instant>,
     ) -> Result<Relation, MesoError> {
+        check_deadline(deadline)?;
+
         let mut out_vars = Vec::with_capacity(5);
         let e_pos = append_new_var(&mut out_vars, e_var);
         let a_pos = append_new_var(&mut out_vars, a_var);
@@ -1706,6 +1791,8 @@ impl<'a> QueryPlanner<'a> {
             && eset.len() <= 16
         {
             for &eid in eset {
+                check_deadline(deadline)?;
+
                 let filter = ScanFilter {
                     entity_id: Some(eid),
                     attr_id: a_const.map(|a| a.id),
@@ -1714,6 +1801,7 @@ impl<'a> QueryPlanner<'a> {
                     history: self.history,
                     ..Default::default()
                 };
+
                 rows.extend(temporal::scan_temporal(
                     &self.view.compacted_files,
                     &self.view.volatile_files,
@@ -1752,7 +1840,11 @@ impl<'a> QueryPlanner<'a> {
         let mut out = Relation::with_capacity(out_vars.clone(), rows.len());
         let mut row_buf = vec![Value::Boolean(false); out_vars.len()];
 
-        for row in rows {
+        for (idx, row) in rows.into_iter().enumerate() {
+            if (idx & 0xFF) == 0 {
+                check_deadline(deadline)?;
+            }
+
             if let Some(ref eset) = bound_e_set
                 && !eset.contains(&row.e)
             {
@@ -1837,6 +1929,7 @@ impl<'a> QueryPlanner<'a> {
         active_schema: &SchemaMap,
         use_now_indexes: bool,
         many_attrs: &AHashSet<AttributeId>,
+        deadline: Option<Instant>,
     ) -> Result<RuleStore, MesoError> {
         let mut rules_by_name: AHashMap<String, Vec<&RuleDef>> = AHashMap::new();
         let mut rule_order: Vec<String> = Vec::new();
@@ -1886,6 +1979,8 @@ impl<'a> QueryPlanner<'a> {
             let mut delta_rows: AHashMap<String, Vec<Vec<Value>>> = AHashMap::new();
 
             for rname in &stratum {
+                check_deadline(deadline)?;
+
                 total_sets.insert(rname.clone(), AHashSet::new());
                 total_rows.insert(rname.clone(), Vec::new());
                 delta_rows.insert(rname.clone(), Vec::new());
@@ -1893,6 +1988,8 @@ impl<'a> QueryPlanner<'a> {
 
             // 1. Evaluate base rule definitions (those that do NOT reference any rule in `stratum_set`)
             for rname in &stratum {
+                check_deadline(deadline)?;
+
                 let defs = &rules_by_name[rname];
                 for def in defs {
                     let stratum_calls = count_stratum_rule_calls(&def.body, &stratum_set);
@@ -1906,6 +2003,7 @@ impl<'a> QueryPlanner<'a> {
                         use_now_indexes,
                         many_attrs,
                         &completed_store,
+                        deadline,
                     )?;
 
                     let t_set = total_sets.get_mut(rname).unwrap();
@@ -1931,6 +2029,8 @@ impl<'a> QueryPlanner<'a> {
             if has_recursive_defs {
                 let mut iter = 0usize;
                 loop {
+                    check_deadline(deadline)?;
+
                     if delta_rows.values().all(Vec::is_empty) {
                         break;
                     }
@@ -1969,6 +2069,7 @@ impl<'a> QueryPlanner<'a> {
                                     use_now_indexes,
                                     many_attrs,
                                     &env,
+                                    deadline,
                                 )?;
                                 let t_set = total_sets.get(rname).unwrap();
                                 let nd = next_deltas.get_mut(rname).unwrap();
@@ -2031,6 +2132,7 @@ impl<'a> QueryPlanner<'a> {
                                         use_now_indexes,
                                         many_attrs,
                                         &env,
+                                        deadline,
                                     )?;
 
                                     let t_set = total_sets.get(rname).unwrap();
@@ -2080,6 +2182,7 @@ impl<'a> QueryPlanner<'a> {
         use_now_indexes: bool,
         many_attrs: &AHashSet<AttributeId>,
         env: &RuleStore,
+        deadline: Option<Instant>,
     ) -> Result<Vec<Vec<Value>>, MesoError> {
         let mut interner = VarInterner::new();
         let body_rel = self.eval_clauses(
@@ -2090,6 +2193,7 @@ impl<'a> QueryPlanner<'a> {
             use_now_indexes,
             many_attrs,
             env,
+            deadline,
         )?;
 
         let mut head_col_indices = Vec::with_capacity(def.head.args.len());

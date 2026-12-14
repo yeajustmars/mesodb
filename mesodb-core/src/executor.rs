@@ -3,16 +3,16 @@
 use ahash::{AHashMap, AHashSet};
 use arrow::{
     array::{
-        ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, FixedSizeBinaryBuilder,
+        Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, FixedSizeBinaryBuilder,
         Float64Array, Int64Array, StringArray, TimestampMicrosecondArray, UInt64Array,
     },
     datatypes::{DataType, Field, Schema, TimeUnit},
     record_batch::RecordBatch,
 };
-use std::{cmp::Ordering, sync::Arc};
+use std::{cmp::Ordering, sync::Arc, time::Instant};
 
 use crate::{
-    ast::{Binding, FindSpec, Term},
+    ast::{Binding, FindReturnShape, FindSpec, Query, SortDir, Term},
     db::{OutputFormat, WorldView},
     error::MesoError,
     pull::PullEngine,
@@ -365,7 +365,28 @@ pub fn format_uuid_string(u: &[u8; 16]) -> String {
 // Relational Join, Anti-Join & Set Union
 // =============================================================================
 
+#[inline]
+pub fn check_deadline(deadline: Option<Instant>) -> Result<(), MesoError> {
+    if let Some(d) = deadline
+        && Instant::now() >= d
+    {
+        return Err(MesoError::InvalidQuery("Query timed out".into()));
+    }
+    Ok(())
+}
+
 pub fn hash_join(left: &Relation, right: &Relation) -> Relation {
+    hash_join_with_deadline(left, right, None)
+        .unwrap_or_else(|_| Relation::empty(left.vars.clone()))
+}
+
+pub fn hash_join_with_deadline(
+    left: &Relation,
+    right: &Relation,
+    deadline: Option<Instant>,
+) -> Result<Relation, MesoError> {
+    check_deadline(deadline)?;
+
     // Identify shared join columns and right-only extension columns
     let mut shared_left_idx = Vec::new();
     let mut shared_right_idx = Vec::new();
@@ -383,15 +404,15 @@ pub fn hash_join(left: &Relation, right: &Relation) -> Relation {
     }
 
     if left.is_empty() || right.is_empty() {
-        return Relation::empty(out_vars);
+        return Ok(Relation::empty(out_vars));
     }
 
     // Fast path for 0-column unit relations
     if left.vars.is_empty() && left.rows == 1 {
-        return right.clone();
+        return Ok(right.clone());
     }
     if right.vars.is_empty() && right.rows == 1 {
-        return left.clone();
+        return Ok(left.clone());
     }
 
     let out_width = out_vars.len();
@@ -401,9 +422,14 @@ pub fn hash_join(left: &Relation, right: &Relation) -> Relation {
         let total = left.rows.saturating_mul(right.rows);
         let mut out = Relation::with_capacity(out_vars, total);
         let mut row_buf = Vec::with_capacity(out_width);
+        let mut iter_count: usize = 0;
         for lr in 0..left.rows {
             let l_slice = left.row(lr);
             for rr in 0..right.rows {
+                if (iter_count & 0xFF) == 0 {
+                    check_deadline(deadline)?;
+                }
+                iter_count = iter_count.wrapping_add(1);
                 let r_slice = right.row(rr);
                 row_buf.clear();
                 row_buf.extend_from_slice(l_slice);
@@ -413,7 +439,7 @@ pub fn hash_join(left: &Relation, right: &Relation) -> Relation {
                 out.push_row_slice(&row_buf);
             }
         }
-        return out;
+        return Ok(out);
     }
 
     // Build hash table on the smaller side, probe with the larger side,
@@ -424,15 +450,26 @@ pub fn hash_join(left: &Relation, right: &Relation) -> Relation {
     if left.rows <= right.rows {
         let mut map: AHashMap<JoinKey, Vec<usize>> = AHashMap::with_capacity(left.rows);
         for lr in 0..left.rows {
+            if (lr & 0xFF) == 0 {
+                check_deadline(deadline)?;
+            }
             let key = extract_join_key(left.row(lr), &shared_left_idx);
             map.entry(key).or_default().push(lr);
         }
 
+        let mut emit_count: usize = 0;
         for rr in 0..right.rows {
+            if (rr & 0xFF) == 0 {
+                check_deadline(deadline)?;
+            }
             let r_slice = right.row(rr);
             let key = extract_join_key(r_slice, &shared_right_idx);
             if let Some(left_matches) = map.get(&key) {
                 for &lr in left_matches {
+                    if (emit_count & 0xFF) == 0 {
+                        check_deadline(deadline)?;
+                    }
+                    emit_count = emit_count.wrapping_add(1);
                     row_buf.clear();
                     row_buf.extend_from_slice(left.row(lr));
                     for &ri in &right_only_idx {
@@ -445,15 +482,26 @@ pub fn hash_join(left: &Relation, right: &Relation) -> Relation {
     } else {
         let mut map: AHashMap<JoinKey, Vec<usize>> = AHashMap::with_capacity(right.rows);
         for rr in 0..right.rows {
+            if (rr & 0xFF) == 0 {
+                check_deadline(deadline)?;
+            }
             let key = extract_join_key(right.row(rr), &shared_right_idx);
             map.entry(key).or_default().push(rr);
         }
 
+        let mut emit_count: usize = 0;
         for lr in 0..left.rows {
+            if (lr & 0xFF) == 0 {
+                check_deadline(deadline)?;
+            }
             let l_slice = left.row(lr);
             let key = extract_join_key(l_slice, &shared_left_idx);
             if let Some(right_matches) = map.get(&key) {
                 for &rr in right_matches {
+                    if (emit_count & 0xFF) == 0 {
+                        check_deadline(deadline)?;
+                    }
+                    emit_count = emit_count.wrapping_add(1);
                     let r_slice = right.row(rr);
                     row_buf.clear();
                     row_buf.extend_from_slice(l_slice);
@@ -466,7 +514,7 @@ pub fn hash_join(left: &Relation, right: &Relation) -> Relation {
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Anti-join (`not` / `not-join`): filters out rows from `outer` whose `corr_vars` match `inner`.
@@ -475,6 +523,17 @@ pub fn anti_join(
     inner: &Relation,
     corr_vars: &[VarId],
 ) -> Result<Relation, MesoError> {
+    anti_join_with_deadline(outer, inner, corr_vars, None)
+}
+
+pub fn anti_join_with_deadline(
+    outer: &Relation,
+    inner: &Relation,
+    corr_vars: &[VarId],
+    deadline: Option<Instant>,
+) -> Result<Relation, MesoError> {
+    check_deadline(deadline)?;
+
     if outer.is_empty() || inner.is_empty() {
         return Ok(outer.clone());
     }
@@ -500,11 +559,17 @@ pub fn anti_join(
 
     let mut excluded: AHashSet<JoinKey> = AHashSet::with_capacity(inner.rows);
     for ir in 0..inner.rows {
+        if (ir & 0xFF) == 0 {
+            check_deadline(deadline)?;
+        }
         excluded.insert(extract_join_key(inner.row(ir), &inner_indices));
     }
 
     let mut out = Relation::with_capacity(outer.vars.clone(), outer.rows);
     for orow in 0..outer.rows {
+        if (orow & 0xFF) == 0 {
+            check_deadline(deadline)?;
+        }
         let slice = outer.row(orow);
         let key = extract_join_key(slice, &outer_indices);
         if !excluded.contains(&key) {
@@ -1387,6 +1452,12 @@ impl AggAccumulator {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ProjectedOutput {
+    pub col_names: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn materialize_query_output(
     find_specs: &[FindSpec],
@@ -1398,8 +1469,71 @@ pub fn materialize_query_output(
     as_of: Option<i64>,
     as_of_tx: Option<u64>,
 ) -> Result<Vec<RecordBatch>, MesoError> {
+    let dummy_query = Query {
+        find: find_specs.to_vec(),
+        ..Default::default()
+    };
+    let projected = project_query_rows(
+        &dummy_query,
+        rel,
+        interner,
+        view,
+        active_schema,
+        format,
+        as_of,
+        as_of_tx,
+        None,
+    )?;
+    rows_to_record_batches(&projected)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn project_query_rows(
+    query: &Query,
+    rel: &Relation,
+    interner: &VarInterner,
+    view: &WorldView,
+    active_schema: &SchemaMap,
+    format: &OutputFormat,
+    as_of: Option<i64>,
+    as_of_tx: Option<u64>,
+    deadline: Option<Instant>,
+) -> Result<ProjectedOutput, MesoError> {
+    check_deadline(deadline)?;
+
+    let find_specs = &query.find;
     if find_specs.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ProjectedOutput {
+            col_names: Vec::new(),
+            rows: Vec::new(),
+        });
+    }
+
+    if matches!(
+        query.find_shape,
+        FindReturnShape::Scalar | FindReturnShape::Collection
+    ) && find_specs.len() != 1
+    {
+        return Err(MesoError::InvalidQuery(format!(
+            "{:?} :find shape requires exactly 1 projection element, got {}",
+            query.find_shape,
+            find_specs.len()
+        )));
+    }
+
+    if let Some(ref rk) = query.return_keys {
+        if query.find_shape != FindReturnShape::Relation {
+            return Err(MesoError::InvalidQuery(
+                ":keys/:strs/:syms can only be used with relation :find shape".into(),
+            ));
+        }
+        if rk.names().len() != find_specs.len() {
+            return Err(MesoError::InvalidQuery(format!(
+                "Return keys count ({}) does not match :find count ({})",
+                rk.names().len(),
+                find_specs.len()
+            )));
+        }
     }
 
     let has_pull = find_specs
@@ -1415,13 +1549,14 @@ pub fn materialize_query_output(
         .iter()
         .any(|fs| matches!(fs, FindSpec::Aggregate { .. }));
 
-    // Validate all `:find` and `Aggregate` variables are bound in `rel` upfront
     enum ResolvedFind<'a> {
         Var {
+            var_name: String,
             col_name: String,
             col_idx: usize,
         },
         PullVar {
+            var_name: String,
             col_name: String,
             col_idx: usize,
             pattern: &'a crate::ast::PullPattern,
@@ -1439,7 +1574,12 @@ pub fn materialize_query_output(
     }
 
     let mut resolved_finds = Vec::with_capacity(find_specs.len());
-    for spec in find_specs {
+    for (idx, spec) in find_specs.iter().enumerate() {
+        let override_name = query
+            .return_keys
+            .as_ref()
+            .and_then(|rk| rk.names().get(idx))
+            .cloned();
         match spec {
             FindSpec::Variable(v) => {
                 let vid = interner.lookup(v).ok_or_else(|| {
@@ -1449,7 +1589,8 @@ pub fn materialize_query_output(
                     MesoError::PlanError(format!("Unbound variable in find: {}", v))
                 })?;
                 resolved_finds.push(ResolvedFind::Var {
-                    col_name: v.replace('?', ""),
+                    var_name: v.clone(),
+                    col_name: override_name.unwrap_or_else(|| v.replace('?', "")),
                     col_idx: ci,
                 });
             }
@@ -1458,7 +1599,7 @@ pub fn materialize_query_output(
                     && let Ok(eid) = target.parse::<u64>()
                 {
                     resolved_finds.push(ResolvedFind::PullConst {
-                        col_name: target.clone(),
+                        col_name: override_name.unwrap_or_else(|| target.clone()),
                         entity_id: eid,
                         pattern,
                     });
@@ -1470,7 +1611,8 @@ pub fn materialize_query_output(
                         MesoError::PlanError(format!("Unbound variable in find: {}", target))
                     })?;
                     resolved_finds.push(ResolvedFind::PullVar {
-                        col_name: target.replace('?', ""),
+                        var_name: target.clone(),
+                        col_name: override_name.unwrap_or_else(|| target.replace('?', "")),
                         col_idx: ci,
                         pattern,
                     });
@@ -1478,18 +1620,19 @@ pub fn materialize_query_output(
             }
             FindSpec::Aggregate {
                 func,
-                arg: v,
+                arg,
                 param: _,
             } => {
                 let kind = AggKind::parse(func)?;
-                let vid = interner.lookup(v).ok_or_else(|| {
-                    MesoError::PlanError(format!("Unbound aggregate variable: {}", v))
+                let vid = interner.lookup(arg).ok_or_else(|| {
+                    MesoError::PlanError(format!("Unbound aggregate variable: {}", arg))
                 })?;
                 let ci = rel.col_index(vid).ok_or_else(|| {
-                    MesoError::PlanError(format!("Unbound aggregate variable: {}", v))
+                    MesoError::PlanError(format!("Unbound aggregate variable: {}", arg))
                 })?;
                 resolved_finds.push(ResolvedFind::Agg {
-                    col_name: format!("{}_{}", func, v.replace('?', "")),
+                    col_name: override_name
+                        .unwrap_or_else(|| format!("{}_{}", func, arg.replace('?', ""))),
                     kind,
                     col_idx: ci,
                 });
@@ -1497,29 +1640,96 @@ pub fn materialize_query_output(
         }
     }
 
+    let col_names: Vec<String> = resolved_finds
+        .iter()
+        .map(|rf| match rf {
+            ResolvedFind::Var { col_name, .. }
+            | ResolvedFind::PullVar { col_name, .. }
+            | ResolvedFind::PullConst { col_name, .. }
+            | ResolvedFind::Agg { col_name, .. } => col_name.clone(),
+        })
+        .collect();
+
+    // Validate `:with` variables are bound in `rel`
+    let mut with_col_indices: Vec<usize> = Vec::with_capacity(query.with_vars.len());
+    for wv in &query.with_vars {
+        let vid = interner
+            .lookup(wv)
+            .ok_or_else(|| MesoError::PlanError(format!("Unbound variable in :with: {}", wv)))?;
+        let ci = rel
+            .col_index(vid)
+            .ok_or_else(|| MesoError::PlanError(format!("Unbound variable in :with: {}", wv)))?;
+        if !with_col_indices.contains(&ci) {
+            with_col_indices.push(ci);
+        }
+    }
+
     if !has_agg {
-        if rel.is_empty() {
-            return Ok(Vec::new());
+        // Validate `:order-by` variables against `:where` bindings before projection
+        let mut order_specs: Vec<(usize, SortDir)> = Vec::with_capacity(query.order_by.len());
+        for (var_name, dir) in &query.order_by {
+            let vid = interner.lookup(var_name).ok_or_else(|| {
+                MesoError::PlanError(format!("Unbound variable in :order-by: {}", var_name))
+            })?;
+            let ci = rel.col_index(vid).ok_or_else(|| {
+                MesoError::PlanError(format!("Unbound variable in :order-by: {}", var_name))
+            })?;
+            order_specs.push((ci, *dir));
         }
 
-        // Collect non-aggregate projection columns in order to deduplicate output tuples as a set
+        if rel.is_empty() {
+            return Ok(ProjectedOutput {
+                col_names,
+                rows: Vec::new(),
+            });
+        }
+
         let mut key_col_indices = Vec::new();
         for rf in &resolved_finds {
             match rf {
                 ResolvedFind::Var { col_idx, .. } | ResolvedFind::PullVar { col_idx, .. } => {
-                    key_col_indices.push(*col_idx);
+                    if !key_col_indices.contains(col_idx) {
+                        key_col_indices.push(*col_idx);
+                    }
                 }
                 ResolvedFind::PullConst { .. } | ResolvedFind::Agg { .. } => {}
             }
         }
+        // Include `:with` columns in deduplication key so distinct `:with` tuples are retained
+        for &wci in &with_col_indices {
+            if !key_col_indices.contains(&wci) {
+                key_col_indices.push(wci);
+            }
+        }
 
-        let mut unique_rows: Vec<usize> = Vec::with_capacity(rel.rows);
+        let mut row_order: Vec<usize> = (0..rel.rows).collect();
+        if !order_specs.is_empty() {
+            row_order.sort_by(|&a, &b| {
+                let ra = rel.row(a);
+                let rb = rel.row(b);
+                for &(ci, dir) in &order_specs {
+                    let ord = match dir {
+                        SortDir::Asc => ra[ci].cmp(&rb[ci]),
+                        SortDir::Desc => rb[ci].cmp(&ra[ci]),
+                    };
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                Ordering::Equal
+            });
+        }
+
+        let mut unique_rows: Vec<usize> = Vec::with_capacity(row_order.len());
         if key_col_indices.is_empty() {
-            unique_rows.push(0);
+            unique_rows.push(row_order[0]);
         } else {
-            let mut seen: AHashSet<Vec<Value>> = AHashSet::with_capacity(rel.rows);
+            let mut seen: AHashSet<Vec<Value>> = AHashSet::with_capacity(row_order.len());
             let mut key_buf = Vec::with_capacity(key_col_indices.len());
-            for r in 0..rel.rows {
+            for (idx, &r) in row_order.iter().enumerate() {
+                if (idx & 0xFF) == 0 {
+                    check_deadline(deadline)?;
+                }
                 let row = rel.row(r);
                 key_buf.clear();
                 for &ci in &key_col_indices {
@@ -1531,68 +1741,98 @@ pub fn materialize_query_output(
             }
         }
 
-        if unique_rows.is_empty() {
-            return Ok(Vec::new());
+        let offset = query.offset.unwrap_or(0);
+        let mut surviving: Vec<usize> = if offset >= unique_rows.len() {
+            Vec::new()
+        } else {
+            unique_rows.into_iter().skip(offset).collect()
+        };
+        if let Some(lim) = query.limit {
+            surviving.truncate(lim);
+        }
+        if matches!(
+            query.find_shape,
+            FindReturnShape::Scalar | FindReturnShape::Tuple
+        ) {
+            surviving.truncate(1);
         }
 
-        let mut fields = Vec::with_capacity(resolved_finds.len());
-        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(resolved_finds.len());
+        if surviving.is_empty() {
+            return Ok(ProjectedOutput {
+                col_names,
+                rows: Vec::new(),
+            });
+        }
 
+        let num_out = surviving.len();
+        let mut col_data: Vec<Vec<Value>> = Vec::with_capacity(resolved_finds.len());
         for rf in &resolved_finds {
+            check_deadline(deadline)?;
             match rf {
-                ResolvedFind::Var { col_name, col_idx } => {
-                    let mut col_vals = Vec::with_capacity(unique_rows.len());
-                    for &r in &unique_rows {
-                        col_vals.push(rel.row(r)[*col_idx].clone());
+                ResolvedFind::Var { col_idx, .. } => {
+                    let mut vals = Vec::with_capacity(num_out);
+                    for &r in &surviving {
+                        vals.push(rel.row(r)[*col_idx].clone());
                     }
-                    let (field, arr) = values_to_arrow_column(col_name, &col_vals)?;
-                    fields.push(field);
-                    arrays.push(arr);
+                    col_data.push(vals);
                 }
                 ResolvedFind::PullVar {
-                    col_name,
-                    col_idx,
-                    pattern,
+                    col_idx, pattern, ..
                 } => {
-                    let mut e_ids = Vec::with_capacity(unique_rows.len());
-                    for &r in &unique_rows {
-                        let e_id = value_as_entity_id(&rel.row(r)[*col_idx]).unwrap_or(0);
-                        e_ids.push(e_id);
+                    let mut e_ids = Vec::with_capacity(num_out);
+                    for &r in &surviving {
+                        e_ids.push(value_as_entity_id(&rel.row(r)[*col_idx]).unwrap_or(0));
                     }
                     let pull_engine = PullEngine::new(view, active_schema, format, as_of, as_of_tx);
                     let arr = pull_engine.execute_pull_sync(&e_ids, pattern)?;
-                    fields.push(Field::new(col_name, DataType::Utf8, true));
-                    arrays.push(Arc::new(arr));
+                    let vals = (0..arr.len())
+                        .map(|i| Value::String(arr.value(i).to_string()))
+                        .collect();
+                    col_data.push(vals);
                 }
                 ResolvedFind::PullConst {
-                    col_name,
-                    entity_id,
-                    pattern,
+                    entity_id, pattern, ..
                 } => {
-                    let e_ids = vec![*entity_id; unique_rows.len()];
+                    let e_ids = vec![*entity_id; num_out];
                     let pull_engine = PullEngine::new(view, active_schema, format, as_of, as_of_tx);
                     let arr = pull_engine.execute_pull_sync(&e_ids, pattern)?;
-                    fields.push(Field::new(col_name, DataType::Utf8, true));
-                    arrays.push(Arc::new(arr));
+                    let vals = (0..arr.len())
+                        .map(|i| Value::String(arr.value(i).to_string()))
+                        .collect();
+                    col_data.push(vals);
                 }
                 ResolvedFind::Agg { .. } => unreachable!(),
             }
         }
 
-        let schema = Arc::new(Schema::new(fields));
-        let batch = RecordBatch::try_new(schema, arrays).map_err(MesoError::Arrow)?;
-        return Ok(vec![batch]);
+        let mut rows = Vec::with_capacity(num_out);
+        for r in 0..num_out {
+            let mut row = Vec::with_capacity(col_data.len());
+            for col in &col_data {
+                row.push(col[r].clone());
+            }
+            rows.push(row);
+        }
+
+        return Ok(ProjectedOutput { col_names, rows });
     }
 
     // --- Aggregation Path ---
-    let dedup_rel = rel.deduplicate();
-
     let mut group_col_indices: Vec<usize> = Vec::new();
+    let mut group_var_to_pos: AHashMap<String, usize> = AHashMap::new();
     let mut agg_specs: Vec<(AggKind, usize)> = Vec::new();
 
     for rf in &resolved_finds {
         match rf {
-            ResolvedFind::Var { col_idx, .. } | ResolvedFind::PullVar { col_idx, .. } => {
+            ResolvedFind::Var {
+                var_name, col_idx, ..
+            }
+            | ResolvedFind::PullVar {
+                var_name, col_idx, ..
+            } => {
+                group_var_to_pos
+                    .entry(var_name.clone())
+                    .or_insert(group_col_indices.len());
                 group_col_indices.push(*col_idx);
             }
             ResolvedFind::PullConst { .. } => {}
@@ -1600,6 +1840,18 @@ pub fn materialize_query_output(
                 agg_specs.push((*kind, *col_idx));
             }
         }
+    }
+
+    // Validate `:order-by` variables against grouping variables
+    let mut agg_order_specs: Vec<(usize, SortDir)> = Vec::with_capacity(query.order_by.len());
+    for (var_name, dir) in &query.order_by {
+        let &gpos = group_var_to_pos.get(var_name).ok_or_else(|| {
+            MesoError::PlanError(format!(
+                "Unbound or non-grouping variable in :order-by: {}",
+                var_name
+            ))
+        })?;
+        agg_order_specs.push((gpos, *dir));
     }
 
     let has_grouping = resolved_finds.iter().any(|rf| {
@@ -1611,50 +1863,90 @@ pub fn materialize_query_output(
         )
     });
 
-    if dedup_rel.is_empty() {
+    if rel.is_empty() {
         if has_grouping {
-            return Ok(Vec::new());
+            return Ok(ProjectedOutput {
+                col_names,
+                rows: Vec::new(),
+            });
         }
         let all_counts = agg_specs
             .iter()
             .all(|(k, _)| matches!(k, AggKind::Count | AggKind::CountDistinct));
         if !all_counts {
-            return Ok(Vec::new());
+            return Ok(ProjectedOutput {
+                col_names,
+                rows: Vec::new(),
+            });
         }
 
-        let mut fields = Vec::with_capacity(resolved_finds.len());
-        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(resolved_finds.len());
-        for rf in &resolved_finds {
-            if let ResolvedFind::Agg { col_name, .. } = rf {
-                fields.push(Field::new(col_name, DataType::Int64, true));
-                arrays.push(Arc::new(Int64Array::from(vec![0i64])));
-            }
+        let offset = query.offset.unwrap_or(0);
+        if offset > 0 || query.limit == Some(0) {
+            return Ok(ProjectedOutput {
+                col_names,
+                rows: Vec::new(),
+            });
         }
-        let schema = Arc::new(Schema::new(fields));
-        let batch = RecordBatch::try_new(schema, arrays).map_err(MesoError::Arrow)?;
-        return Ok(vec![batch]);
+
+        let row = vec![Value::Int64(0); resolved_finds.len()];
+        return Ok(ProjectedOutput {
+            col_names,
+            rows: vec![row],
+        });
+    }
+
+    // Datomic pre-aggregation set deduplication over (group_vars ∪ agg_arg_vars ∪ with_vars)
+    let mut pre_agg_key_cols: Vec<usize> = Vec::new();
+    for &ci in &group_col_indices {
+        if !pre_agg_key_cols.contains(&ci) {
+            pre_agg_key_cols.push(ci);
+        }
+    }
+    for &(_, ci) in &agg_specs {
+        if !pre_agg_key_cols.contains(&ci) {
+            pre_agg_key_cols.push(ci);
+        }
+    }
+    for &ci in &with_col_indices {
+        if !pre_agg_key_cols.contains(&ci) {
+            pre_agg_key_cols.push(ci);
+        }
     }
 
     let mut groups: AHashMap<Vec<Value>, Vec<AggAccumulator>> = AHashMap::new();
     let mut group_order: Vec<Vec<Value>> = Vec::new();
-    let mut key_buf = Vec::with_capacity(group_col_indices.len());
+    let mut seen_pre_agg: AHashSet<Vec<Value>> = AHashSet::with_capacity(rel.rows);
+    let mut pre_key_buf = Vec::with_capacity(pre_agg_key_cols.len());
+    let mut gkey_buf = Vec::with_capacity(group_col_indices.len());
 
-    for r in 0..dedup_rel.rows {
-        let row = dedup_rel.row(r);
-        key_buf.clear();
-        for &ci in &group_col_indices {
-            key_buf.push(row[ci].clone());
+    for r in 0..rel.rows {
+        if (r & 0xFF) == 0 {
+            check_deadline(deadline)?;
+        }
+        let row = rel.row(r);
+
+        pre_key_buf.clear();
+        for &ci in &pre_agg_key_cols {
+            pre_key_buf.push(row[ci].clone());
+        }
+        if !seen_pre_agg.insert(pre_key_buf.clone()) {
+            continue;
         }
 
-        let accs = if let Some(existing) = groups.get_mut(&key_buf) {
+        gkey_buf.clear();
+        for &ci in &group_col_indices {
+            gkey_buf.push(row[ci].clone());
+        }
+
+        let accs = if let Some(existing) = groups.get_mut(&gkey_buf) {
             existing
         } else {
             let init_accs: Vec<AggAccumulator> = agg_specs
                 .iter()
                 .map(|(k, _)| AggAccumulator::new(*k))
                 .collect();
-            group_order.push(key_buf.clone());
-            groups.entry(key_buf.clone()).or_insert(init_accs)
+            group_order.push(gkey_buf.clone());
+            groups.entry(gkey_buf.clone()).or_insert(init_accs)
         };
 
         for (acc, &(_, val_ci)) in accs.iter_mut().zip(agg_specs.iter()) {
@@ -1662,7 +1954,6 @@ pub fn materialize_query_output(
         }
     }
 
-    // Filter out groups whose finalized aggregates produced `None` (e.g., sum/avg over non-numeric)
     let mut valid_groups: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(group_order.len());
     for gkey in group_order {
         if let Some(accs) = groups.remove(&gkey) {
@@ -1682,84 +1973,139 @@ pub fn materialize_query_output(
         }
     }
 
-    if valid_groups.is_empty() {
-        return Ok(Vec::new());
+    if !agg_order_specs.is_empty() {
+        valid_groups.sort_by(|(ka, _), (kb, _)| {
+            for &(gpos, dir) in &agg_order_specs {
+                let ord = match dir {
+                    SortDir::Asc => ka[gpos].cmp(&kb[gpos]),
+                    SortDir::Desc => kb[gpos].cmp(&ka[gpos]),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            Ordering::Equal
+        });
     }
 
-    let num_out_rows = valid_groups.len();
-    let mut fields = Vec::with_capacity(resolved_finds.len());
-    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(resolved_finds.len());
+    let offset = query.offset.unwrap_or(0);
+    let mut valid_groups: Vec<(Vec<Value>, Vec<Value>)> = if offset >= valid_groups.len() {
+        Vec::new()
+    } else {
+        valid_groups.into_iter().skip(offset).collect()
+    };
+    if let Some(lim) = query.limit {
+        valid_groups.truncate(lim);
+    }
+    if matches!(
+        query.find_shape,
+        FindReturnShape::Scalar | FindReturnShape::Tuple
+    ) {
+        valid_groups.truncate(1);
+    }
 
+    if valid_groups.is_empty() {
+        return Ok(ProjectedOutput {
+            col_names,
+            rows: Vec::new(),
+        });
+    }
+
+    let num_out = valid_groups.len();
+    let mut col_data: Vec<Vec<Value>> = Vec::with_capacity(resolved_finds.len());
     let mut grp_cursor = 0usize;
     let mut agg_cursor = 0usize;
 
     for rf in &resolved_finds {
+        check_deadline(deadline)?;
         match rf {
-            ResolvedFind::Var { col_name, .. } => {
-                let mut col_vals = Vec::with_capacity(num_out_rows);
+            ResolvedFind::Var { .. } => {
+                let mut vals = Vec::with_capacity(num_out);
                 for (gkey, _) in &valid_groups {
-                    col_vals.push(gkey[grp_cursor].clone());
+                    vals.push(gkey[grp_cursor].clone());
                 }
                 grp_cursor += 1;
-                let (field, arr) = values_to_arrow_column(col_name, &col_vals)?;
-                fields.push(field);
-                arrays.push(arr);
+                col_data.push(vals);
             }
-            ResolvedFind::PullVar {
-                col_name, pattern, ..
-            } => {
-                let mut e_ids = Vec::with_capacity(num_out_rows);
+            ResolvedFind::PullVar { pattern, .. } => {
+                let mut e_ids = Vec::with_capacity(num_out);
                 for (gkey, _) in &valid_groups {
                     e_ids.push(value_as_entity_id(&gkey[grp_cursor]).unwrap_or(0));
                 }
                 grp_cursor += 1;
                 let pull_engine = PullEngine::new(view, active_schema, format, as_of, as_of_tx);
                 let arr = pull_engine.execute_pull_sync(&e_ids, pattern)?;
-                fields.push(Field::new(col_name, DataType::Utf8, true));
-                arrays.push(Arc::new(arr));
+                let vals = (0..arr.len())
+                    .map(|i| Value::String(arr.value(i).to_string()))
+                    .collect();
+                col_data.push(vals);
             }
             ResolvedFind::PullConst {
-                col_name,
-                entity_id,
-                pattern,
+                entity_id, pattern, ..
             } => {
-                let e_ids = vec![*entity_id; num_out_rows];
+                let e_ids = vec![*entity_id; num_out];
                 let pull_engine = PullEngine::new(view, active_schema, format, as_of, as_of_tx);
                 let arr = pull_engine.execute_pull_sync(&e_ids, pattern)?;
-                fields.push(Field::new(col_name, DataType::Utf8, true));
-                arrays.push(Arc::new(arr));
+                let vals = (0..arr.len())
+                    .map(|i| Value::String(arr.value(i).to_string()))
+                    .collect();
+                col_data.push(vals);
             }
-            ResolvedFind::Agg { col_name, kind, .. } => {
-                let mut col_vals = Vec::with_capacity(num_out_rows);
+            ResolvedFind::Agg { kind, .. } => {
+                let mut vals = Vec::with_capacity(num_out);
                 for (_, aggs) in &valid_groups {
-                    col_vals.push(aggs[agg_cursor].clone());
+                    vals.push(aggs[agg_cursor].clone());
                 }
                 agg_cursor += 1;
 
-                // Ensure mixed Int64/Float64 across groups in `sum` coerces to Float64
+                // Ensure mixed Int64/Float64 across groups in `sum` coerces cleanly to Float64
                 if *kind == AggKind::Sum
-                    && col_vals.iter().any(|v| matches!(v, Value::Float64(_)))
-                    && col_vals
+                    && vals.iter().any(|v| matches!(v, Value::Float64(_)))
+                    && vals
                         .iter()
                         .all(|v| matches!(v, Value::Float64(_) | Value::Int64(_)))
                 {
-                    let floats: Vec<f64> = col_vals
-                        .iter()
-                        .map(|v| match v {
-                            Value::Float64(f) => *f,
-                            Value::Int64(i) => *i as f64,
-                            _ => 0.0,
-                        })
-                        .collect();
-                    fields.push(Field::new(col_name, DataType::Float64, true));
-                    arrays.push(Arc::new(Float64Array::from(floats)));
-                } else {
-                    let (field, arr) = values_to_arrow_column(col_name, &col_vals)?;
-                    fields.push(field);
-                    arrays.push(arr);
+                    for v in &mut vals {
+                        if let Value::Int64(i) = *v {
+                            *v = Value::Float64(canonicalize_f64(i as f64));
+                        }
+                    }
                 }
+                col_data.push(vals);
             }
         }
+    }
+
+    let mut rows = Vec::with_capacity(num_out);
+    for r in 0..num_out {
+        let mut row = Vec::with_capacity(col_data.len());
+        for col in &col_data {
+            row.push(col[r].clone());
+        }
+        rows.push(row);
+    }
+
+    Ok(ProjectedOutput { col_names, rows })
+}
+
+pub fn rows_to_record_batches(projected: &ProjectedOutput) -> Result<Vec<RecordBatch>, MesoError> {
+    if projected.rows.is_empty() || projected.col_names.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let num_rows = projected.rows.len();
+    let num_cols = projected.col_names.len();
+    let mut fields = Vec::with_capacity(num_cols);
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(num_cols);
+
+    for c in 0..num_cols {
+        let mut col_vals = Vec::with_capacity(num_rows);
+        for row in &projected.rows {
+            col_vals.push(row[c].clone());
+        }
+        let (field, arr) = values_to_arrow_column(&projected.col_names[c], &col_vals)?;
+        fields.push(field);
+        arrays.push(arr);
     }
 
     let schema = Arc::new(Schema::new(fields));
