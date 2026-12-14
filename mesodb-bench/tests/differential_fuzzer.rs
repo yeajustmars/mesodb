@@ -1,12 +1,5 @@
 // mesodb-bench/tests/differential_fuzzer.rs
 
-use mesodb_core::{
-    config::Config,
-    db::{MesoDb, QueryOptions},
-    schema::{Cardinality, SchemaMap, ValueType},
-    transactor::Fact,
-    types::Value,
-};
 use proptest::prelude::*;
 use serde_json::Value as JsonValue;
 use std::{
@@ -16,6 +9,14 @@ use std::{
     path::Path,
 };
 use tempfile::tempdir;
+
+use mesodb_core::{
+    config::Config,
+    db::{MesoDb, QueryOptions, SpeculativeDb},
+    schema::{Cardinality, SchemaMap, UniqueMode, ValueType},
+    transactor::{EntityRef, Fact, MIN_AUTO_ENTITY_ID, TxOp, TxValue},
+    types::Value,
+};
 
 // =========================================================================
 // 1. Fixed High-Collision Fuzz Schema & Keyspace
@@ -46,12 +47,13 @@ const QUERY_VALID_AT_GRID: [i64; 13] = [
 
 const ONE_ATTRS: [&str; 4] = [":u/name", ":u/email", ":u/score", ":u/parent"];
 
-const ALL_ATTRS: [(&str, ValueType); 5] = [
+const ALL_ATTRS: [(&str, ValueType); 6] = [
     (":u/name", ValueType::String),
     (":u/email", ValueType::String),
     (":u/score", ValueType::Int64),
     (":u/tag", ValueType::String),
     (":u/parent", ValueType::Ref),
+    (":u/handle", ValueType::String),
 ];
 
 fn build_fuzz_schema() -> SchemaMap {
@@ -61,6 +63,14 @@ fn build_fuzz_schema() -> SchemaMap {
     schema.add_attribute(":u/score", ValueType::Int64, false);
     schema.add_attribute_with_cardinality(":u/tag", ValueType::String, false, Cardinality::Many);
     schema.add_attribute(":u/parent", ValueType::Ref, false);
+    schema.add_attribute_full(
+        ":u/handle",
+        ValueType::String,
+        UniqueMode::Identity,
+        Cardinality::One,
+        false,
+        false,
+    );
     schema
 }
 
@@ -84,7 +94,13 @@ fn fuzz_proptest_config() -> ProptestConfig {
 struct RefAttrMeta {
     value_type: ValueType,
     cardinality: Cardinality,
-    unique: bool,
+    unique: UniqueMode,
+}
+
+impl RefAttrMeta {
+    fn is_unique(&self) -> bool {
+        self.unique != UniqueMode::None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +119,7 @@ struct ReferenceDb {
     schema: BTreeMap<String, RefAttrMeta>,
     events: Vec<RefEvent>,
     next_tx_id: u64,
+    next_entity_id: u64,
 }
 
 impl ReferenceDb {
@@ -113,7 +130,7 @@ impl ReferenceDb {
             RefAttrMeta {
                 value_type: ValueType::String,
                 cardinality: Cardinality::One,
-                unique: false,
+                unique: UniqueMode::None,
             },
         );
         schema.insert(
@@ -121,7 +138,7 @@ impl ReferenceDb {
             RefAttrMeta {
                 value_type: ValueType::String,
                 cardinality: Cardinality::One,
-                unique: true,
+                unique: UniqueMode::Value,
             },
         );
         schema.insert(
@@ -129,7 +146,7 @@ impl ReferenceDb {
             RefAttrMeta {
                 value_type: ValueType::Int64,
                 cardinality: Cardinality::One,
-                unique: false,
+                unique: UniqueMode::None,
             },
         );
         schema.insert(
@@ -137,7 +154,7 @@ impl ReferenceDb {
             RefAttrMeta {
                 value_type: ValueType::String,
                 cardinality: Cardinality::Many,
-                unique: false,
+                unique: UniqueMode::None,
             },
         );
         schema.insert(
@@ -145,7 +162,15 @@ impl ReferenceDb {
             RefAttrMeta {
                 value_type: ValueType::Ref,
                 cardinality: Cardinality::One,
-                unique: false,
+                unique: UniqueMode::None,
+            },
+        );
+        schema.insert(
+            ":u/handle".to_string(),
+            RefAttrMeta {
+                value_type: ValueType::String,
+                cardinality: Cardinality::One,
+                unique: UniqueMode::Identity,
             },
         );
 
@@ -153,11 +178,11 @@ impl ReferenceDb {
             schema,
             events: Vec::new(),
             next_tx_id: 1,
+            next_entity_id: MIN_AUTO_ENTITY_ID,
         }
     }
 
-    /// Mirrors `MesoDb::open`'s `current_tx_id` restoration after reopen:
-    /// no-op transactions emit zero datoms, so recovery resumes at `max_event_tx_id + 1`.
+    /// Mirrors `MesoDb::open`'s `current_tx_id` and `next_entity_id` restoration after reopen.
     fn on_reopen(&mut self) {
         self.next_tx_id = self
             .events
@@ -166,6 +191,27 @@ impl ReferenceDb {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
+        let max_seen_e = self
+            .events
+            .iter()
+            .map(|ev| match ev.v {
+                Value::Ref(r) => ev.e.max(r),
+                _ => ev.e,
+            })
+            .max()
+            .unwrap_or(0);
+        self.next_entity_id = MIN_AUTO_ENTITY_ID.max(max_seen_e.saturating_add(1));
+    }
+
+    fn known_entity_ids(&self) -> BTreeSet<u64> {
+        let mut ids: BTreeSet<u64> = ENTITY_IDS.into_iter().collect();
+        for ev in &self.events {
+            ids.insert(ev.e);
+            if let Value::Ref(r) = ev.v {
+                ids.insert(r);
+            }
+        }
+        ids
     }
 
     fn value_matches_type(v: &Value, expected: &ValueType) -> bool {
@@ -298,7 +344,7 @@ impl ReferenceDb {
 
             // 2. Validate uniqueness & compute atomic datom mutations
             if fact.op {
-                if meta.unique {
+                if meta.is_unique() {
                     if self.has_unique_overlap(fact.e, &fact.ident, &fact.v, vt) {
                         return Err(());
                     }
@@ -384,9 +430,420 @@ impl ReferenceDb {
         }
 
         // Atomic commit: events are only appended if every fact in the batch succeeded.
+        for ev in &pending {
+            if ev.e < u64::MAX && ev.e >= self.next_entity_id {
+                self.next_entity_id = ev.e.saturating_add(1);
+            }
+            if let Value::Ref(r) = ev.v
+                && r < u64::MAX
+                && r >= self.next_entity_id
+            {
+                self.next_entity_id = r.saturating_add(1);
+            }
+        }
         self.events.extend(pending);
         self.next_tx_id += 1;
         Ok(tx_id)
+    }
+
+    fn resolve_unique_owner_at(&self, ident: &str, v: &Value, vt: i64) -> Option<u64> {
+        let meta = self.schema.get(ident)?;
+        let entities: BTreeSet<u64> = self
+            .events
+            .iter()
+            .filter(|ev| ev.ident == ident)
+            .map(|ev| ev.e)
+            .collect();
+        for e in entities {
+            let matches = match meta.cardinality {
+                Cardinality::One => self.resolve_one_at(e, ident, vt, None).as_ref() == Some(v),
+                Cardinality::Many => self.has_many_at(e, ident, v, vt, None),
+            };
+            if matches {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    /// Two-pass atomic oracle for `Transactor::execute_ops` / `MesoDb::with_at`.
+    fn apply_ops(&mut self, ops: &[TxOp], tx_time: i64) -> Result<(u64, HashMap<String, u64>), ()> {
+        if ops.is_empty() {
+            return Ok((self.next_tx_id, HashMap::new()));
+        }
+
+        let tx_id = self.next_tx_id;
+        let mut lookup_cache: HashMap<(String, Value, i64), u64> = HashMap::new();
+        let mut tempid_map: HashMap<String, u64> = HashMap::new();
+        let mut local_next_e = self.next_entity_id.max(MIN_AUTO_ENTITY_ID);
+
+        let resolve_lookup = |this: &Self,
+                              attr: &str,
+                              val: &Value,
+                              vt: i64,
+                              cache: &mut HashMap<(String, Value, i64), u64>|
+         -> Result<u64, ()> {
+            let key = (attr.to_string(), val.clone(), vt);
+            if let Some(&id) = cache.get(&key) {
+                return Ok(id);
+            }
+            let meta = this.schema.get(attr).ok_or(())?;
+            if !meta.is_unique() || !Self::value_matches_type(val, &meta.value_type) {
+                return Err(());
+            }
+            let owner = this.resolve_unique_owner_at(attr, val, vt).ok_or(())?;
+            cache.insert(key, owner);
+            Ok(owner)
+        };
+
+        // Pass 1A: Resolve LookupRefs
+        for op in ops {
+            let op_vt = match op {
+                TxOp::Add { valid_time, .. }
+                | TxOp::Retract { valid_time, .. }
+                | TxOp::Cas { valid_time, .. }
+                | TxOp::RetractEntity { valid_time, .. } => valid_time.unwrap_or(tx_time),
+                TxOp::RetractRange { valid_from, .. } => *valid_from,
+            };
+            let e_ref = match op {
+                TxOp::Add { e, .. }
+                | TxOp::Retract { e, .. }
+                | TxOp::Cas { e, .. }
+                | TxOp::RetractEntity { e, .. }
+                | TxOp::RetractRange { e, .. } => e,
+            };
+            if let EntityRef::LookupRef(attr, val) = e_ref {
+                resolve_lookup(self, attr, val, op_vt, &mut lookup_cache)?;
+            }
+            if let TxOp::Add {
+                v: TxValue::Ref(EntityRef::LookupRef(attr, val)),
+                ..
+            }
+            | TxOp::Retract {
+                v: TxValue::Ref(EntityRef::LookupRef(attr, val)),
+                ..
+            } = op
+            {
+                resolve_lookup(self, attr, val, op_vt, &mut lookup_cache)?;
+            }
+        }
+
+        // Pass 1B: `:db.unique/identity` Upsert Discovery for TempIDs
+        for op in ops {
+            if let TxOp::Add {
+                e: EntityRef::TempId(tid),
+                ident,
+                v,
+                valid_time,
+            } = op
+                && let Some(meta) = self.schema.get(ident)
+                && meta.unique == UniqueMode::Identity
+            {
+                let op_vt = valid_time.unwrap_or(tx_time);
+                let candidate_val = match v {
+                    TxValue::Literal(val) => Some(val.clone()),
+                    TxValue::Ref(EntityRef::Id(id)) => {
+                        Some(Value::Ref(if *id == 0 { tx_id } else { *id }))
+                    }
+                    TxValue::Ref(EntityRef::LookupRef(la, lv)) => lookup_cache
+                        .get(&(la.clone(), (**lv).clone(), op_vt))
+                        .map(|&owner| Value::Ref(owner)),
+                    TxValue::Ref(EntityRef::TempId(v_tid)) => {
+                        tempid_map.get(v_tid).map(|&owner| Value::Ref(owner))
+                    }
+                };
+                if let Some(val) = candidate_val {
+                    if !Self::value_matches_type(&val, &meta.value_type) {
+                        return Err(());
+                    }
+                    if let Some(owner) = self.resolve_unique_owner_at(ident, &val, op_vt) {
+                        if let Some(&existing) = tempid_map.get(tid) {
+                            if existing != owner {
+                                return Err(());
+                            }
+                        } else {
+                            tempid_map.insert(tid.clone(), owner);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 1C: Allocate Entity IDs for Unbound TempIDs
+        let mut alloc_ref = |eref: &EntityRef| match eref {
+            EntityRef::TempId(tid) => {
+                tempid_map.entry(tid.clone()).or_insert_with(|| {
+                    let id = local_next_e;
+                    local_next_e += 1;
+                    id
+                });
+            }
+            EntityRef::Id(id) if *id != 0 && *id < u64::MAX && *id >= local_next_e => {
+                local_next_e = id.saturating_add(1);
+            }
+            _ => {}
+        };
+        for op in ops {
+            let e_ref = match op {
+                TxOp::Add { e, .. }
+                | TxOp::Retract { e, .. }
+                | TxOp::Cas { e, .. }
+                | TxOp::RetractEntity { e, .. }
+                | TxOp::RetractRange { e, .. } => e,
+            };
+            alloc_ref(e_ref);
+            if let TxOp::Add {
+                v: TxValue::Ref(vr),
+                ..
+            }
+            | TxOp::Retract {
+                v: TxValue::Ref(vr),
+                ..
+            } = op
+            {
+                alloc_ref(vr);
+            }
+        }
+
+        let resolve_e = |eref: &EntityRef, vt: i64| -> Result<u64, ()> {
+            match eref {
+                EntityRef::Id(0) => Ok(tx_id),
+                EntityRef::Id(id) => Ok(*id),
+                EntityRef::TempId(tid) => tempid_map.get(tid).copied().ok_or(()),
+                EntityRef::LookupRef(attr, val) => lookup_cache
+                    .get(&(attr.clone(), (**val).clone(), vt))
+                    .copied()
+                    .ok_or(()),
+            }
+        };
+
+        // Pass 2: Materialize events sequentially on a working clone for intra-batch visibility
+        // and full atomicity on error.
+        let mut working = self.clone();
+        let initial_len = working.events.len();
+
+        for op in ops {
+            match op {
+                TxOp::Add {
+                    e,
+                    ident,
+                    v,
+                    valid_time,
+                } => {
+                    let vt = valid_time.unwrap_or(tx_time);
+                    let e_id = resolve_e(e, vt)?;
+                    let meta = working.schema.get(ident).cloned().ok_or(())?;
+                    let concrete_v = match v {
+                        TxValue::Literal(val) => val.clone(),
+                        TxValue::Ref(vr) => Value::Ref(resolve_e(vr, vt)?),
+                    };
+                    if !Self::value_matches_type(&concrete_v, &meta.value_type) {
+                        return Err(());
+                    }
+                    if meta.is_unique() && working.has_unique_overlap(e_id, ident, &concrete_v, vt)
+                    {
+                        return Err(());
+                    }
+                    match meta.cardinality {
+                        Cardinality::Many => {
+                            if !working.has_many_at(e_id, ident, &concrete_v, vt, None) {
+                                working.events.push(RefEvent {
+                                    e: e_id,
+                                    ident: ident.clone(),
+                                    v: concrete_v,
+                                    tx_id,
+                                    tx_time,
+                                    op: true,
+                                    valid_from: vt,
+                                });
+                            }
+                        }
+                        Cardinality::One => {
+                            if let Some(existing) = working.resolve_one_at(e_id, ident, vt, None) {
+                                if existing == concrete_v {
+                                    continue;
+                                }
+                                working.events.push(RefEvent {
+                                    e: e_id,
+                                    ident: ident.clone(),
+                                    v: existing,
+                                    tx_id,
+                                    tx_time,
+                                    op: false,
+                                    valid_from: vt,
+                                });
+                            }
+                            working.events.push(RefEvent {
+                                e: e_id,
+                                ident: ident.clone(),
+                                v: concrete_v,
+                                tx_id,
+                                tx_time,
+                                op: true,
+                                valid_from: vt,
+                            });
+                        }
+                    }
+                }
+                TxOp::Retract {
+                    e,
+                    ident,
+                    v,
+                    valid_time,
+                } => {
+                    let vt = valid_time.unwrap_or(tx_time);
+                    let e_id = resolve_e(e, vt)?;
+                    let meta = working.schema.get(ident).cloned().ok_or(())?;
+                    let concrete_v = match v {
+                        TxValue::Literal(val) => val.clone(),
+                        TxValue::Ref(vr) => Value::Ref(resolve_e(vr, vt)?),
+                    };
+                    if !Self::value_matches_type(&concrete_v, &meta.value_type) {
+                        return Err(());
+                    }
+                    match meta.cardinality {
+                        Cardinality::Many => {
+                            if working.has_many_at(e_id, ident, &concrete_v, vt, None) {
+                                working.events.push(RefEvent {
+                                    e: e_id,
+                                    ident: ident.clone(),
+                                    v: concrete_v,
+                                    tx_id,
+                                    tx_time,
+                                    op: false,
+                                    valid_from: vt,
+                                });
+                            }
+                        }
+                        Cardinality::One => {
+                            if working.resolve_one_at(e_id, ident, vt, None).as_ref()
+                                == Some(&concrete_v)
+                            {
+                                working.events.push(RefEvent {
+                                    e: e_id,
+                                    ident: ident.clone(),
+                                    v: concrete_v,
+                                    tx_id,
+                                    tx_time,
+                                    op: false,
+                                    valid_from: vt,
+                                });
+                            }
+                        }
+                    }
+                }
+                TxOp::Cas {
+                    e,
+                    ident,
+                    old_v,
+                    new_v,
+                    valid_time,
+                } => {
+                    let vt = valid_time.unwrap_or(tx_time);
+                    let e_id = resolve_e(e, vt)?;
+                    let meta = working.schema.get(ident).cloned().ok_or(())?;
+                    if !Self::value_matches_type(new_v, &meta.value_type) {
+                        return Err(());
+                    }
+                    match old_v {
+                        None => {
+                            if working.resolve_one_at(e_id, ident, vt, None).is_some() {
+                                return Err(());
+                            }
+                        }
+                        Some(expected) => {
+                            if !Self::value_matches_type(expected, &meta.value_type) {
+                                return Err(());
+                            }
+                            let ok = match meta.cardinality {
+                                Cardinality::One => {
+                                    working.resolve_one_at(e_id, ident, vt, None).as_ref()
+                                        == Some(expected)
+                                }
+                                Cardinality::Many => {
+                                    working.has_many_at(e_id, ident, expected, vt, None)
+                                }
+                            };
+                            if !ok {
+                                return Err(());
+                            }
+                        }
+                    }
+                    if meta.is_unique() && working.has_unique_overlap(e_id, ident, new_v, vt) {
+                        return Err(());
+                    }
+                    if let Some(existing) = working.resolve_one_at(e_id, ident, vt, None) {
+                        if existing == *new_v {
+                            continue;
+                        }
+                        working.events.push(RefEvent {
+                            e: e_id,
+                            ident: ident.clone(),
+                            v: existing,
+                            tx_id,
+                            tx_time,
+                            op: false,
+                            valid_from: vt,
+                        });
+                    }
+                    working.events.push(RefEvent {
+                        e: e_id,
+                        ident: ident.clone(),
+                        v: new_v.clone(),
+                        tx_id,
+                        tx_time,
+                        op: true,
+                        valid_from: vt,
+                    });
+                }
+                TxOp::RetractEntity { e, valid_time } => {
+                    let vt = valid_time.unwrap_or(tx_time);
+                    let target_e = resolve_e(e, vt)?;
+
+                    // 1. Retract all live forward attributes on `target_e`
+                    let live_now = working.resolve_at(Some(vt), None);
+                    for (ent, ident, val) in &live_now {
+                        if *ent == target_e {
+                            working.events.push(RefEvent {
+                                e: target_e,
+                                ident: ident.clone(),
+                                v: val.clone(),
+                                tx_id,
+                                tx_time,
+                                op: false,
+                                valid_from: vt,
+                            });
+                        }
+                    }
+
+                    // 2. Retract all remaining live incoming Ref edges pointing to `target_e`
+                    //    (re-resolved after forward retractions so self-refs are not emitted twice)
+                    let live_after_fwd = working.resolve_at(Some(vt), None);
+                    for (src_e, ident, val) in live_after_fwd {
+                        if val == Value::Ref(target_e) {
+                            working.events.push(RefEvent {
+                                e: src_e,
+                                ident,
+                                v: val,
+                                tx_id,
+                                tx_time,
+                                op: false,
+                                valid_from: vt,
+                            });
+                        }
+                    }
+                }
+                TxOp::RetractRange { .. } => return Err(()),
+            }
+        }
+
+        let emitted = working.events.len() > initial_len;
+        self.events = working.events;
+        self.next_entity_id = self.next_entity_id.max(local_next_e);
+        if emitted {
+            self.next_tx_id += 1;
+        }
+        Ok((tx_id, tempid_map))
     }
 
     fn resolve_at(
@@ -502,6 +959,21 @@ enum FuzzOp {
         max_score: i64,
         target_parent: u64,
     },
+    UpsertViaIdentity {
+        handle_idx: usize,
+        name_idx: usize,
+        score_idx: usize,
+        parent_idx: Option<usize>,
+    },
+    RetractEntity {
+        e_slot: usize,
+    },
+    SpeculativeWith {
+        target_slot: usize,
+        handle_idx: usize,
+        score_idx: usize,
+        do_retract_entity: bool,
+    },
 }
 
 fn make_one_fact(
@@ -596,6 +1068,35 @@ fn arb_fuzz_op() -> impl Strategy<Value = FuzzOp> {
                 target_parent,
             }
         ),
+        2 => (
+            0usize..STR_POOL.len(),
+            0usize..STR_POOL.len(),
+            0usize..SCORE_POOL.len(),
+            prop::option::of(0usize..ENTITY_IDS.len()),
+        )
+            .prop_map(|(handle_idx, name_idx, score_idx, parent_idx)| {
+                FuzzOp::UpsertViaIdentity {
+                    handle_idx,
+                    name_idx,
+                    score_idx,
+                    parent_idx,
+                }
+            }),
+        2 => (0usize..12).prop_map(|e_slot| FuzzOp::RetractEntity { e_slot }),
+        2 => (
+            0usize..12,
+            0usize..STR_POOL.len(),
+            0usize..SCORE_POOL.len(),
+            any::<bool>(),
+        )
+            .prop_map(
+                |(target_slot, handle_idx, score_idx, do_retract_entity)| FuzzOp::SpeculativeWith {
+                    target_slot,
+                    handle_idx,
+                    score_idx,
+                    do_retract_entity,
+                },
+            ),
     ]
 }
 
@@ -883,6 +1384,40 @@ async fn verify_pull_entity_1(
     }
 }
 
+async fn query_all_attrs_spec(
+    db: &SpeculativeDb,
+    opts: Option<QueryOptions>,
+) -> BTreeSet<(u64, String, Value)> {
+    let mut actual = BTreeSet::new();
+    for (ident, vtype) in &ALL_ATTRS {
+        let q = format!("[:find ?e ?v :where [?e {ident} ?v]]");
+        let rows = match &opts {
+            Some(o) => db
+                .query_native_with_options(&q, o.clone())
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("Speculative query failed for `{q}` with opts {o:?}: {err:?}")
+                }),
+            None => db
+                .query_native(&q)
+                .await
+                .unwrap_or_else(|err| panic!("Speculative query failed for `{q}`: {err:?}")),
+        };
+
+        for row in rows {
+            let e = value_as_u64(
+                row_get(&row, "?e")
+                    .unwrap_or_else(|| panic!("Missing ?e in row {row:?} for `{q}`")),
+            );
+            let raw_v = row_get(&row, "?v")
+                .unwrap_or_else(|| panic!("Missing ?v in row {row:?} for `{q}`"));
+            let v = normalize_value(raw_v, vtype);
+            actual.insert((e, (*ident).to_string(), v));
+        }
+    }
+    actual
+}
+
 async fn verify_history(db: &MesoDb, oracle: &ReferenceDb, ctx: &str) {
     for (ident, vtype) in &ALL_ATTRS {
         let q = format!("[:find ?e ?v ?tx ?op :where [?e {ident} ?v ?tx ?op]]");
@@ -911,7 +1446,10 @@ async fn verify_history(db: &MesoDb, oracle: &ReferenceDb, ctx: &str) {
             by_entity.entry(e).or_default().push((v, op));
         }
 
-        for e in ENTITY_IDS {
+        let mut all_entities = oracle.known_entity_ids();
+        all_entities.extend(by_entity.keys().copied());
+
+        for e in all_entities {
             let mut actual = by_entity.remove(&e).unwrap_or_default();
             actual.sort();
             let expected = oracle.resolve_history(e, ident);
@@ -933,30 +1471,32 @@ async fn verify_all_now(db: &MesoDb, oracle: &ReferenceDb, ctx: &str) {
         "[{ctx}] Now state mismatch between MesoDb and ReferenceDb"
     );
 
-    // 2. AVET exact lookups on `:u/email` across the entire string pool (including >22-byte SSO)
-    for email in STR_POOL {
-        let q = format!("[:find ?e :where [?e :u/email {email:?}]]");
-        let rows = db
-            .query_native(&q)
-            .await
-            .unwrap_or_else(|err| panic!("[{ctx}] AVET query `{q}` failed: {err:?}"));
-        let actual_owners: BTreeSet<u64> = rows
-            .iter()
-            .map(|r| value_as_u64(row_get(r, "?e").unwrap()))
-            .collect();
-        let expected_owners: BTreeSet<u64> = expected_now
-            .iter()
-            .filter(|(_, a, v)| a == ":u/email" && *v == Value::String(email.to_string()))
-            .map(|(e, _, _)| *e)
-            .collect();
-        assert_eq!(
-            actual_owners, expected_owners,
-            "[{ctx}] AVET exact lookup mismatch for :u/email = {email:?}"
-        );
+    // 2. AVET exact lookups on `:u/email` and `:u/handle` across the entire string pool (including >22-byte SSO)
+    for unique_attr in [":u/email", ":u/handle"] {
+        for s in STR_POOL {
+            let q = format!("[:find ?e :where [?e {unique_attr} {s:?}]]");
+            let rows = db
+                .query_native(&q)
+                .await
+                .unwrap_or_else(|err| panic!("[{ctx}] AVET query `{q}` failed: {err:?}"));
+            let actual_owners: BTreeSet<u64> = rows
+                .iter()
+                .map(|r| value_as_u64(row_get(r, "?e").unwrap()))
+                .collect();
+            let expected_owners: BTreeSet<u64> = expected_now
+                .iter()
+                .filter(|(_, a, v)| a == unique_attr && *v == Value::String(s.to_string()))
+                .map(|(e, _, _)| *e)
+                .collect();
+            assert_eq!(
+                actual_owners, expected_owners,
+                "[{ctx}] AVET exact lookup mismatch for {unique_attr} = {s:?}"
+            );
+        }
     }
 
-    // 3. VAET reverse lookups on `:u/parent` across all entities
-    for target in ENTITY_IDS {
+    // 3. VAET reverse lookups on `:u/parent` across all static + dynamically allocated entities
+    for target in oracle.known_entity_ids() {
         let q = format!("[:find ?e :where [?e :u/parent {target}]]");
         let rows = db
             .query_native(&q)
@@ -1100,6 +1640,11 @@ async fn verify_range_and_join(
 // =========================================================================
 // 5. Stateful Differential Oracle Fuzz Test
 // =========================================================================
+
+fn pick_entity(oracle: &ReferenceDb, slot: usize) -> u64 {
+    let known: Vec<u64> = oracle.known_entity_ids().into_iter().collect();
+    known[slot % known.len()]
+}
 
 async fn run_differential_sequence(ops: Vec<FuzzOp>) {
     let dir = tempdir().expect("failed to create tempdir");
@@ -1283,6 +1828,169 @@ async fn run_differential_sequence(ops: Vec<FuzzOp>) {
             } => {
                 verify_range_and_join(&db, &oracle, min_score, max_score, target_parent, &ctx)
                     .await;
+            }
+            FuzzOp::UpsertViaIdentity {
+                handle_idx,
+                name_idx,
+                score_idx,
+                parent_idx,
+            } => {
+                let tid = EntityRef::TempId("upsert_user".to_string());
+                let mut tx_ops = vec![
+                    TxOp::Add {
+                        e: tid.clone(),
+                        ident: ":u/handle".to_string(),
+                        v: TxValue::Literal(Value::String(
+                            STR_POOL[handle_idx % STR_POOL.len()].to_string(),
+                        )),
+                        valid_time: None,
+                    },
+                    TxOp::Add {
+                        e: tid.clone(),
+                        ident: ":u/name".to_string(),
+                        v: TxValue::Literal(Value::String(
+                            STR_POOL[name_idx % STR_POOL.len()].to_string(),
+                        )),
+                        valid_time: None,
+                    },
+                    TxOp::Add {
+                        e: tid.clone(),
+                        ident: ":u/score".to_string(),
+                        v: TxValue::Literal(Value::Int64(SCORE_POOL[score_idx % SCORE_POOL.len()])),
+                        valid_time: None,
+                    },
+                ];
+                if let Some(p_idx) = parent_idx {
+                    tx_ops.push(TxOp::Add {
+                        e: tid,
+                        ident: ":u/parent".to_string(),
+                        v: TxValue::Ref(EntityRef::Id(ENTITY_IDS[p_idx % ENTITY_IDS.len()])),
+                        valid_time: None,
+                    });
+                }
+
+                let cur_tx_time = tx_time;
+                tx_time += 100;
+
+                let db_res = db.transact_ops_at(tx_ops.clone(), cur_tx_time).await;
+                let oracle_res = oracle.apply_ops(&tx_ops, cur_tx_time);
+
+                assert_eq!(
+                    db_res.is_ok(),
+                    oracle_res.is_ok(),
+                    "[{ctx}] UpsertViaIdentity parity mismatch: db={db_res:?}, oracle={oracle_res:?}"
+                );
+                if let (Ok(report), Ok((oracle_tx_id, oracle_tempids))) = (db_res, oracle_res) {
+                    assert_eq!(report.tx_id, oracle_tx_id, "[{ctx}] Upsert TxId mismatch");
+                    assert_eq!(
+                        report.tempids.get("upsert_user").copied(),
+                        oracle_tempids.get("upsert_user").copied(),
+                        "[{ctx}] Upsert tempid resolution mismatch"
+                    );
+                    if report.datoms_written > 0 {
+                        recorded_tx_ids.push(report.tx_id);
+                    }
+                }
+            }
+            FuzzOp::RetractEntity { e_slot } => {
+                let target_e = pick_entity(&oracle, e_slot);
+                let tx_ops = vec![TxOp::RetractEntity {
+                    e: EntityRef::Id(target_e),
+                    valid_time: None,
+                }];
+                let cur_tx_time = tx_time;
+                tx_time += 100;
+
+                let db_res = db.transact_ops_at(tx_ops.clone(), cur_tx_time).await;
+                let oracle_res = oracle.apply_ops(&tx_ops, cur_tx_time);
+
+                assert_eq!(
+                    db_res.is_ok(),
+                    oracle_res.is_ok(),
+                    "[{ctx}] RetractEntity parity mismatch: db={db_res:?}, oracle={oracle_res:?}"
+                );
+                if let (Ok(report), Ok((oracle_tx_id, _))) = (db_res, oracle_res) {
+                    assert_eq!(
+                        report.tx_id, oracle_tx_id,
+                        "[{ctx}] RetractEntity TxId mismatch"
+                    );
+                    if report.datoms_written > 0 {
+                        recorded_tx_ids.push(report.tx_id);
+                    }
+                }
+            }
+            FuzzOp::SpeculativeWith {
+                target_slot,
+                handle_idx,
+                score_idx,
+                do_retract_entity,
+            } => {
+                let target_e = pick_entity(&oracle, target_slot);
+                let tx_ops = if do_retract_entity {
+                    vec![TxOp::RetractEntity {
+                        e: EntityRef::Id(target_e),
+                        valid_time: None,
+                    }]
+                } else {
+                    let tid = EntityRef::TempId("spec_user".to_string());
+                    vec![
+                        TxOp::Add {
+                            e: tid.clone(),
+                            ident: ":u/handle".to_string(),
+                            v: TxValue::Literal(Value::String(
+                                STR_POOL[handle_idx % STR_POOL.len()].to_string(),
+                            )),
+                            valid_time: None,
+                        },
+                        TxOp::Add {
+                            e: tid,
+                            ident: ":u/score".to_string(),
+                            v: TxValue::Literal(Value::Int64(
+                                SCORE_POOL[score_idx % SCORE_POOL.len()],
+                            )),
+                            valid_time: None,
+                        },
+                    ]
+                };
+
+                let spec_time = tx_time;
+                let mut oracle_clone = oracle.clone();
+                let spec_res = db.with_at(tx_ops.clone(), spec_time);
+                let oracle_res = oracle_clone.apply_ops(&tx_ops, spec_time);
+
+                assert_eq!(
+                    spec_res.is_ok(),
+                    oracle_res.is_ok(),
+                    "[{ctx}] SpeculativeWith parity mismatch: db_err={:?}, oracle={oracle_res:?}",
+                    spec_res.as_ref().err()
+                );
+
+                if let (Ok(spec_db), Ok((oracle_tx_id, oracle_tempids))) = (spec_res, oracle_res) {
+                    assert_eq!(
+                        spec_db.tx_report.tx_id, oracle_tx_id,
+                        "[{ctx}] SpeculativeWith TxId mismatch"
+                    );
+                    assert_eq!(
+                        spec_db.tx_report.tempids.get("spec_user").copied(),
+                        oracle_tempids.get("spec_user").copied(),
+                        "[{ctx}] SpeculativeWith tempid mismatch"
+                    );
+
+                    let spec_actual = query_all_attrs_spec(&spec_db, None).await;
+                    let spec_expected = oracle_clone.resolve_at(None, None);
+                    assert_eq!(
+                        spec_actual, spec_expected,
+                        "[{ctx}] SpeculativeDb Now state diverged from cloned ReferenceDb"
+                    );
+                }
+
+                // Confirm live DB was completely unaffected by speculative fork
+                let live_actual = query_all_attrs(&db, None).await;
+                let live_expected = oracle.resolve_at(None, None);
+                assert_eq!(
+                    live_actual, live_expected,
+                    "[{ctx}] Live MesoDb was mutated by SpeculativeWith"
+                );
             }
         }
     }
