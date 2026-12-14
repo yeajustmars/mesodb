@@ -1,5 +1,7 @@
 // mesodb-core/src/ast.rs
 
+use std::borrow::Cow;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Term {
     Variable(String),
@@ -25,10 +27,62 @@ pub enum Binding {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct PullAttrSpec {
+    pub ident: String,         // e.g. ":user/name" or reverse ":employee/_manager"
+    pub is_reverse: bool,      // true when local name starts with '_'
+    pub alias: Option<String>, // :as :alias-name / "alias"
+    pub default: Option<Term>, // :default "N/A"
+    pub limit: Option<usize>,  // :limit 10 (for Cardinality::Many or reverse refs)
+}
+
+impl PullAttrSpec {
+    pub fn is_reverse_ident(ident: &str) -> bool {
+        ident
+            .split_once('/')
+            .is_some_and(|(_, local)| local.starts_with('_') && local.len() > 1)
+    }
+
+    pub fn simple(ident: impl Into<String>) -> Self {
+        let ident = ident.into();
+        let is_reverse = Self::is_reverse_ident(&ident);
+        Self {
+            ident,
+            is_reverse,
+            alias: None,
+            default: None,
+            limit: None,
+        }
+    }
+
+    /// Returns the forward attribute ident (`:ns/_attr` -> `:ns/attr`; forward idents unchanged).
+    pub fn forward_ident(&self) -> Cow<'_, str> {
+        if self.is_reverse
+            && let Some((ns, local)) = self.ident.split_once('/')
+            && let Some(stripped) = local.strip_prefix('_')
+        {
+            return Cow::Owned(format!("{ns}/{stripped}"));
+        }
+        Cow::Borrowed(&self.ident)
+    }
+
+    /// Returns the output key name (`:as` alias if provided, otherwise raw `ident`).
+    pub fn output_key(&self) -> &str {
+        self.alias.as_deref().unwrap_or(self.ident.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PullRecursion {
+    SubPattern(PullPattern),
+    Bounded(usize), // {:person/parent 3}
+    Unbounded,      // {:person/parent ...}
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum PullAttribute {
     Wildcard,
-    Simple(String),
-    Map(String, PullPattern),
+    Simple(PullAttrSpec),
+    Map(PullAttrSpec, PullRecursion),
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -327,29 +327,163 @@ fn parse_find_elem(pair: pest::iterators::Pair<'_, Rule>) -> Result<FindSpec, Me
     }
 }
 
-fn parse_pull_pattern(pair: pest::iterators::Pair<'_, Rule>) -> Result<PullPattern, MesoError> {
-    let mut attrs = Vec::new();
-    for pull_attr in pair.into_inner() {
-        let span = pull_attr.as_span();
-        let mut iter = pull_attr.into_inner();
-        let inner = next_pair(&mut iter, span, "pull attribute")?;
-        let inner_span = inner.as_span();
-        match inner.as_rule() {
-            Rule::wildcard => attrs.push(PullAttribute::Wildcard),
-            Rule::keyword => attrs.push(PullAttribute::Simple(inner.as_str().to_string())),
-            Rule::pull_map => {
-                let mut map_inner = inner.into_inner();
-                let key = next_pair(&mut map_inner, inner_span, "pull map key")?
-                    .as_str()
-                    .to_string();
-                let sub_pair = next_pair(&mut map_inner, inner_span, "pull map pattern")?;
-                let sub_pattern = parse_pull_pattern(sub_pair)?;
-                attrs.push(PullAttribute::Map(key, sub_pattern));
+fn parse_pull_keyword(pair: pest::iterators::Pair<'_, Rule>) -> Result<PullAttrSpec, MesoError> {
+    let span = pair.as_span();
+    let ident = pair.as_str().to_string();
+    if let Some((_, local)) = ident.split_once('/')
+        && local == "_"
+    {
+        return Err(span_parse_error(
+            span,
+            "Invalid reverse pull attribute: missing attribute name after '_'",
+        ));
+    }
+    Ok(PullAttrSpec::simple(ident))
+}
+
+fn parse_pull_attr_vec(pair: pest::iterators::Pair<'_, Rule>) -> Result<PullAttrSpec, MesoError> {
+    let span = pair.as_span();
+    let mut inner = pair.into_inner();
+    let kw_pair = next_pair(&mut inner, span, "pull attribute vector")?;
+    let mut spec = parse_pull_keyword(kw_pair)?;
+
+    for opt_pair in inner {
+        let opt_span = opt_pair.as_span();
+        let mut opt_inner = opt_pair.into_inner();
+        let kind_pair = next_pair(&mut opt_inner, opt_span, "pull option")?;
+        let kind_span = kind_pair.as_span();
+        match kind_pair.as_rule() {
+            Rule::pull_opt_as => {
+                if spec.alias.is_some() {
+                    return Err(span_parse_error(kind_span, "Duplicate :as pull option"));
+                }
+                let mut as_inner = kind_pair.into_inner();
+                let _kw = next_pair(&mut as_inner, kind_span, ":as option")?;
+                let val_pair = next_pair(&mut as_inner, kind_span, ":as alias value")?;
+                let alias = match val_pair.as_rule() {
+                    Rule::keyword => val_pair.as_str().to_string(),
+                    Rule::string => parse_string_pair(val_pair)?,
+                    other => {
+                        return Err(span_parse_error(
+                            val_pair.as_span(),
+                            format!("Unexpected :as alias rule: {other:?}"),
+                        ));
+                    }
+                };
+                spec.alias = Some(alias);
+            }
+            Rule::pull_opt_default => {
+                if spec.default.is_some() {
+                    return Err(span_parse_error(
+                        kind_span,
+                        "Duplicate :default pull option",
+                    ));
+                }
+                let mut def_inner = kind_pair.into_inner();
+                let _kw = next_pair(&mut def_inner, kind_span, ":default option")?;
+                let term_pair = next_pair(&mut def_inner, kind_span, ":default value")?;
+                spec.default = Some(parse_term(term_pair)?);
+            }
+            Rule::pull_opt_limit => {
+                if spec.limit.is_some() {
+                    return Err(span_parse_error(kind_span, "Duplicate :limit pull option"));
+                }
+                let mut lim_inner = kind_pair.into_inner();
+                let _kw = next_pair(&mut lim_inner, kind_span, ":limit option")?;
+                let int_pair = next_pair(&mut lim_inner, kind_span, ":limit value")?;
+                spec.limit = Some(parse_nonneg_usize(int_pair, ":limit")?);
             }
             other => {
                 return Err(span_parse_error(
-                    inner_span,
-                    format!("Unexpected pull attribute: {other:?}"),
+                    kind_span,
+                    format!("Unexpected pull option rule: {other:?}"),
+                ));
+            }
+        }
+    }
+
+    Ok(spec)
+}
+
+fn parse_pull_attr_spec(pair: pest::iterators::Pair<'_, Rule>) -> Result<PullAttrSpec, MesoError> {
+    let span = pair.as_span();
+    let mut iter = pair.into_inner();
+    let inner = next_pair(&mut iter, span, "pull attribute spec")?;
+    let inner_span = inner.as_span();
+    match inner.as_rule() {
+        Rule::pull_keyword => parse_pull_keyword(inner),
+        Rule::pull_attr_vec => parse_pull_attr_vec(inner),
+        other => Err(span_parse_error(
+            inner_span,
+            format!("Unexpected pull attribute spec rule: {other:?}"),
+        )),
+    }
+}
+
+fn parse_pull_recursion(pair: pest::iterators::Pair<'_, Rule>) -> Result<PullRecursion, MesoError> {
+    let span = pair.as_span();
+    let mut iter = pair.into_inner();
+    let inner = next_pair(&mut iter, span, "pull recursion")?;
+    let inner_span = inner.as_span();
+    match inner.as_rule() {
+        Rule::pull_pattern => Ok(PullRecursion::SubPattern(parse_pull_pattern(inner)?)),
+        Rule::pull_ellipsis => Ok(PullRecursion::Unbounded),
+        Rule::integer => {
+            let depth = parse_nonneg_usize(inner, "pull recursion depth")?;
+            Ok(PullRecursion::Bounded(depth))
+        }
+        other => Err(span_parse_error(
+            inner_span,
+            format!("Unexpected pull recursion rule: {other:?}"),
+        )),
+    }
+}
+
+fn parse_pull_pattern(pair: pest::iterators::Pair<'_, Rule>) -> Result<PullPattern, MesoError> {
+    let mut attrs = Vec::new();
+    for item in pair.into_inner() {
+        let span = item.as_span();
+        match item.as_rule() {
+            Rule::pull_attr_vec => {
+                attrs.push(PullAttribute::Simple(parse_pull_attr_vec(item)?));
+            }
+            Rule::pull_attr => {
+                let mut iter = item.into_inner();
+                let inner = next_pair(&mut iter, span, "pull attribute")?;
+                let inner_span = inner.as_span();
+                match inner.as_rule() {
+                    Rule::wildcard => attrs.push(PullAttribute::Wildcard),
+                    Rule::pull_keyword => {
+                        attrs.push(PullAttribute::Simple(parse_pull_keyword(inner)?));
+                    }
+                    Rule::pull_attr_vec => {
+                        attrs.push(PullAttribute::Simple(parse_pull_attr_vec(inner)?));
+                    }
+                    Rule::pull_map => {
+                        for entry in inner.into_inner() {
+                            let entry_span = entry.as_span();
+                            let mut entry_inner = entry.into_inner();
+                            let spec_pair =
+                                next_pair(&mut entry_inner, entry_span, "pull map key")?;
+                            let spec = parse_pull_attr_spec(spec_pair)?;
+                            let rec_pair =
+                                next_pair(&mut entry_inner, entry_span, "pull map target")?;
+                            let recursion = parse_pull_recursion(rec_pair)?;
+                            attrs.push(PullAttribute::Map(spec, recursion));
+                        }
+                    }
+                    other => {
+                        return Err(span_parse_error(
+                            inner_span,
+                            format!("Unexpected pull attribute: {other:?}"),
+                        ));
+                    }
+                }
+            }
+            other => {
+                return Err(span_parse_error(
+                    span,
+                    format!("Unexpected pull pattern element: {other:?}"),
                 ));
             }
         }

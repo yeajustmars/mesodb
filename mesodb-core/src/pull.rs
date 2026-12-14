@@ -5,7 +5,7 @@ use arrow::array::StringArray as ArrowStringArray;
 use std::collections::{BTreeMap, HashSet};
 
 use crate::{
-    ast::{PullAttribute, PullPattern},
+    ast::{PullAttribute, PullPattern, PullRecursion},
     db::{OutputFormat, WorldView},
     error::MesoError,
     schema::{Cardinality, SchemaMap},
@@ -243,11 +243,13 @@ impl<'a> PullEngine<'a> {
             for attr in &pattern.0 {
                 match attr {
                     PullAttribute::Wildcard => requested_wildcard = true,
-                    PullAttribute::Simple(ident) => {
-                        requested_simples.insert(ident.as_str());
+                    PullAttribute::Simple(spec) => {
+                        requested_simples.insert(spec.ident.as_str());
                     }
-                    PullAttribute::Map(ident, sub) => {
-                        requested_maps.insert(ident.as_str(), sub);
+                    PullAttribute::Map(spec, PullRecursion::SubPattern(sub)) => {
+                        requested_maps.insert(spec.ident.as_str(), sub);
+                    }
+                    PullAttribute::Map(_, PullRecursion::Bounded(_) | PullRecursion::Unbounded) => {
                     }
                 }
             }

@@ -5,9 +5,11 @@ COMMENT    = _{ ";" ~ (!"\n" ~ ANY)* }
 
 // --- Primitives ---
 kw_end   = _{ !(ASCII_ALPHANUMERIC | "_" | "-" | "?" | "!") }
+opt_end  = _{ !(ASCII_ALPHANUMERIC | "_" | "-" | "?" | "!" | "/") }
 ident    = @{ ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_" | "-")* }
+kw_local = @{ "_"? ~ ident }
 variable = @{ "?" ~ ident }
-keyword  = @{ ":" ~ ident ~ ("/" ~ ident)? }
+keyword  = @{ ":" ~ ident ~ ("/" ~ kw_local)? }
 blank    = @{ "_" ~ kw_end }
 boolean  = @{ ("true" | "false") ~ kw_end }
 db_src   = @{ "$" ~ (ASCII_ALPHANUMERIC | "_" | "-")* }
@@ -40,13 +42,31 @@ term = {
 }
 
 // --- Find Clause ---
-wildcard     = { "*" }
-pull_attr    = { wildcard | pull_map | keyword }
-pull_map     = { "{" ~ keyword ~ pull_pattern ~ "}" }
-pull_pattern = { "[" ~ pull_attr+ ~ "]" }
-pull_target  = { variable | integer }
-pull_expr    = { "(" ~ "pull" ~ pull_target ~ pull_pattern ~ ")" }
-aggr_expr    = { "(" ~ ident ~ integer? ~ variable ~ ")" }
+wildcard         = { "*" }
+kw_as            = @{ ":as" ~ opt_end }
+kw_default       = @{ ":default" ~ opt_end }
+kw_limit         = @{ ":limit" ~ opt_end }
+pull_opt_kw      = @{ kw_as | kw_default | kw_limit }
+pull_keyword     = @{ !pull_opt_kw ~ keyword }
+pull_ellipsis    = @{ "..." }
+
+pull_opt_as      = { kw_as ~ (keyword | string) }
+pull_opt_default = { kw_default ~ term }
+pull_opt_limit   = { kw_limit ~ integer }
+pull_opt         = { pull_opt_as | pull_opt_default | pull_opt_limit }
+
+pull_attr_vec    = { "[" ~ pull_keyword ~ pull_opt+ ~ "]" }
+pull_attr_spec   = { pull_attr_vec | pull_keyword }
+
+pull_recursion   = { pull_pattern | pull_ellipsis | integer }
+pull_map_entry   = { pull_attr_spec ~ pull_recursion }
+pull_map         = { "{" ~ pull_map_entry+ ~ "}" }
+
+pull_attr        = { wildcard | pull_map | pull_attr_vec | pull_keyword }
+pull_pattern     = { pull_attr_vec | ("[" ~ pull_attr+ ~ "]") }
+pull_target      = { variable | integer }
+pull_expr        = { "(" ~ "pull" ~ pull_target ~ pull_pattern ~ ")" }
+aggr_expr        = { "(" ~ ident ~ integer? ~ variable ~ ")" }
 
 find_elem    = { pull_expr | aggr_expr | variable }
 find_coll    = { "[" ~ find_elem ~ "..." ~ "]" }

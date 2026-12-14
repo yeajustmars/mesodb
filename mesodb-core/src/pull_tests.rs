@@ -13,6 +13,8 @@ use arrow::array::Array;
 use std::{path::PathBuf, sync::Arc};
 use tempfile::tempdir;
 
+use crate::ast::PullAttrSpec;
+
 #[test]
 fn test_pull_engine_all_types_cardinality_many_and_cycles() {
     let dir = tempdir().unwrap();
@@ -118,7 +120,10 @@ fn test_pull_engine_all_types_cardinality_many_and_cycles() {
     for _ in 0..70 {
         deep_pattern = PullPattern(vec![
             PullAttribute::Wildcard,
-            PullAttribute::Map(":person/best_friend".into(), deep_pattern),
+            PullAttribute::Map(
+                PullAttrSpec::simple(":person/best_friend"),
+                PullRecursion::SubPattern(deep_pattern),
+            ),
         ]);
     }
 
@@ -161,8 +166,10 @@ fn test_pull_engine_all_types_cardinality_many_and_cycles() {
     let shallow_pattern = PullPattern(vec![
         PullAttribute::Wildcard,
         PullAttribute::Map(
-            ":person/best_friend".into(),
-            PullPattern(vec![PullAttribute::Simple(":person/age".into())]),
+            PullAttrSpec::simple(":person/best_friend"),
+            PullRecursion::SubPattern(PullPattern(vec![PullAttribute::Simple(
+                PullAttrSpec::simple(":person/age"),
+            )])),
         ),
     ]);
     let edn_engine = PullEngine::new(&view, &schema, &OutputFormat::Edn, None, None);
@@ -204,7 +211,9 @@ fn test_pull_engine_all_types_cardinality_many_and_cycles() {
     let tt_arr = tt_engine
         .execute_pull_sync(
             &[1],
-            &PullPattern(vec![PullAttribute::Simple(":person/age".into())]),
+            &PullPattern(vec![PullAttribute::Simple(PullAttrSpec::simple(
+                ":person/age",
+            ))]),
         )
         .unwrap();
     let tt_json: serde_json::Value = serde_json::from_str(tt_arr.value(0)).unwrap();
