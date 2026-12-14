@@ -124,7 +124,6 @@ async fn main() -> color_eyre::Result<()> {
                 if input.starts_with('[') {
                     // Datalog queries usually start with [:find
                     let is_query = input.replace(" ", "").starts_with("[:find");
-
                     match &session {
                         SessionState::Connected { uri, client } => {
                             if is_query {

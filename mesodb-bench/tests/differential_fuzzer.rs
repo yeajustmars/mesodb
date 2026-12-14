@@ -911,6 +911,11 @@ impl ReferenceDb {
         out.sort();
         out
     }
+
+    fn evict_entity(&mut self, entity_id: u64) {
+        self.events
+            .retain(|ev| ev.e != entity_id && ev.v != Value::Ref(entity_id));
+    }
 }
 
 // =========================================================================
@@ -973,6 +978,12 @@ enum FuzzOp {
         handle_idx: usize,
         score_idx: usize,
         do_retract_entity: bool,
+    },
+    EvictEntity {
+        e_slot: usize,
+    },
+    VerifyReversePull {
+        e_slot: usize,
     },
 }
 
@@ -1097,6 +1108,8 @@ fn arb_fuzz_op() -> impl Strategy<Value = FuzzOp> {
                     do_retract_entity,
                 },
             ),
+        1 => (0usize..12).prop_map(|e_slot| FuzzOp::EvictEntity { e_slot }),
+        2 => (0usize..12).prop_map(|e_slot| FuzzOp::VerifyReversePull { e_slot }),
     ]
 }
 
@@ -1637,6 +1650,118 @@ async fn verify_range_and_join(
     );
 }
 
+async fn verify_reverse_pull(db: &MesoDb, oracle: &ReferenceDb, target_e: u64, ctx: &str) {
+    let expected_now = oracle.resolve_at(None, None);
+    let pull_q = format!(
+        "[:find (pull ?e [:db/id :u/name {{:u/_parent [:u/name]}}]) :where [(ground {target_e}) ?e]]"
+    );
+    let json_str = db
+        .query_json(&pull_q)
+        .await
+        .unwrap_or_else(|err| panic!("[{ctx}] Reverse Pull JSON query failed: {err:?}"));
+    let parsed: JsonValue = serde_json::from_str(&json_str).unwrap_or_else(|err| {
+        panic!("[{ctx}] Reverse Pull returned invalid JSON `{json_str}`: {err:?}")
+    });
+    let map = extract_pull_entity_map(&parsed).unwrap_or_else(|| {
+        panic!(
+            "[{ctx}] Reverse Pull expected object with db/id for entity {target_e}, got `{json_str}`"
+        )
+    });
+
+    // 1. Verify `:db/id`
+    assert_eq!(
+        pull_map_get(&map, ":db/id").and_then(JsonValue::as_u64),
+        Some(target_e),
+        "[{ctx}] Reverse Pull :db/id mismatch for entity {target_e} in `{json_str}`"
+    );
+
+    // 2. Verify `:u/name`
+    let expected_name = expected_now.iter().find_map(|(e, a, v)| {
+        if *e == target_e && a == ":u/name" {
+            match v {
+                Value::String(s) => Some(s.as_str()),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    });
+    match expected_name {
+        Some(exp) => {
+            assert_eq!(
+                pull_map_get(&map, ":u/name").and_then(JsonValue::as_str),
+                Some(exp),
+                "[{ctx}] Reverse Pull :u/name mismatch for entity {target_e} in `{json_str}`"
+            );
+        }
+        None => {
+            assert!(
+                pull_map_get(&map, ":u/name").is_none_or(JsonValue::is_null),
+                "[{ctx}] Reverse Pull expected absent :u/name for entity {target_e}, got `{json_str}`"
+            );
+        }
+    }
+
+    // 3. Verify `{:u/_parent [:u/name]}` (deterministically sorted by child entity ID)
+    let child_ids: BTreeSet<u64> = expected_now
+        .iter()
+        .filter_map(|(e, a, v)| {
+            if a == ":u/parent" && *v == Value::Ref(target_e) {
+                Some(*e)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let expected_children: Vec<Option<String>> = child_ids
+        .into_iter()
+        .map(|cid| {
+            expected_now.iter().find_map(|(e, a, v)| {
+                if *e == cid && a == ":u/name" {
+                    match v {
+                        Value::String(s) => Some(s.clone()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+
+    if expected_children.is_empty() {
+        let ok_empty = pull_map_get(&map, ":u/_parent")
+            .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty));
+        assert!(
+            ok_empty,
+            "[{ctx}] Reverse Pull expected no :u/_parent for entity {target_e}, got `{json_str}`"
+        );
+    } else {
+        let arr = pull_map_get(&map, ":u/_parent")
+            .and_then(JsonValue::as_array)
+            .unwrap_or_else(|| {
+                panic!(
+                    "[{ctx}] Reverse Pull missing :u/_parent array for entity {target_e} in `{json_str}`"
+                )
+            });
+        let got_children: Vec<Option<String>> = arr
+            .iter()
+            .map(|item| {
+                let obj = item.as_object().unwrap_or_else(|| {
+                    panic!("[{ctx}] Reverse Pull child entry not an object: `{item}`")
+                });
+                pull_map_get(obj, ":u/name")
+                    .and_then(JsonValue::as_str)
+                    .map(ToString::to_string)
+            })
+            .collect();
+        assert_eq!(
+            got_children, expected_children,
+            "[{ctx}] Reverse Pull :u/_parent mismatch for entity {target_e} in `{json_str}`"
+        );
+    }
+}
+
 // =========================================================================
 // 5. Stateful Differential Oracle Fuzz Test
 // =========================================================================
@@ -1655,6 +1780,7 @@ async fn run_differential_sequence(ops: Vec<FuzzOp>) {
     let mut oracle = ReferenceDb::new();
     let mut tx_time: i64 = 1000;
     let mut recorded_tx_ids: Vec<u64> = Vec::new();
+    let mut any_evictions = false;
 
     for (step, op) in ops.iter().enumerate() {
         let ctx = format!("step={step}, op={op:?}");
@@ -1806,6 +1932,28 @@ async fn run_differential_sequence(ops: Vec<FuzzOp>) {
                 db = MesoDb::open(&wal_path, build_fuzz_schema(), Config::default())
                     .unwrap_or_else(|err| panic!("[{ctx}] Reopen failed: {err:?}"));
                 oracle.on_reopen();
+                if any_evictions {
+                    // Surviving Parquet filename stems may retain a higher `max_persisted_tx_id`
+                    // than remaining post-eviction datoms.
+                    let view = db.world_view();
+                    oracle.next_tx_id = oracle.next_tx_id.max(view.next_tx_id);
+                    oracle.next_entity_id = oracle.next_entity_id.max(view.next_entity_id);
+                }
+            }
+            FuzzOp::EvictEntity { e_slot } => {
+                let target_e = pick_entity(&oracle, e_slot);
+                db.evict(target_e)
+                    .await
+                    .unwrap_or_else(|err| panic!("[{ctx}] Evict({target_e}) failed: {err:?}"));
+                oracle.evict_entity(target_e);
+                any_evictions = true;
+
+                // Immediately verify complete current + historical erasure
+                verify_all_now(&db, &oracle, &ctx).await;
+            }
+            FuzzOp::VerifyReversePull { e_slot } => {
+                let target_e = pick_entity(&oracle, e_slot);
+                verify_reverse_pull(&db, &oracle, target_e, &ctx).await;
             }
             FuzzOp::VerifyAllNow => {
                 verify_all_now(&db, &oracle, &ctx).await;
@@ -1997,7 +2145,9 @@ async fn run_differential_sequence(ops: Vec<FuzzOp>) {
 
     // Final exhaustive verification at end of every sequence
     verify_all_now(&db, &oracle, "final_now").await;
+    verify_reverse_pull(&db, &oracle, 1, "final_reverse_pull_1").await;
     verify_range_and_join(&db, &oracle, -25, 25, 1, "final_range_join").await;
+
     if let Some(&last_tx) = recorded_tx_ids.last() {
         let mid_tx = recorded_tx_ids[recorded_tx_ids.len() / 2];
         verify_2d_as_of(&db, &oracle, 250, mid_tx, "final_2d_mid").await;

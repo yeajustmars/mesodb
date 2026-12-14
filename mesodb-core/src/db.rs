@@ -696,8 +696,38 @@ impl MesoDb {
         {
             return Ok(tracker);
         }
+        Self::hydrate_now_vt_from_parquet(compacted_files, volatile_files, schema, eavt_snap)
+    }
 
+    fn hydrate_now_vt_from_parquet(
+        compacted_files: &[PathBuf],
+        volatile_files: &[PathBuf],
+        schema: &SchemaMap,
+        eavt_snap: &EavtSnapshot,
+    ) -> Result<NowVtTracker> {
         let mut tracker = NowVtTracker::default();
+
+        let record_row_vt =
+            |tracker: &mut NowVtTracker, e: EntityId, a: AttributeId, v: &Value, vt: i64| {
+                let is_many = schema
+                    .get_by_id(a)
+                    .is_some_and(|attr| attr.cardinality == Cardinality::Many);
+                if is_many {
+                    let key = (e, a, hash_value(v));
+                    tracker
+                        .many
+                        .entry(key)
+                        .and_modify(|cur| *cur = (*cur).max(vt))
+                        .or_insert(vt);
+                } else {
+                    let key = (e, a);
+                    tracker
+                        .one
+                        .entry(key)
+                        .and_modify(|cur| *cur = (*cur).max(vt))
+                        .or_insert(vt);
+                }
+            };
 
         for path in compacted_files {
             let file = std::fs::File::open(path)?;
@@ -711,21 +741,7 @@ impl MesoDb {
                         .get_by_id(row.a)
                         .is_some_and(|attr| attr.cardinality == Cardinality::Many);
                     if row.valid_from <= row.tx_time {
-                        if is_many {
-                            let key = (row.e, row.a, hash_value(&row.v));
-                            tracker
-                                .many
-                                .entry(key)
-                                .and_modify(|cur| *cur = (*cur).max(row.valid_from))
-                                .or_insert(row.valid_from);
-                        } else {
-                            let key = (row.e, row.a);
-                            tracker
-                                .one
-                                .entry(key)
-                                .and_modify(|cur| *cur = (*cur).max(row.valid_from))
-                                .or_insert(row.valid_from);
-                        }
+                        record_row_vt(&mut tracker, row.e, row.a, &row.v, row.valid_from);
                     }
                     if row.valid_to < i64::MAX {
                         if is_many {
@@ -734,20 +750,29 @@ impl MesoDb {
                                 .iter()
                                 .any(|dv| dv == &row.v);
                             if !still_live {
-                                let key = (row.e, row.a, hash_value(&row.v));
-                                tracker
-                                    .many
-                                    .entry(key)
-                                    .and_modify(|cur| *cur = (*cur).max(row.valid_to))
-                                    .or_insert(row.valid_to);
+                                record_row_vt(&mut tracker, row.e, row.a, &row.v, row.valid_to);
                             }
                         } else if eavt_snap.get_one(row.e, row.a)?.as_ref() != Some(&row.v) {
-                            let key = (row.e, row.a);
-                            tracker
-                                .one
-                                .entry(key)
-                                .and_modify(|cur| *cur = (*cur).max(row.valid_to))
-                                .or_insert(row.valid_to);
+                            record_row_vt(&mut tracker, row.e, row.a, &row.v, row.valid_to);
+                        }
+                    }
+                }
+            }
+
+            if let Some(sidecar) = crate::storage::retraction_sidecar_path(path)
+                && sidecar.exists()
+            {
+                let sc_file = std::fs::File::open(sidecar)?;
+                let sc_reader =
+                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                        sc_file,
+                    )?
+                    .build()?;
+                for batch_res in sc_reader {
+                    let batch = batch_res?;
+                    for row in crate::storage::decode_batch_rows(&batch)? {
+                        if row.valid_from <= row.tx_time {
+                            record_row_vt(&mut tracker, row.e, row.a, &row.v, row.valid_from);
                         }
                     }
                 }
@@ -762,26 +787,8 @@ impl MesoDb {
             for batch_res in reader {
                 let batch = batch_res?;
                 for row in crate::storage::decode_batch_rows(&batch)? {
-                    if row.valid_from > row.tx_time {
-                        continue;
-                    }
-                    let is_many = schema
-                        .get_by_id(row.a)
-                        .is_some_and(|attr| attr.cardinality == Cardinality::Many);
-                    if is_many {
-                        let key = (row.e, row.a, hash_value(&row.v));
-                        tracker
-                            .many
-                            .entry(key)
-                            .and_modify(|cur| *cur = (*cur).max(row.valid_from))
-                            .or_insert(row.valid_from);
-                    } else {
-                        let key = (row.e, row.a);
-                        tracker
-                            .one
-                            .entry(key)
-                            .and_modify(|cur| *cur = (*cur).max(row.valid_from))
-                            .or_insert(row.valid_from);
+                    if row.valid_from <= row.tx_time {
+                        record_row_vt(&mut tracker, row.e, row.a, &row.v, row.valid_from);
                     }
                 }
             }
@@ -1365,20 +1372,28 @@ impl MesoDb {
                             // 2. Transactor In-Memory Index Scrub
                             tx_guard.evict_entity(entity_id);
 
-                            // 3. Single-Pass Physical Quartet B+Tree, BitmapStore & NowVt Scrub
+                            // 3. Single-Pass Physical Quartet B+Tree & BitmapStore Scrub
+                            let incoming_one_pairs: Vec<(EntityId, AttributeId)> = {
+                                let schema_snap = &tx_guard.schema;
+                                vaet_index
+                                    .snapshot()
+                                    .get_all_reverse_refs(entity_id)?
+                                    .into_iter()
+                                    .filter(|&(a, src_e)| {
+                                        src_e != entity_id
+                                            && schema_snap.get_by_id(a).is_some_and(|attr| {
+                                                attr.cardinality == Cardinality::One
+                                            })
+                                    })
+                                    .map(|(a, src_e)| (src_e, a))
+                                    .collect()
+                            };
+
                             bitmap_store.evict_entity(entity_id)?;
                             eavt_index.evict_entity(data_dir.join("eavt.idx"), entity_id)?;
                             aevt_index.evict_entity(data_dir.join("aevt.idx"), entity_id)?;
                             avet_index.evict_entity(data_dir.join("avet.idx"), entity_id)?;
                             vaet_index.evict_entity(data_dir.join("vaet.idx"), entity_id)?;
-
-                            let ref_val_hash = hash_value(&Value::Ref(entity_id));
-                            let mut next_now_vt = (*persisted_now_vt).clone();
-                            next_now_vt.one.retain(|&(ent, _), _| ent != entity_id);
-                            next_now_vt
-                                .many
-                                .retain(|&(ent, _, h), _| ent != entity_id && h != ref_val_hash);
-                            Self::persist_now_vt(&data_dir, &next_now_vt)?;
 
                             // 4. Snapshot-Isolated Parquet & Retraction Sidecar Scrub
                             let (cur_compacted, cur_volatile) = {
@@ -1429,12 +1444,74 @@ impl MesoDb {
                                 }
                             }
 
+                            // 4B. Restore any surviving retroactive Now values for affected incoming
+                            //     Cardinality::One references and re-hydrate `now_vt.idx`.
+                            if !incoming_one_pairs.is_empty() {
+                                let empty_many = AHashSet::new();
+                                let mut restored_any = false;
+                                for &(src_e, a) in &incoming_one_pairs {
+                                    let filter = crate::temporal::ScanFilter {
+                                        entity_id: Some(src_e),
+                                        attr_id: Some(a),
+                                        ..Default::default()
+                                    };
+                                    let rows = crate::temporal::scan_temporal(
+                                        &next_compacted,
+                                        &next_volatile,
+                                        &[],
+                                        &empty_many,
+                                        &filter,
+                                    )?;
+                                    if let Some(row) = rows
+                                        .into_iter()
+                                        .rfind(|r| r.op && r.valid_from <= r.tx_time)
+                                    {
+                                        eavt_index.put_one(src_e, a, &row.v)?;
+                                        aevt_index.put_one(a, src_e, &row.v)?;
+                                        avet_index.put(a, &row.v, src_e, true)?;
+                                        bitmap_store.put(a, &row.v, src_e, true)?;
+                                        if let Value::Ref(target_r) = row.v {
+                                            vaet_index.put(target_r, a, src_e, true)?;
+                                        }
+                                        restored_any = true;
+                                    }
+                                }
+                                if restored_any {
+                                    eavt_index.flush()?;
+                                    aevt_index.flush()?;
+                                    avet_index.flush()?;
+                                    vaet_index.flush()?;
+                                    bitmap_store.flush()?;
+                                }
+                            }
+
                             // 5. Atomically swap WorldView & Transactor snapshots and retire replaced files
                             let new_eavt_snap = Arc::new(eavt_index.snapshot());
                             let new_aevt_snap = Arc::new(aevt_index.snapshot());
                             let new_avet_snap = Arc::new(avet_index.snapshot());
                             let new_vaet_snap = Arc::new(vaet_index.snapshot());
                             let new_bitmap_snap = Arc::new(bitmap_store.snapshot());
+
+                            let next_now_vt = if !incoming_one_pairs.is_empty()
+                                || compacted_changed
+                                || volatile_changed
+                            {
+                                Self::hydrate_now_vt_from_parquet(
+                                    &next_compacted,
+                                    &next_volatile,
+                                    &tx_guard.schema,
+                                    &new_eavt_snap,
+                                )?
+                            } else {
+                                let ref_val_hash = hash_value(&Value::Ref(entity_id));
+                                let mut vt_tracker = (*persisted_now_vt).clone();
+                                vt_tracker.one.retain(|&(ent, _), _| ent != entity_id);
+                                vt_tracker.many.retain(|&(ent, _, h), _| {
+                                    ent != entity_id && h != ref_val_hash
+                                });
+                                vt_tracker
+                            };
+                            Self::persist_now_vt(&data_dir, &next_now_vt)?;
                             let new_now_vt = Arc::new(next_now_vt);
 
                             let mut newly_retired = Vec::new();
