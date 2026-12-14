@@ -1,5 +1,7 @@
 // mesodb-bench/benches/velocity_sentinel.rs
 
+use mesodb_bench as _; // Use compiler/allocator settings from ../src/lib.rs.
+
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use std::time::Duration;
 use tempfile::TempDir;

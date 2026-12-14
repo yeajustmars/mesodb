@@ -1,8 +1,8 @@
 // mesodb-server/src/main.rs
 
-#[cfg(target_os = "linux")]
+use mimalloc::MiMalloc;
 #[global_allocator]
-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+static GLOBAL: MiMalloc = MiMalloc;
 
 use arrow_flight::flight_service_server::FlightServiceServer;
 use axum::{Router, routing::post};

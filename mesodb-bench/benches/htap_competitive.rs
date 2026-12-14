@@ -1,5 +1,7 @@
 // mesodb-bench/benches/htap_competitive.rs
 
+use mesodb_bench as _; // Use compiler/allocator settings from ../src/lib.rs.
+
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 use tempfile::TempDir;

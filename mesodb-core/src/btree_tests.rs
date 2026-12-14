@@ -7,7 +7,11 @@ use std::{
     fs::OpenOptions,
     io::{Read, Seek, SeekFrom, Write},
     mem::size_of,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
+
 use tempfile::tempdir;
 
 // Compile-time 4096-byte guarantees across all Phase 2A page types
@@ -829,4 +833,1223 @@ fn test_quartet_evict_entity_self_ref_and_absent_id() {
     vaet.evict_entity(&vaet_p, 77).unwrap();
     assert!(vaet.snapshot().get_all_reverse_refs(77).unwrap().is_empty());
     assert_eq!(vaet.snapshot().get_reverse_refs(88, 1).unwrap(), vec![10]);
+}
+
+struct TempTestDir(PathBuf);
+
+impl TempTestDir {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mesodb_cow_scan_{}_{}_{}_{}",
+            prefix,
+            std::process::id(),
+            nanos,
+            seq
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test directory");
+        Self(dir)
+    }
+
+    fn index_path(&self, filename: &str) -> PathBuf {
+        self.0.join(filename)
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn collect_leaves(tree: &CowBTree<EavtKey>, page_id: u32, out: &mut Vec<(u32, EavtKey, EavtKey)>) {
+    let node = tree.get_node(page_id).unwrap();
+    let num_cells = usize::from(node.header.num_cells);
+    if node.header.is_leaf == 1 {
+        assert!(num_cells > 0);
+        out.push((page_id, node.keys[0], node.keys[num_cells - 1]));
+    } else {
+        for cell in &node.values[..num_cells] {
+            let child_id = cell.child_page_id().unwrap();
+            collect_leaves(tree, child_id, out);
+        }
+    }
+}
+
+#[test]
+fn test_cow_range_scan_stale_right_neighbor_update() {
+    let dir = TempTestDir::new("stale_right_neighbor");
+    let path = dir.index_path("eavt.idx");
+    let mut tree = CowBTree::<EavtKey>::open(&path).unwrap();
+
+    // Batch 1: flush enough spaced keys to produce >= 3 leaves.
+    let batch1_count = (NODE_CELLS * 3) as u64;
+    for i in 1..=batch1_count {
+        let e = i * 10;
+        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+            .unwrap();
+    }
+    tree.flush().unwrap();
+
+    let mut leaves_before = Vec::new();
+    collect_leaves(&tree, tree.root_page_id, &mut leaves_before);
+    assert!(
+        leaves_before.len() >= 3,
+        "expected at least 3 leaves, got {}",
+        leaves_before.len()
+    );
+
+    let (leaf1_id_before, leaf1_min, _) = leaves_before[0];
+    let (leaf2_id_before, leaf2_min, leaf2_max) = leaves_before[1];
+    let (_, _, leaf3_max) = leaves_before[2];
+    assert!(leaf2_min.e + 5 < leaf2_max.e);
+
+    // Batch 2: insert a new key strictly inside leaf 2 (leaving leaf 1 untouched) and flush.
+    let inserted_e = leaf2_min.e + 5;
+    let inserted_key = EavtKey::one(inserted_e, 1);
+    tree.put_value(inserted_key, &Value::Int64(999_999))
+        .unwrap();
+    tree.flush().unwrap();
+
+    let mut leaves_after = Vec::new();
+    collect_leaves(&tree, tree.root_page_id, &mut leaves_after);
+    assert_eq!(leaves_after[0].0, leaf1_id_before);
+    assert_ne!(leaves_after[1].0, leaf2_id_before);
+
+    // Range scan spanning leaf 1..leaf 3 must observe the new Batch 2 key.
+    let snap = tree.snapshot();
+    let scanned = snap.range_scan(leaf1_min, leaf3_max).unwrap();
+    assert!(scanned.windows(2).all(|w| w[0].0 < w[1].0));
+
+    let found = scanned
+        .iter()
+        .find(|(k, _)| *k == inserted_key)
+        .expect("range_scan spanning leaf 1..leaf 3 must return the new Batch 2 key");
+    assert_eq!(snap.decode_value(&found.1).unwrap(), Value::Int64(999_999));
+}
+
+#[test]
+fn test_cow_range_scan_across_multiple_flushes_and_reclamation() {
+    let dir = TempTestDir::new("multi_flush_reclaim");
+    let path = dir.index_path("eavt.idx");
+    let mut tree = CowBTree::<EavtKey>::open(&path).unwrap();
+
+    // Insert 30,000 interleaved keys across 3 flushed batches to trigger splits + page reclamation.
+    for batch in 0..3u64 {
+        for i in 0..10_000u64 {
+            let e = i * 3 + batch + 1;
+            tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+                .unwrap();
+        }
+        tree.flush().unwrap();
+    }
+
+    let snap = tree.snapshot();
+
+    let full = snap
+        .range_scan(EavtKey::one(0, 0), EavtKey::one(u64::MAX, u32::MAX))
+        .unwrap();
+    assert_eq!(full.len(), 30_000);
+    assert!(full.windows(2).all(|w| w[0].0 < w[1].0));
+    for (idx, (k, cell)) in full.iter().enumerate() {
+        let expected_e = (idx as u64) + 1;
+        assert_eq!(*k, EavtKey::one(expected_e, 1));
+        assert_eq!(
+            snap.decode_value(cell).unwrap(),
+            Value::Int64(expected_e as i64)
+        );
+    }
+
+    let mid = snap
+        .range_scan(EavtKey::one(5_000, 1), EavtKey::one(15_000, 1))
+        .unwrap();
+    assert_eq!(mid.len(), 10_001);
+    assert!(mid.windows(2).all(|w| w[0].0 < w[1].0));
+    assert_eq!(mid.first().unwrap().0, EavtKey::one(5_000, 1));
+    assert_eq!(mid.last().unwrap().0, EavtKey::one(15_000, 1));
+
+    let head = snap
+        .range_scan(EavtKey::one(1, 1), EavtKey::one(250, 1))
+        .unwrap();
+    assert_eq!(head.len(), 250);
+    assert!(head.windows(2).all(|w| w[0].0 < w[1].0));
+
+    let tail = snap
+        .range_scan(EavtKey::one(29_500, 1), EavtKey::one(35_000, 1))
+        .unwrap();
+    assert_eq!(tail.len(), 501);
+    assert!(tail.windows(2).all(|w| w[0].0 < w[1].0));
+    assert_eq!(tail.first().unwrap().0, EavtKey::one(29_500, 1));
+    assert_eq!(tail.last().unwrap().0, EavtKey::one(30_000, 1));
+}
+
+#[test]
+fn test_cow_range_scan_between_leaf_boundaries() {
+    let dir = TempTestDir::new("between_leaf_bounds");
+    let path = dir.index_path("eavt.idx");
+    let mut tree = CowBTree::<EavtKey>::open(&path).unwrap();
+
+    // Explicit 2-leaf topology: Leaf 0 has [10, 20], Leaf 1 has [50, 60].
+    let leaf0_id = tree.root_page_id;
+    let leaf1_id = tree.allocate_page();
+    let root_id = tree.allocate_page();
+
+    let mut leaf0 = NodePage::<EavtKey>::zeroed();
+    leaf0.header.page_type = PAGE_TYPE_NODE;
+    leaf0.header.is_leaf = 1;
+    leaf0.header.num_cells = 2;
+    leaf0.keys[0] = EavtKey::one(10, 1);
+    leaf0.values[0] = tree.encode_value(&Value::Int64(10)).unwrap();
+    leaf0.keys[1] = EavtKey::one(20, 1);
+    leaf0.values[1] = tree.encode_value(&Value::Int64(20)).unwrap();
+
+    let mut leaf1 = NodePage::<EavtKey>::zeroed();
+    leaf1.header.page_type = PAGE_TYPE_NODE;
+    leaf1.header.is_leaf = 1;
+    leaf1.header.num_cells = 2;
+    leaf1.keys[0] = EavtKey::one(50, 1);
+    leaf1.values[0] = tree.encode_value(&Value::Int64(50)).unwrap();
+    leaf1.keys[1] = EavtKey::one(60, 1);
+    leaf1.values[1] = tree.encode_value(&Value::Int64(60)).unwrap();
+
+    let mut root = NodePage::<EavtKey>::zeroed();
+    root.header.page_type = PAGE_TYPE_NODE;
+    root.header.is_leaf = 0;
+    root.header.num_cells = 2;
+    root.keys[0] = EavtKey::one(10, 1);
+    root.values[0] = CellValue::child_ptr(leaf0_id);
+    root.keys[1] = EavtKey::one(50, 1);
+    root.values[1] = CellValue::child_ptr(leaf1_id);
+
+    tree.dirty_nodes.insert(leaf0_id, leaf0);
+    tree.dirty_nodes.insert(leaf1_id, leaf1);
+    tree.dirty_nodes.insert(root_id, root);
+    tree.root_page_id = root_id;
+    tree.flush().unwrap();
+
+    let snap = tree.snapshot();
+
+    // start_key (30) falls in the gap after Leaf 0's max key (20); advances to Leaf 1 -> [50].
+    let res = snap
+        .range_scan(EavtKey::one(30, 1), EavtKey::one(55, 1))
+        .unwrap();
+    let keys: Vec<u64> = res.iter().map(|(k, _)| k.e).collect();
+    assert_eq!(keys, vec![50]);
+    assert_eq!(snap.decode_value(&res[0].1).unwrap(), Value::Int64(50));
+
+    // Range wholly inside the inter-leaf gap triggers parent separator early-exit.
+    let empty_gap = snap
+        .range_scan(EavtKey::one(25, 1), EavtKey::one(45, 1))
+        .unwrap();
+    assert!(empty_gap.is_empty());
+}
+
+struct CowAdvTestDir(std::path::PathBuf);
+
+impl CowAdvTestDir {
+    fn new(prefix: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mesodb_cow_adv_{}_{}_{}_{}",
+            prefix,
+            std::process::id(),
+            nanos,
+            id
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for CowAdvTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn adv_assert_all_right_siblings_zero<K: BTreeKey>(tree: &CowBTree<K>, page_id: u32) {
+    let node = tree.get_node(page_id).unwrap();
+    assert_eq!(
+        node.header.right_sibling, 0,
+        "page {} had non-zero right_sibling {}",
+        page_id, node.header.right_sibling
+    );
+    if node.header.is_leaf == 0 {
+        let num_cells = usize::from(node.header.num_cells);
+        for cell in &node.values[..num_cells] {
+            let child_id = cell.child_page_id().unwrap();
+            adv_assert_all_right_siblings_zero(tree, child_id);
+        }
+    }
+}
+
+fn adv_collect_leaf_bounds(
+    tree: &CowBTree<EavtKey>,
+    page_id: u32,
+    out: &mut Vec<(EavtKey, EavtKey)>,
+) {
+    let node = tree.get_node(page_id).unwrap();
+    let num_cells = usize::from(node.header.num_cells);
+    if node.header.is_leaf == 1 {
+        if num_cells > 0 {
+            out.push((node.keys[0], node.keys[num_cells - 1]));
+        }
+    } else {
+        for cell in &node.values[..num_cells] {
+            let child_id = cell.child_page_id().unwrap();
+            adv_collect_leaf_bounds(tree, child_id, out);
+        }
+    }
+}
+
+#[test]
+fn test_cow_range_scan_empty_tree_and_degenerate_bounds() {
+    let dir = CowAdvTestDir::new("empty_and_degenerate");
+    let mut tree = CowBTree::<EavtKey>::open(dir.path("eavt.idx")).unwrap();
+
+    // 1. Completely empty genesis root leaf
+    let empty_snap = tree.snapshot();
+    assert!(
+        empty_snap
+            .range_scan(EavtKey::one(0, 0), EavtKey::one(u64::MAX, u32::MAX))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(empty_snap.max_key().unwrap(), None);
+
+    // 2. Populate across multiple leaves
+    let count = (NODE_CELLS * 2 + 15) as u64;
+    for i in 1..=count {
+        let e = i * 10;
+        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+            .unwrap();
+    }
+    tree.flush().unwrap();
+    let snap = tree.snapshot();
+
+    // Inverted bounds (start_key > end_key) -> immediate empty vec
+    assert!(
+        snap.range_scan(EavtKey::one(500, 1), EavtKey::one(100, 1))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Exact point scan on live key
+    let hit = snap
+        .range_scan(EavtKey::one(250, 1), EavtKey::one(250, 1))
+        .unwrap();
+    assert_eq!(hit.len(), 1);
+    assert_eq!(hit[0].0, EavtKey::one(250, 1));
+
+    // Exact point scan in inter-key gap, below global min, and above global max
+    assert!(
+        snap.range_scan(EavtKey::one(255, 1), EavtKey::one(255, 1))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        snap.range_scan(EavtKey::one(1, 1), EavtKey::one(9, 1))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        snap.range_scan(
+            EavtKey::one(count * 10 + 1, 1),
+            EavtKey::one(u64::MAX, u32::MAX)
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
+fn test_cow_range_scan_extreme_u64_min_and_max_domain_bounds() {
+    let dir = CowAdvTestDir::new("u64_extremes");
+    let mut tree = CowBTree::<EavtKey>::open(dir.path("eavt.idx")).unwrap();
+
+    let min_key = EavtKey {
+        e: 0,
+        a: 0,
+        _pad: 0,
+        v_hi: 0,
+        v_lo: 0,
+    };
+    let max_key = EavtKey {
+        e: u64::MAX,
+        a: u32::MAX,
+        _pad: 0,
+        v_hi: u64::MAX,
+        v_lo: u64::MAX,
+    };
+
+    tree.put_value(min_key, &Value::Int64(i64::MIN)).unwrap();
+    tree.put_value(max_key, &Value::Int64(i64::MAX)).unwrap();
+
+    let mid_count = (NODE_CELLS * 2 + 5) as u64;
+    for i in 1..=mid_count {
+        tree.put_value(EavtKey::one(i, 1), &Value::Int64(i as i64))
+            .unwrap();
+    }
+    tree.flush().unwrap();
+
+    let snap = tree.snapshot();
+    let all = snap.range_scan(min_key, max_key).unwrap();
+    assert_eq!(all.len(), (mid_count as usize) + 2);
+    assert_eq!(all.first().unwrap().0, min_key);
+    assert_eq!(all.last().unwrap().0, max_key);
+    assert_eq!(
+        snap.decode_value(&all.first().unwrap().1).unwrap(),
+        Value::Int64(i64::MIN)
+    );
+    assert_eq!(
+        snap.decode_value(&all.last().unwrap().1).unwrap(),
+        Value::Int64(i64::MAX)
+    );
+
+    let only_min = snap.range_scan(min_key, min_key).unwrap();
+    assert_eq!(only_min.len(), 1);
+    assert_eq!(only_min[0].0, min_key);
+
+    let only_max = snap.range_scan(max_key, max_key).unwrap();
+    assert_eq!(only_max.len(), 1);
+    assert_eq!(only_max[0].0, max_key);
+    assert_eq!(snap.max_key().unwrap(), Some(max_key));
+}
+
+#[test]
+fn test_cow_range_scan_reverse_descending_inserts_and_sub_min_start() {
+    let dir = CowAdvTestDir::new("reverse_descending");
+    let mut tree = CowBTree::<EavtKey>::open(dir.path("eavt.idx")).unwrap();
+
+    let total = (NODE_CELLS * 4 + 19) as u64;
+    let batch_size = total / 4 + 1;
+
+    // Insert strictly in descending order across 4 flushes so every insert updates min keys at index 0.
+    let mut current = total;
+    while current > 0 {
+        let stop = current.saturating_sub(batch_size);
+        while current > stop {
+            let e = current * 10;
+            tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+                .unwrap();
+            current -= 1;
+        }
+        tree.flush().unwrap();
+    }
+
+    adv_assert_all_right_siblings_zero(&tree, tree.root_page_id);
+    let snap = tree.snapshot();
+
+    // Start scan at (0, 0), strictly below the minimum key (10, 1), exercising child_idx == 0 saturation.
+    let all = snap
+        .range_scan(EavtKey::one(0, 0), EavtKey::one(u64::MAX, u32::MAX))
+        .unwrap();
+    assert_eq!(all.len(), total as usize);
+    for (idx, (k, cell)) in all.iter().enumerate() {
+        let expected_e = ((idx as u64) + 1) * 10;
+        assert_eq!(*k, EavtKey::one(expected_e, 1));
+        assert_eq!(
+            snap.decode_value(cell).unwrap(),
+            Value::Int64(expected_e as i64)
+        );
+    }
+}
+
+#[test]
+fn test_cow_range_scan_deep_6_level_parent_stack_backtracking() {
+    let dir = CowAdvTestDir::new("deep_6_level_tree");
+    let mut tree = CowBTree::<EavtKey>::open(dir.path("eavt.idx")).unwrap();
+
+    // Build an explicit 6-level binary B+Tree: Root -> L1 -> L2 -> L3 -> L4 -> 32 Leaves (64 keys: 10..=640).
+    // Advancing from Leaf 15 ([310, 320]) to Leaf 16 ([330, 340]) pops 5 internal frames and pushes 4.
+    let mut current_level: Vec<(u32, EavtKey)> = Vec::with_capacity(32);
+    for leaf_idx in 0..32u64 {
+        let leaf_id = tree.allocate_page();
+        let k0 = EavtKey::one(leaf_idx * 20 + 10, 1);
+        let k1 = EavtKey::one(leaf_idx * 20 + 20, 1);
+
+        let mut leaf = NodePage::<EavtKey>::zeroed();
+        leaf.header.page_type = PAGE_TYPE_NODE;
+        leaf.header.is_leaf = 1;
+        leaf.header.num_cells = 2;
+        leaf.keys[0] = k0;
+        leaf.values[0] = tree
+            .encode_value(&Value::Int64((leaf_idx * 20 + 10) as i64))
+            .unwrap();
+        leaf.keys[1] = k1;
+        leaf.values[1] = tree
+            .encode_value(&Value::Int64((leaf_idx * 20 + 20) as i64))
+            .unwrap();
+
+        tree.dirty_nodes.insert(leaf_id, leaf);
+        current_level.push((leaf_id, k0));
+    }
+
+    while current_level.len() > 1 {
+        let mut next_level = Vec::with_capacity(current_level.len() / 2);
+        for pair in current_level.chunks_exact(2) {
+            let (left_id, left_min) = pair[0];
+            let (right_id, right_min) = pair[1];
+            let parent_id = tree.allocate_page();
+
+            let mut parent = NodePage::<EavtKey>::zeroed();
+            parent.header.page_type = PAGE_TYPE_NODE;
+            parent.header.is_leaf = 0;
+            parent.header.num_cells = 2;
+            parent.keys[0] = left_min;
+            parent.values[0] = CellValue::child_ptr(left_id);
+            parent.keys[1] = right_min;
+            parent.values[1] = CellValue::child_ptr(right_id);
+
+            tree.dirty_nodes.insert(parent_id, parent);
+            next_level.push((parent_id, left_min));
+        }
+        current_level = next_level;
+    }
+
+    tree.root_page_id = current_level[0].0;
+    tree.flush().unwrap();
+
+    let snap = tree.snapshot();
+
+    // Full 6-level traversal
+    let full = snap
+        .range_scan(EavtKey::one(0, 1), EavtKey::one(1_000, 1))
+        .unwrap();
+    let full_e: Vec<u64> = full.iter().map(|(k, _)| k.e).collect();
+    let expected_full: Vec<u64> = (1..=64).map(|i| i * 10).collect();
+    assert_eq!(full_e, expected_full);
+
+    // Cross-spine scan spanning Leaf 15..Leaf 16 (popping all the way to Root and descending 4 levels)
+    let spine = snap
+        .range_scan(EavtKey::one(315, 1), EavtKey::one(335, 1))
+        .unwrap();
+    let spine_e: Vec<u64> = spine.iter().map(|(k, _)| k.e).collect();
+    assert_eq!(spine_e, vec![320, 330]);
+}
+
+#[test]
+fn test_cow_range_scan_early_exit_skips_unreadable_right_subtree() {
+    let dir = CowAdvTestDir::new("early_exit_proof");
+    let mut tree = CowBTree::<EavtKey>::open(dir.path("eavt.idx")).unwrap();
+
+    let leaf0_id = tree.allocate_page();
+    let root_id = tree.allocate_page();
+
+    let mut leaf0 = NodePage::<EavtKey>::zeroed();
+    leaf0.header.page_type = PAGE_TYPE_NODE;
+    leaf0.header.is_leaf = 1;
+    leaf0.header.num_cells = 2;
+    leaf0.keys[0] = EavtKey::one(10, 1);
+    leaf0.values[0] = tree.encode_value(&Value::Int64(10)).unwrap();
+    leaf0.keys[1] = EavtKey::one(20, 1);
+    leaf0.values[1] = tree.encode_value(&Value::Int64(20)).unwrap();
+
+    // Root's second child has separator 100 and intentionally points to non-existent page 999_999.
+    let mut root = NodePage::<EavtKey>::zeroed();
+    root.header.page_type = PAGE_TYPE_NODE;
+    root.header.is_leaf = 0;
+    root.header.num_cells = 2;
+    root.keys[0] = EavtKey::one(10, 1);
+    root.values[0] = CellValue::child_ptr(leaf0_id);
+    root.keys[1] = EavtKey::one(100, 1);
+    root.values[1] = CellValue::child_ptr(999_999);
+
+    tree.dirty_nodes.insert(leaf0_id, leaf0);
+    tree.dirty_nodes.insert(root_id, root);
+    tree.root_page_id = root_id;
+    tree.flush().unwrap();
+
+    let snap = tree.snapshot();
+
+    // end_key = 99 (< parent.keys[1] = 100): MUST short-circuit without touching page 999_999!
+    let ok_res = snap
+        .range_scan(EavtKey::one(10, 1), EavtKey::one(99, 1))
+        .unwrap();
+    let ok_e: Vec<u64> = ok_res.iter().map(|(k, _)| k.e).collect();
+    assert_eq!(ok_e, vec![10, 20]);
+
+    // end_key = 100 (== parent.keys[1]): MUST attempt to descend into child 1 and surface CorruptedData.
+    let err_res = snap.range_scan(EavtKey::one(10, 1), EavtKey::one(100, 1));
+    assert!(matches!(err_res, Err(MesoError::CorruptedData(_))));
+}
+
+#[test]
+fn test_cow_range_scan_across_all_tombstone_ghost_leaves_and_max_key() {
+    let dir = CowAdvTestDir::new("ghost_tombstone_leaves");
+    let mut tree = CowBTree::<EavtKey>::open(dir.path("eavt.idx")).unwrap();
+
+    let total = (NODE_CELLS * 5) as u64;
+    for e in 1..=total {
+        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+            .unwrap();
+    }
+    tree.flush().unwrap();
+
+    let mut leaves = Vec::new();
+    adv_collect_leaf_bounds(&tree, tree.root_page_id, &mut leaves);
+    assert!(leaves.len() >= 5);
+
+    // Keep only a subset of Leaf 0 and one single key in Leaf 3; tombstone ALL keys in Leaves 1, 2, and the tail leaves!
+    let survivor_mid = leaves[3].0.e + 2;
+    let leaf0_max_e = leaves[0].1.e;
+    let mut expected_live = Vec::new();
+
+    for e in 1..=total {
+        if e <= leaf0_max_e / 2 || e == survivor_mid {
+            expected_live.push(e);
+        } else {
+            tree.delete_key(EavtKey::one(e, 1)).unwrap();
+        }
+    }
+    tree.flush().unwrap();
+
+    let snap = tree.snapshot();
+    let scanned = snap
+        .range_scan(EavtKey::one(0, 0), EavtKey::one(u64::MAX, u32::MAX))
+        .unwrap();
+    let scanned_e: Vec<u64> = scanned.iter().map(|(k, _)| k.e).collect();
+    assert_eq!(scanned_e, expected_live);
+
+    // max_key() must backtrack out of the 100%-tombstoned rightmost leaf(s) to find survivor_mid.
+    assert_eq!(snap.max_key().unwrap(), Some(EavtKey::one(survivor_mid, 1)));
+
+    // Scan starting and ending directly on tombstoned leaf-separator keys
+    let dead_sep_start = leaves[1].0;
+    let dead_sep_end = leaves[4].0;
+    let sub = snap.range_scan(dead_sep_start, dead_sep_end).unwrap();
+    let sub_e: Vec<u64> = sub.iter().map(|(k, _)| k.e).collect();
+    assert_eq!(sub_e, vec![survivor_mid]);
+
+    // Tombstone the remaining live keys -> empty scan and max_key() == None
+    for e in expected_live {
+        tree.delete_key(EavtKey::one(e, 1)).unwrap();
+    }
+    tree.flush().unwrap();
+
+    let all_dead_snap = tree.snapshot();
+    assert!(
+        all_dead_snap
+            .range_scan(EavtKey::one(0, 0), EavtKey::one(u64::MAX, u32::MAX))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(all_dead_snap.max_key().unwrap(), None);
+}
+
+#[test]
+fn test_cow_mvcc_snapshot_isolation_and_deferred_page_reclamation() {
+    let dir = CowAdvTestDir::new("mvcc_reclamation");
+    let mut tree = CowBTree::<EavtKey>::open(dir.path("eavt.idx")).unwrap();
+
+    // Generation 1: 1..=1000 -> v = e
+    for e in 1..=1_000u64 {
+        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+            .unwrap();
+    }
+    tree.flush().unwrap();
+    let snap1 = tree.snapshot();
+
+    // Generation 2: overwrite evens (v = e * 10), delete multiples of 5, insert 1001..=2000
+    for e in 1..=1_000u64 {
+        if e % 5 == 0 {
+            tree.delete_key(EavtKey::one(e, 1)).unwrap();
+        } else if e % 2 == 0 {
+            tree.put_value(EavtKey::one(e, 1), &Value::Int64((e * 10) as i64))
+                .unwrap();
+        }
+    }
+    for e in 1_001..=2_000u64 {
+        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+            .unwrap();
+    }
+    tree.flush().unwrap();
+    let snap2 = tree.snapshot();
+
+    // Generation 3: delete 1..=500, insert 2001..=3000
+    for e in 1..=500u64 {
+        tree.delete_key(EavtKey::one(e, 1)).unwrap();
+    }
+    for e in 2_001..=3_000u64 {
+        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+            .unwrap();
+    }
+    tree.flush().unwrap();
+    let snap3 = tree.snapshot();
+
+    // Verify snap1 still observes exact Generation 1 state
+    let s1 = snap1
+        .range_scan(EavtKey::one(0, 0), EavtKey::one(u64::MAX, u32::MAX))
+        .unwrap();
+    assert_eq!(s1.len(), 1_000);
+    assert_eq!(
+        snap1.decode_value(&s1[1].1).unwrap(),
+        Value::Int64(2) // e = 2 was NOT multiplied by 10 in snap1
+    );
+    assert_eq!(snap1.decode_value(&s1[4].1).unwrap(), Value::Int64(5));
+
+    // Verify snap2 still observes exact Generation 2 state (800 from 1..=1000 + 1000 from 1001..=2000)
+    let s2 = snap2
+        .range_scan(EavtKey::one(0, 0), EavtKey::one(u64::MAX, u32::MAX))
+        .unwrap();
+    assert_eq!(s2.len(), 1_800);
+    assert_eq!(snap2.decode_value(&s2[1].1).unwrap(), Value::Int64(20));
+
+    // Drop snap1 and snap2 so their pinned mmap generations drop to strong_count == 1 and reclaim!
+    drop(snap1);
+    drop(snap2);
+
+    // Generation 4: trigger page reuse from reclaimed generations while snap3 remains pinned
+    for e in 3_001..=4_500u64 {
+        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+            .unwrap();
+    }
+    tree.flush().unwrap();
+    let snap4 = tree.snapshot();
+
+    // snap3 (400 from 501..=1000 + 2000 from 1001..=3000 = 2400) must remain 100% uncorrupted
+    let s3 = snap3
+        .range_scan(EavtKey::one(0, 0), EavtKey::one(u64::MAX, u32::MAX))
+        .unwrap();
+    assert_eq!(s3.len(), 2_400);
+    assert_eq!(s3.first().unwrap().0, EavtKey::one(501, 1));
+    assert_eq!(s3.last().unwrap().0, EavtKey::one(3_000, 1));
+
+    let s4 = snap4
+        .range_scan(EavtKey::one(0, 0), EavtKey::one(u64::MAX, u32::MAX))
+        .unwrap();
+    assert_eq!(s4.len(), 3_900);
+    assert!(s4.windows(2).all(|w| w[0].0 < w[1].0));
+}
+
+#[test]
+fn test_cow_range_scan_corruption_cycles_and_malformed_internal_nodes() {
+    // Case A: Self-referential internal root cycle (initial descent MAX_TREE_DEPTH guard)
+    {
+        let dir = CowAdvTestDir::new("corrupt_root_cycle");
+        let mut tree = CowBTree::<EavtKey>::open(dir.path("eavt.idx")).unwrap();
+        let root_id = tree.root_page_id;
+
+        let mut cyclic_root = NodePage::<EavtKey>::zeroed();
+        cyclic_root.header.page_type = PAGE_TYPE_NODE;
+        cyclic_root.header.is_leaf = 0;
+        cyclic_root.header.num_cells = 1;
+        cyclic_root.keys[0] = EavtKey::one(1, 1);
+        cyclic_root.values[0] = CellValue::child_ptr(root_id);
+
+        tree.dirty_nodes.insert(root_id, cyclic_root);
+        tree.flush().unwrap();
+        let snap = tree.snapshot();
+
+        assert!(matches!(
+            snap.range_scan(EavtKey::one(0, 1), EavtKey::one(100, 1)),
+            Err(MesoError::CorruptedData(_))
+        ));
+        assert!(matches!(
+            snap.get_kv(EavtKey::one(1, 1)),
+            Err(MesoError::CorruptedData(_))
+        ));
+    }
+
+    // Case B: Secondary descent cycle triggered during parent-stack advance
+    {
+        let dir = CowAdvTestDir::new("corrupt_secondary_cycle");
+        let mut tree = CowBTree::<EavtKey>::open(dir.path("eavt.idx")).unwrap();
+
+        let leaf0_id = tree.allocate_page();
+        let cycle_id = tree.allocate_page();
+        let root_id = tree.allocate_page();
+
+        let mut leaf0 = NodePage::<EavtKey>::zeroed();
+        leaf0.header.page_type = PAGE_TYPE_NODE;
+        leaf0.header.is_leaf = 1;
+        leaf0.header.num_cells = 1;
+        leaf0.keys[0] = EavtKey::one(10, 1);
+        leaf0.values[0] = tree.encode_value(&Value::Int64(10)).unwrap();
+
+        let mut cycle_node = NodePage::<EavtKey>::zeroed();
+        cycle_node.header.page_type = PAGE_TYPE_NODE;
+        cycle_node.header.is_leaf = 0;
+        cycle_node.header.num_cells = 1;
+        cycle_node.keys[0] = EavtKey::one(50, 1);
+        cycle_node.values[0] = CellValue::child_ptr(cycle_id);
+
+        let mut root = NodePage::<EavtKey>::zeroed();
+        root.header.page_type = PAGE_TYPE_NODE;
+        root.header.is_leaf = 0;
+        root.header.num_cells = 2;
+        root.keys[0] = EavtKey::one(10, 1);
+        root.values[0] = CellValue::child_ptr(leaf0_id);
+        root.keys[1] = EavtKey::one(50, 1);
+        root.values[1] = CellValue::child_ptr(cycle_id);
+
+        tree.dirty_nodes.insert(leaf0_id, leaf0);
+        tree.dirty_nodes.insert(cycle_id, cycle_node);
+        tree.dirty_nodes.insert(root_id, root);
+        tree.root_page_id = root_id;
+        tree.flush().unwrap();
+
+        let snap = tree.snapshot();
+        assert!(matches!(
+            snap.range_scan(EavtKey::one(10, 1), EavtKey::one(100, 1)),
+            Err(MesoError::CorruptedData(_))
+        ));
+    }
+
+    // Case C: Empty internal node (num_cells == 0) encountered on secondary subtree descent
+    // and malformed non-child-ptr cell in internal node
+    {
+        let dir = CowAdvTestDir::new("corrupt_empty_internal");
+        let mut tree = CowBTree::<EavtKey>::open(dir.path("eavt.idx")).unwrap();
+
+        let leaf0_id = tree.allocate_page();
+        let empty_internal_id = tree.allocate_page();
+        let root_id = tree.allocate_page();
+
+        let mut leaf0 = NodePage::<EavtKey>::zeroed();
+        leaf0.header.page_type = PAGE_TYPE_NODE;
+        leaf0.header.is_leaf = 1;
+        leaf0.header.num_cells = 1;
+        leaf0.keys[0] = EavtKey::one(10, 1);
+        leaf0.values[0] = tree.encode_value(&Value::Int64(10)).unwrap();
+
+        let mut empty_internal = NodePage::<EavtKey>::zeroed();
+        empty_internal.header.page_type = PAGE_TYPE_NODE;
+        empty_internal.header.is_leaf = 0;
+        empty_internal.header.num_cells = 0;
+
+        let mut root = NodePage::<EavtKey>::zeroed();
+        root.header.page_type = PAGE_TYPE_NODE;
+        root.header.is_leaf = 0;
+        root.header.num_cells = 2;
+        root.keys[0] = EavtKey::one(10, 1);
+        root.values[0] = CellValue::child_ptr(leaf0_id);
+        root.keys[1] = EavtKey::one(50, 1);
+        root.values[1] = CellValue::child_ptr(empty_internal_id);
+
+        tree.dirty_nodes.insert(leaf0_id, leaf0);
+        tree.dirty_nodes.insert(empty_internal_id, empty_internal);
+        tree.dirty_nodes.insert(root_id, root);
+        tree.root_page_id = root_id;
+        tree.flush().unwrap();
+
+        let snap = tree.snapshot();
+        assert!(matches!(
+            snap.range_scan(EavtKey::one(10, 1), EavtKey::one(100, 1)),
+            Err(MesoError::CorruptedData(_))
+        ));
+
+        // Corrupt root.values[0] with a non-child-pointer CellValue::unit()
+        let mut bad_cell_root = root;
+        bad_cell_root.values[0] = CellValue::unit();
+        let bad_root_id = tree.allocate_page();
+        tree.dirty_nodes.insert(bad_root_id, bad_cell_root);
+        tree.root_page_id = bad_root_id;
+        tree.flush().unwrap();
+
+        let bad_snap = tree.snapshot();
+        assert!(matches!(
+            bad_snap.range_scan(EavtKey::one(10, 1), EavtKey::one(20, 1)),
+            Err(MesoError::CorruptedData(_))
+        ));
+    }
+}
+
+#[test]
+fn test_cow_zero_right_sibling_invariant_under_pseudo_random_churn() {
+    let dir = CowAdvTestDir::new("lcg_fuzz_churn");
+    let mut tree = CowBTree::<EavtKey>::open(dir.path("eavt.idx")).unwrap();
+    let mut reference = std::collections::BTreeMap::<u64, i64>::new();
+
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_rand = || -> u64 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state
+    };
+
+    for batch in 0..6 {
+        for step in 0..800 {
+            let e = (next_rand() % 2_500) + 1;
+            let op = (next_rand() + batch + step) % 5;
+            if op == 0 {
+                tree.delete_key(EavtKey::one(e, 1)).unwrap();
+                reference.remove(&e);
+            } else {
+                let val = (next_rand() % 1_000_000) as i64;
+                tree.put_value(EavtKey::one(e, 1), &Value::Int64(val))
+                    .unwrap();
+                reference.insert(e, val);
+            }
+        }
+        tree.flush().unwrap();
+        adv_assert_all_right_siblings_zero(&tree, tree.root_page_id);
+    }
+
+    let snap = tree.snapshot();
+
+    // Full scan parity
+    let full = snap
+        .range_scan(EavtKey::one(0, 0), EavtKey::one(u64::MAX, u32::MAX))
+        .unwrap();
+    assert_eq!(full.len(), reference.len());
+    for ((k, cell), (&ref_e, &ref_v)) in full.iter().zip(reference.iter()) {
+        assert_eq!(*k, EavtKey::one(ref_e, 1));
+        assert_eq!(snap.decode_value(cell).unwrap(), Value::Int64(ref_v));
+    }
+
+    // 25 pseudo-random sub-range queries
+    for _ in 0..25 {
+        let a = (next_rand() % 2_700) + 1;
+        let b = (next_rand() % 2_700) + 1;
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+
+        let got = snap
+            .range_scan(EavtKey::one(lo, 1), EavtKey::one(hi, 1))
+            .unwrap();
+        let expected: Vec<(u64, i64)> = reference.range(lo..=hi).map(|(&k, &v)| (k, v)).collect();
+
+        assert_eq!(got.len(), expected.len());
+        for ((k, cell), (exp_e, exp_v)) in got.iter().zip(expected.iter()) {
+            assert_eq!(*k, EavtKey::one(*exp_e, 1));
+            assert_eq!(snap.decode_value(cell).unwrap(), Value::Int64(*exp_v));
+        }
+    }
+}
+
+#[test]
+fn test_cow_range_scan_multi_page_overflow_values_reopen_and_compaction() {
+    let dir = CowAdvTestDir::new("overflow_reopen_compact");
+    let idx_path = dir.path("eavt.idx");
+
+    let make_blob = |seed: u64, len: usize| -> String {
+        let ch = char::from(b'a' + ((seed % 26) as u8));
+        let mut s = String::with_capacity(len);
+        s.push_str(&format!("[hdr:{seed:06}]"));
+        while s.len() < len {
+            s.push(ch);
+        }
+        s.truncate(len);
+        s
+    };
+
+    let count = (NODE_CELLS * 3 + 11) as u64;
+    {
+        let mut tree = CowBTree::<EavtKey>::open(&idx_path).unwrap();
+        for e in 1..=count {
+            let payload = if e % 3 == 0 {
+                // 10_000 bytes spans 3 OverflowPages (> 2 * OVERFLOW_DATA_CAP)
+                make_blob(e, 10_000)
+            } else {
+                make_blob(e, 12)
+            };
+            tree.put_value(EavtKey::one(e, 1), &Value::String(payload))
+                .unwrap();
+        }
+        tree.flush().unwrap();
+
+        // Overwrite every 6th key with a new multi-page overflow string & delete multiples of 5
+        for e in 1..=count {
+            if e % 5 == 0 {
+                tree.delete_key(EavtKey::one(e, 1)).unwrap();
+            } else if e % 6 == 0 {
+                tree.put_value(
+                    EavtKey::one(e, 1),
+                    &Value::String(make_blob(e + 10_000, 11_500)),
+                )
+                .unwrap();
+            }
+        }
+        tree.flush().unwrap();
+    }
+
+    // Reopen cold from disk and verify multi-leaf range scan + overflow chain decoding
+    let mut reopened = CowBTree::<EavtKey>::open(&idx_path).unwrap();
+    adv_assert_all_right_siblings_zero(&reopened, reopened.root_page_id);
+    {
+        let snap = reopened.snapshot();
+        let rows = snap
+            .range_scan(EavtKey::one(1, 1), EavtKey::one(count, 1))
+            .unwrap();
+
+        let mut expected_count = 0usize;
+        for e in 1..=count {
+            if e % 5 != 0 {
+                expected_count += 1;
+            }
+        }
+        assert_eq!(rows.len(), expected_count);
+
+        for (k, cell) in &rows {
+            let e = k.e;
+            assert_ne!(e % 5, 0);
+            let expected_str = if e % 6 == 0 {
+                make_blob(e + 10_000, 11_500)
+            } else if e % 3 == 0 {
+                make_blob(e, 10_000)
+            } else {
+                make_blob(e, 12)
+            };
+            assert_eq!(
+                snap.decode_value(cell).unwrap(),
+                Value::String(expected_str)
+            );
+        }
+    }
+
+    // Compact keeping only even keys (exercises compact_file_filtered -> BTreeSnapshot::range_scan)
+    let min_k = EavtKey {
+        e: 0,
+        a: 0,
+        _pad: 0,
+        v_hi: 0,
+        v_lo: 0,
+    };
+    let max_k = EavtKey {
+        e: u64::MAX,
+        a: u32::MAX,
+        _pad: 0,
+        v_hi: u64::MAX,
+        v_lo: u64::MAX,
+    };
+    reopened
+        .compact_file_filtered(&idx_path, min_k, max_k, |k, _| k.e % 2 == 0)
+        .unwrap();
+    adv_assert_all_right_siblings_zero(&reopened, reopened.root_page_id);
+
+    let post_snap = reopened.snapshot();
+    let post_rows = post_snap.range_scan(min_k, max_k).unwrap();
+    for (k, _) in &post_rows {
+        assert_eq!(k.e % 2, 0);
+        assert_ne!(k.e % 5, 0);
+    }
+}
+
+#[test]
+fn test_cow_range_scan_exact_separator_off_by_one_matrix() {
+    let dir = CowAdvTestDir::new("separator_matrix");
+    let mut tree = CowBTree::<EavtKey>::open(dir.path("eavt.idx")).unwrap();
+
+    let count = (NODE_CELLS * 4 + 10) as u64;
+    for i in 1..=count {
+        let e = i * 10;
+        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+            .unwrap();
+    }
+    tree.flush().unwrap();
+
+    let mut leaves = Vec::new();
+    adv_collect_leaf_bounds(&tree, tree.root_page_id, &mut leaves);
+    assert!(leaves.len() >= 4);
+
+    let snap = tree.snapshot();
+
+    for pair in leaves.windows(2) {
+        let left_max = pair[0].1.e;
+        let right_min = pair[1].0.e;
+        assert_eq!(left_max + 10, right_min);
+
+        // 1. [left_max, left_max] -> [left_max]
+        let r1 = snap
+            .range_scan(EavtKey::one(left_max, 1), EavtKey::one(left_max, 1))
+            .unwrap();
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].0.e, left_max);
+
+        // 2. [right_min, right_min] -> [right_min]
+        let r2 = snap
+            .range_scan(EavtKey::one(right_min, 1), EavtKey::one(right_min, 1))
+            .unwrap();
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].0.e, right_min);
+
+        // 3. [left_max, right_min] -> [left_max, right_min]
+        let r3 = snap
+            .range_scan(EavtKey::one(left_max, 1), EavtKey::one(right_min, 1))
+            .unwrap();
+        let r3_e: Vec<u64> = r3.iter().map(|(k, _)| k.e).collect();
+        assert_eq!(r3_e, vec![left_max, right_min]);
+
+        // 4. [left_max + 1, right_min - 1] -> []
+        let r4 = snap
+            .range_scan(
+                EavtKey::one(left_max + 1, 1),
+                EavtKey::one(right_min - 1, 1),
+            )
+            .unwrap();
+        assert!(r4.is_empty());
+
+        // 5. [left_max + 1, right_min] -> [right_min]
+        let r5 = snap
+            .range_scan(EavtKey::one(left_max + 1, 1), EavtKey::one(right_min, 1))
+            .unwrap();
+        assert_eq!(r5.len(), 1);
+        assert_eq!(r5[0].0.e, right_min);
+
+        // 6. [left_max, right_min - 1] -> [left_max]
+        let r6 = snap
+            .range_scan(EavtKey::one(left_max, 1), EavtKey::one(right_min - 1, 1))
+            .unwrap();
+        assert_eq!(r6.len(), 1);
+        assert_eq!(r6[0].0.e, left_max);
+    }
+}
+
+#[test]
+fn test_cow_eavt_cardinality_many_spanning_multiple_leaves() {
+    let dir = CowAdvTestDir::new("eavt_many_multi_leaf");
+    let mut idx = EavtIndex::open(dir.path("eavt.idx")).unwrap();
+
+    // Flank entity 42 with entities 41 and 43
+    idx.put_many(41, 7, &Value::Int64(-1)).unwrap();
+    idx.put_many(43, 7, &Value::Int64(999_999)).unwrap();
+
+    let total_tags = (NODE_CELLS * 3 + 9) as i64;
+    for v in 0..total_tags {
+        idx.put_many(42, 7, &Value::Int64(v)).unwrap();
+        if v % 70 == 0 {
+            idx.flush().unwrap();
+        }
+    }
+    idx.flush().unwrap();
+
+    // Retract every 4th value from entity 42 across leaves and flush
+    let mut expected_count = 0usize;
+    for v in 0..total_tags {
+        if v % 4 == 0 {
+            idx.delete_many(42, 7, &Value::Int64(v)).unwrap();
+        } else {
+            expected_count += 1;
+        }
+    }
+    idx.flush().unwrap();
+
+    let snap = idx.snapshot();
+    let mut vals = snap.get_many(42, 7).unwrap();
+    assert_eq!(vals.len(), expected_count);
+
+    let mut ints: Vec<i64> = vals
+        .drain(..)
+        .map(|v| match v {
+            Value::Int64(n) => n,
+            other => panic!("unexpected value {other:?}"),
+        })
+        .collect();
+    ints.sort_unstable();
+    let expected_ints: Vec<i64> = (0..total_tags).filter(|v| v % 4 != 0).collect();
+    assert_eq!(ints, expected_ints);
+
+    // Adjacent entities must not leak into entity 42's scan
+    assert_eq!(snap.get_many(41, 7).unwrap(), vec![Value::Int64(-1)]);
+    assert_eq!(snap.get_many(43, 7).unwrap(), vec![Value::Int64(999_999)]);
+    assert_eq!(snap.max_entity_id().unwrap(), Some(43));
+}
+
+#[test]
+fn test_cow_avet_negative_to_positive_sort_and_hash_collisions_across_splits() {
+    let dir = CowAdvTestDir::new("avet_splits");
+    let mut idx = AvetIndex::open(dir.path("avet.idx")).unwrap();
+
+    // 1. Signed range values (-150..=150) across flushes
+    for n in -150..=150i64 {
+        let e = (n + 1_000) as u64;
+        idx.put(3, &Value::Int64(n), e, true).unwrap();
+    }
+    idx.flush().unwrap();
+
+    // 2. Duplicate value shared by (NODE_CELLS * 2 + 20) entities, spanning multiple leaves
+    let shared_val = Value::String("duplicate-indexed-value".to_string());
+    let dup_count = (NODE_CELLS * 2 + 20) as u64;
+    for offset in 1..=dup_count {
+        idx.put(9, &shared_val, 10_000 + offset, true).unwrap();
+    }
+    idx.flush().unwrap();
+
+    // Retract 10 duplicate entities in a subsequent COW generation
+    for offset in 1..=10u64 {
+        idx.put(9, &shared_val, 10_000 + offset, false).unwrap();
+    }
+    idx.flush().unwrap();
+
+    let snap = idx.snapshot();
+
+    // Signed sub-range [-25..=25] -> 51 entities in strict value order
+    let min_sort = encode_value_sort_key(&Value::Int64(-25));
+    let max_sort = encode_value_sort_key(&Value::Int64(25));
+    let ranged = snap.range_scan_values(3, min_sort, max_sort).unwrap();
+    let ranged_vals: Vec<i64> = ranged
+        .into_iter()
+        .map(|(_, v)| match v {
+            Value::Int64(n) => n,
+            other => panic!("unexpected value {other:?}"),
+        })
+        .collect();
+    let expected_ranged: Vec<i64> = (-25..=25).collect();
+    assert_eq!(ranged_vals, expected_ranged);
+
+    // Exact lookup across multi-leaf duplicate bucket
+    let exact_entities = snap.get_exact(9, &shared_val).unwrap();
+    let expected_entities: Vec<u64> = (11..=dup_count).map(|o| 10_000 + o).collect();
+    assert_eq!(exact_entities, expected_entities);
+}
+
+#[test]
+fn test_cow_vaet_unit_cells_reverse_refs_and_entity_eviction() {
+    let dir = CowAdvTestDir::new("vaet_splits_evict");
+    let vaet_path = dir.path("vaet.idx");
+    let mut idx = VaetIndex::open(&vaet_path).unwrap();
+
+    let ref_count = (NODE_CELLS * 3 + 7) as u64;
+    for src in 1..=ref_count {
+        let attr = if src % 2 == 0 { 10 } else { 20 };
+        idx.put(500, attr, src, true).unwrap();
+    }
+    // Also add an edge where entity 500 is the source pointing to target 600
+    idx.put(600, 10, 500, true).unwrap();
+    idx.put(600, 10, 777, true).unwrap();
+    idx.flush().unwrap();
+
+    // Retract multiples of 3 pointing to 500
+    for src in (3..=ref_count).step_by(3) {
+        let attr = if src % 2 == 0 { 10 } else { 20 };
+        idx.put(500, attr, src, false).unwrap();
+    }
+    idx.flush().unwrap();
+
+    let snap = idx.snapshot();
+    let attr10_sources = snap.get_reverse_refs(500, 10).unwrap();
+    let expected_attr10: Vec<u64> = (1..=ref_count)
+        .filter(|s| s % 2 == 0 && s % 3 != 0)
+        .collect();
+    assert_eq!(attr10_sources, expected_attr10);
+
+    let all_500 = snap.get_all_reverse_refs(500).unwrap();
+    let expected_total = (1..=ref_count).filter(|s| s % 3 != 0).count();
+    assert_eq!(all_500.len(), expected_total);
+
+    // Evict entity 500 (removes both target_e == 500 and source_e == 500 via range_scan compaction)
+    idx.evict_entity(&vaet_path, 500).unwrap();
+    adv_assert_all_right_siblings_zero(&idx.core, idx.core.root_page_id);
+
+    let post_snap = idx.snapshot();
+    assert!(post_snap.get_all_reverse_refs(500).unwrap().is_empty());
+    assert_eq!(post_snap.get_reverse_refs(600, 10).unwrap(), vec![777]);
 }

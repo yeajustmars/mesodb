@@ -867,18 +867,15 @@ impl<K: BTreeKey> CowBTree<K> {
                 let split_idx = NODE_CELLS / 2;
                 let left_count = split_idx;
                 let right_count = (NODE_CELLS + 1) - split_idx;
-                let right_sibling_of_left = new_node.header.right_sibling;
 
                 let mut right_node = NodePage::<K>::zeroed();
                 right_node.header.page_type = PAGE_TYPE_NODE;
                 right_node.header.is_leaf = 1;
                 right_node.header.num_cells = right_count as u16;
-                right_node.header.right_sibling = right_sibling_of_left;
                 right_node.keys[..right_count].copy_from_slice(&temp_keys[left_count..]);
                 right_node.values[..right_count].copy_from_slice(&temp_vals[left_count..]);
 
                 new_node.header.num_cells = left_count as u16;
-                new_node.header.right_sibling = right_page_id;
                 new_node.keys[..left_count].copy_from_slice(&temp_keys[..left_count]);
                 new_node.values[..left_count].copy_from_slice(&temp_vals[..left_count]);
                 for i in left_count..NODE_CELLS {
@@ -1140,18 +1137,19 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
         }
     }
 
-    pub fn range_scan(&self, start: K, end: K) -> Result<Vec<(K, CellValue)>, MesoError> {
-        if start > end {
+    pub fn range_scan(&self, start_key: K, end_key: K) -> Result<Vec<(K, CellValue)>, MesoError> {
+        if start_key > end_key {
             return Ok(Vec::new());
         }
 
+        let mut stack = [(0u32, 0usize); MAX_TREE_DEPTH];
+        let mut stack_len = 0usize;
         let mut current_page_id = self.root_page_id;
         let mut depth = 0usize;
 
-        // 1. Descend to the leaf page that could hold `start`
+        // 1. Descend to the first candidate leaf while recording parent cursor frames
         loop {
-            depth += 1;
-            if depth > MAX_TREE_DEPTH {
+            if depth >= MAX_TREE_DEPTH {
                 return Err(MesoError::CorruptedData(format!(
                     "BTreeSnapshot::range_scan descent exceeded MAX_TREE_DEPTH ({})",
                     MAX_TREE_DEPTH
@@ -1166,55 +1164,95 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
 
             if node.header.is_leaf == 1 {
                 break;
-            } else {
-                let mut child_idx = node.keys[..num_cells].partition_point(|k| *k <= start);
-                if child_idx > 0 {
-                    child_idx = child_idx.saturating_sub(1);
-                }
-                current_page_id = node.values[child_idx].child_page_id()?;
             }
+
+            let mut child_idx = 0usize;
+            while child_idx < num_cells && start_key >= node.keys[child_idx] {
+                child_idx += 1;
+            }
+            child_idx = child_idx.saturating_sub(1);
+
+            stack[stack_len] = (current_page_id, child_idx);
+            stack_len += 1;
+            current_page_id = node.values[child_idx].child_page_id()?;
+            depth += 1;
         }
 
-        // 2. Walk leaf right_sibling pointers horizontally with cycle guard
+        // 2. Scan leaves and advance across subtrees via the zero-allocation parent stack
         let mut results = Vec::new();
-        let max_hops = self.pager.num_pages as usize;
-        let mut hops = 0usize;
-        let mut visited_leaves = HashSet::new();
+        let mut is_first_leaf = true;
 
-        loop {
-            hops += 1;
-            if hops > max_hops || !visited_leaves.insert(current_page_id) {
-                return Err(MesoError::CorruptedData(
-                    "Cycle detected in leaf right_sibling chain during range_scan".into(),
-                ));
-            }
-
+        'leaf_scan: loop {
             let node = self.pager.get_node::<K>(current_page_id)?;
             if node.header.is_leaf != 1 {
                 return Err(MesoError::CorruptedData(format!(
-                    "Non-leaf page {} encountered in leaf sibling chain",
+                    "Non-leaf page {} encountered during range_scan leaf traversal",
                     current_page_id
                 )));
             }
             let num_cells = usize::from(node.header.num_cells);
 
-            for i in 0..num_cells {
+            let start_idx = if is_first_leaf {
+                is_first_leaf = false;
+                node.keys[..num_cells].partition_point(|k| *k < start_key)
+            } else {
+                0
+            };
+
+            for i in start_idx..num_cells {
                 let key = node.keys[i];
-                if key > end {
+                if key > end_key {
                     return Ok(results);
                 }
-                if key >= start {
-                    let cell = node.values[i];
-                    if cell.type_tag != TAG_TOMBSTONE {
-                        results.push((key, cell));
-                    }
+                if node.values[i].type_tag != TAG_TOMBSTONE {
+                    results.push((key, node.values[i]));
                 }
             }
 
-            if node.header.right_sibling == 0 {
-                break;
+            while stack_len > 0 {
+                stack_len -= 1;
+                let (parent_id, child_idx) = stack[stack_len];
+                let parent = self.pager.get_node::<K>(parent_id)?;
+                let p_cells = usize::from(parent.header.num_cells);
+                let next_idx = child_idx + 1;
+
+                if next_idx < p_cells {
+                    if parent.keys[next_idx] > end_key {
+                        return Ok(results);
+                    }
+
+                    stack[stack_len] = (parent_id, next_idx);
+                    stack_len += 1;
+                    current_page_id = parent.values[next_idx].child_page_id()?;
+
+                    loop {
+                        if stack_len >= MAX_TREE_DEPTH {
+                            return Err(MesoError::CorruptedData(format!(
+                                "BTreeSnapshot::range_scan descent exceeded MAX_TREE_DEPTH ({})",
+                                MAX_TREE_DEPTH
+                            )));
+                        }
+                        let sub_node = self.pager.get_node::<K>(current_page_id)?;
+                        if sub_node.header.is_leaf == 1 {
+                            break;
+                        }
+                        let sub_cells = usize::from(sub_node.header.num_cells);
+                        if sub_cells == 0 {
+                            return Err(MesoError::CorruptedData(format!(
+                                "Empty internal node {} encountered during range_scan",
+                                current_page_id
+                            )));
+                        }
+                        stack[stack_len] = (current_page_id, 0);
+                        stack_len += 1;
+                        current_page_id = sub_node.values[0].child_page_id()?;
+                    }
+
+                    continue 'leaf_scan;
+                }
             }
-            current_page_id = node.header.right_sibling;
+
+            break;
         }
 
         Ok(results)
@@ -1834,10 +1872,6 @@ impl VaetSnapshot {
         Ok(kvs.into_iter().map(|(k, _)| (k.a, k.source_e)).collect())
     }
 }
-
-// ==============================================================================
-// Phase 2A Type Aliases (Keeps `db.rs` & `transactor.rs` compiling until Phase 2B)
-// ==============================================================================
 
 pub type NowIndex = EavtIndex;
 pub type NowIndexSnapshot = EavtSnapshot;

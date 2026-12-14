@@ -1,5 +1,7 @@
 // mesodb-bench/benches/query.rs
 
+use mesodb_bench as _; // Use compiler/allocator settings from ../src/lib.rs.
+
 use criterion::{Criterion, criterion_group, criterion_main};
 use tempfile::TempDir;
 

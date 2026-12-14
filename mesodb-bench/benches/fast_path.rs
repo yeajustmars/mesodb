@@ -1,5 +1,7 @@
 // mesodb-bench/benches/fast_path.rs
 
+use mesodb_bench as _; // Use compiler/allocator settings from ../src/lib.rs.
+
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 use std::sync::Arc;
@@ -79,7 +81,11 @@ fn bench_fast_path(c: &mut Criterion) {
 
     // 1. Tier 1 Fast-Path Single Entity Pull (O(1) Lock-Free B-Tree Read)
     group.bench_function("Tier 1/Fast-Path Single Entity Pull", |b| {
-        let query = r#"[:find (pull ?e [:user/name :user/age]) :where [500 :user/name _]]"#;
+        let query = r#"
+            [:find (pull ?e [:user/name :user/age])
+             :where [(ground 500) ?e]
+                    [?e :user/name _]]
+            "#;
         b.to_async(&rt).iter(|| async {
             let res = db.query_json(black_box(query)).await.unwrap();
             black_box(res);

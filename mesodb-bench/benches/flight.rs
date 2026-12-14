@@ -1,3 +1,7 @@
+// mesodb-bench/benches/flight.rs
+
+use mesodb_bench as _; // Use compiler/allocator settings from ../src/lib.rs.
+
 use arrow_flight::FlightDescriptor;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::flight_service_server::FlightServiceServer;

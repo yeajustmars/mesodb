@@ -1,5 +1,7 @@
 // mesodb-bench/benches/compiler.rs
 
+use mesodb_bench as _; // Use compiler/allocator settings from ../src/lib.rs.
+
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use mesodb_core::edn::parse_transaction;
 use std::hint::black_box;
