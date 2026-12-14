@@ -695,6 +695,9 @@ impl<K: BTreeKey> CowBTree<K> {
             Value::String(s) => self.encode_var_bytes(TAG_STRING, s.as_bytes()),
             Value::Keyword(k) => self.encode_var_bytes(TAG_KEYWORD, k.as_bytes()),
             Value::Bytes(b) => self.encode_var_bytes(TAG_BYTES, b),
+            Value::List(_) => Err(MesoError::Serialization(
+                "List values cannot be stored in B+Tree index".into(),
+            )),
         }
     }
 

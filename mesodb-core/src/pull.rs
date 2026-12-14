@@ -402,6 +402,16 @@ impl<'a> PullEngine<'a> {
                 Self::write_hex_bytes(b, out);
                 out.push('"');
             }
+            Value::List(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    Self::write_json_scalar(item, out);
+                }
+                out.push(']');
+            }
         }
     }
 
@@ -482,6 +492,16 @@ impl<'a> PullEngine<'a> {
                 out.push_str("#bytes \"");
                 Self::write_hex_bytes(b, out);
                 out.push('"');
+            }
+            Value::List(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    Self::write_edn_scalar(item, out);
+                }
+                out.push(']');
             }
         }
     }

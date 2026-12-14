@@ -648,6 +648,99 @@ fn format_edn_cell(out: &mut String, column: &dyn Array, row: usize, is_pull: bo
 }
 
 /// Formats directly into standard Rust types for embedded applications.
+fn arrow_cell_to_value(column: &dyn Array, row: usize) -> Option<Value> {
+    if column.is_null(row) {
+        return None;
+    }
+
+    match column.data_type() {
+        DataType::Boolean => column
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .map(|a| Value::Boolean(a.value(row))),
+        DataType::Int64 => column
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .map(|a| Value::Int64(a.value(row))),
+        DataType::UInt64 => column
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .map(|a| Value::Ref(a.value(row))),
+        DataType::Float64 => column
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .map(|a| Value::Float64(a.value(row))),
+        DataType::Utf8 => column
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .map(|a| Value::String(a.value(row).to_string())),
+        DataType::Utf8View => column
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .map(|a| Value::String(a.value(row).to_string())),
+        DataType::LargeUtf8 => column
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .map(|a| Value::String(a.value(row).to_string())),
+        DataType::Timestamp(_, _) => column
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .map(|a| Value::Timestamp(a.value(row))),
+        DataType::FixedSizeBinary(16) => {
+            let arr = column.as_any().downcast_ref::<FixedSizeBinaryArray>()?;
+            let bytes: [u8; 16] = arr.value(row).try_into().ok()?;
+            Some(Value::Uuid(bytes))
+        }
+        DataType::FixedSizeBinary(17) => {
+            let arr = column.as_any().downcast_ref::<FixedSizeBinaryArray>()?;
+            let (mantissa, scale) = decode_decimal_bytes(arr.value(row)).ok()?;
+            Some(Value::Decimal { mantissa, scale })
+        }
+        DataType::Binary => column
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .map(|a| Value::Bytes(a.value(row).to_vec())),
+        DataType::LargeBinary => column
+            .as_any()
+            .downcast_ref::<LargeBinaryArray>()
+            .map(|a| Value::Bytes(a.value(row).to_vec())),
+        DataType::List(_) => {
+            let arr = column.as_any().downcast_ref::<ListArray>()?;
+            let child = arr.value(row);
+            let mut items = Vec::with_capacity(child.len());
+            for i in 0..child.len() {
+                if let Some(v) = arrow_cell_to_value(child.as_ref(), i) {
+                    items.push(v);
+                }
+            }
+            Some(Value::List(items))
+        }
+        DataType::LargeList(_) => {
+            let arr = column.as_any().downcast_ref::<LargeListArray>()?;
+            let child = arr.value(row);
+            let mut items = Vec::with_capacity(child.len());
+            for i in 0..child.len() {
+                if let Some(v) = arrow_cell_to_value(child.as_ref(), i) {
+                    items.push(v);
+                }
+            }
+            Some(Value::List(items))
+        }
+        DataType::Struct(_) => {
+            let arr = column.as_any().downcast_ref::<StructArray>()?;
+            let mut items = Vec::with_capacity(arr.num_columns());
+            for field_col in arr.columns() {
+                if let Some(v) = arrow_cell_to_value(field_col.as_ref(), row) {
+                    items.push(v);
+                }
+            }
+            Some(Value::List(items))
+        }
+        _ => None,
+    }
+}
+
+/// Formats directly into standard Rust types for embedded applications.
 pub fn to_native(batches: &[RecordBatch]) -> Result<Vec<HashMap<String, Value>>> {
     let mut results = Vec::new();
 
@@ -657,97 +750,10 @@ pub fn to_native(batches: &[RecordBatch]) -> Result<Vec<HashMap<String, Value>>>
             let mut map = HashMap::new();
 
             for (col, column) in batch.columns().iter().enumerate() {
-                if column.is_null(row) {
-                    continue;
+                if let Some(val) = arrow_cell_to_value(column.as_ref(), row) {
+                    let key = schema.field(col).name().clone();
+                    map.insert(key, val);
                 }
-
-                let key = schema.field(col).name().clone();
-                let val = match column.data_type() {
-                    DataType::Boolean => {
-                        let Some(arr) = column.as_any().downcast_ref::<BooleanArray>() else {
-                            continue;
-                        };
-                        Value::Boolean(arr.value(row))
-                    }
-                    DataType::Int64 => {
-                        let Some(arr) = column.as_any().downcast_ref::<Int64Array>() else {
-                            continue;
-                        };
-                        Value::Int64(arr.value(row))
-                    }
-                    DataType::UInt64 => {
-                        let Some(arr) = column.as_any().downcast_ref::<UInt64Array>() else {
-                            continue;
-                        };
-                        Value::Ref(arr.value(row))
-                    }
-                    DataType::Float64 => {
-                        let Some(arr) = column.as_any().downcast_ref::<Float64Array>() else {
-                            continue;
-                        };
-                        Value::Float64(arr.value(row))
-                    }
-                    DataType::Utf8 => {
-                        let Some(arr) = column.as_any().downcast_ref::<StringArray>() else {
-                            continue;
-                        };
-                        Value::String(arr.value(row).to_string())
-                    }
-                    DataType::Utf8View => {
-                        let Some(arr) = column.as_any().downcast_ref::<StringViewArray>() else {
-                            continue;
-                        };
-                        Value::String(arr.value(row).to_string())
-                    }
-                    DataType::LargeUtf8 => {
-                        let Some(arr) = column.as_any().downcast_ref::<LargeStringArray>() else {
-                            continue;
-                        };
-                        Value::String(arr.value(row).to_string())
-                    }
-                    DataType::Timestamp(_, _) => {
-                        let Some(arr) = column.as_any().downcast_ref::<TimestampMicrosecondArray>()
-                        else {
-                            continue;
-                        };
-                        Value::Timestamp(arr.value(row))
-                    }
-                    DataType::FixedSizeBinary(16) => {
-                        let Some(arr) = column.as_any().downcast_ref::<FixedSizeBinaryArray>()
-                        else {
-                            continue;
-                        };
-                        let Ok(bytes): std::result::Result<[u8; 16], _> = arr.value(row).try_into()
-                        else {
-                            continue;
-                        };
-                        Value::Uuid(bytes)
-                    }
-                    DataType::FixedSizeBinary(17) => {
-                        let Some(arr) = column.as_any().downcast_ref::<FixedSizeBinaryArray>()
-                        else {
-                            continue;
-                        };
-                        let Ok((mantissa, scale)) = decode_decimal_bytes(arr.value(row)) else {
-                            continue;
-                        };
-                        Value::Decimal { mantissa, scale }
-                    }
-                    DataType::Binary => {
-                        let Some(arr) = column.as_any().downcast_ref::<BinaryArray>() else {
-                            continue;
-                        };
-                        Value::Bytes(arr.value(row).to_vec())
-                    }
-                    DataType::LargeBinary => {
-                        let Some(arr) = column.as_any().downcast_ref::<LargeBinaryArray>() else {
-                            continue;
-                        };
-                        Value::Bytes(arr.value(row).to_vec())
-                    }
-                    _ => continue,
-                };
-                map.insert(key, val);
             }
             results.push(map);
         }

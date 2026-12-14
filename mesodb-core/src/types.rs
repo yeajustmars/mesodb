@@ -134,6 +134,21 @@ fn cmp_decimal(m1: i128, s1: u8, m2: i128, s2: u8) -> Ordering {
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
+#[rkyv(
+    serialize_bounds(
+        __S: rkyv::ser::Writer + rkyv::ser::Allocator,
+        __S::Error: rkyv::rancor::Source,
+    ),
+    deserialize_bounds(
+        __D::Error: rkyv::rancor::Source,
+    ),
+    bytecheck(
+        bounds(
+            __C: rkyv::validation::ArchiveContext,
+            __C::Error: rkyv::rancor::Source,
+        )
+    )
+)]
 pub enum Value {
     Boolean(bool),
     Int64(i64),
@@ -145,6 +160,7 @@ pub enum Value {
     Keyword(String),
     Decimal { mantissa: i128, scale: u8 },
     Bytes(Vec<u8>),
+    List(#[rkyv(omit_bounds)] Vec<Value>),
 }
 
 impl Value {
@@ -165,6 +181,7 @@ impl Value {
             Value::Keyword(_) => 7,
             Value::Decimal { .. } => 8,
             Value::Bytes(_) => 9,
+            Value::List(_) => 10,
         }
     }
 }
@@ -193,6 +210,7 @@ impl PartialEq for Value {
                 },
             ) => normalize_decimal(*m1, *s1) == normalize_decimal(*m2, *s2),
             (Value::Bytes(a), Value::Bytes(b)) => a == b,
+            (Value::List(a), Value::List(b)) => a == b,
             _ => false,
         }
     }
@@ -224,6 +242,7 @@ impl Ord for Value {
                 },
             ) => cmp_decimal(*m1, *s1, *m2, *s2),
             (Value::Bytes(a), Value::Bytes(b)) => a.cmp(b),
+            (Value::List(a), Value::List(b)) => a.cmp(b),
             _ => self.variant_order().cmp(&other.variant_order()),
         }
     }
@@ -253,6 +272,7 @@ impl std::hash::Hash for Value {
                 s.hash(state);
             }
             Value::Bytes(b) => b.hash(state),
+            Value::List(items) => items.hash(state),
         }
     }
 }
@@ -277,6 +297,16 @@ impl fmt::Display for Value {
                     write!(f, "{:02x}", byte)?;
                 }
                 write!(f, ")")
+            }
+            Value::List(items) => {
+                write!(f, "[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", item)?;
+                }
+                write!(f, "]")
             }
         }
     }

@@ -523,5 +523,6 @@ pub fn encode_value_sort_key(v: &Value) -> u64 {
         Value::Uuid(u) => encode_bytes_prefix(u),
         Value::Decimal { mantissa, scale } => encode_decimal_sort_key(*mantissa, *scale),
         Value::Bytes(b) => encode_bytes_prefix(b),
+        Value::List(items) => items.first().map_or(0, encode_value_sort_key),
     }
 }

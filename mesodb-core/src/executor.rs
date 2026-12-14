@@ -4,11 +4,14 @@ use ahash::{AHashMap, AHashSet};
 use arrow::{
     array::{
         Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, FixedSizeBinaryBuilder,
-        Float64Array, Int64Array, StringArray, TimestampMicrosecondArray, UInt64Array,
+        Float64Array, Int64Array, ListArray, StringArray, StructArray, TimestampMicrosecondArray,
+        UInt64Array,
     },
-    datatypes::{DataType, Field, Schema, TimeUnit},
+    buffer::OffsetBuffer,
+    datatypes::{DataType, Field, Fields, Schema, TimeUnit},
     record_batch::RecordBatch,
 };
+use chrono::{DateTime, Datelike, Timelike};
 use std::{cmp::Ordering, sync::Arc, time::Instant};
 
 use crate::{
@@ -304,6 +307,7 @@ pub fn compare_values_pred(lhs: &Value, rhs: &Value) -> Option<Ordering> {
         (Value::Timestamp(a), Value::Timestamp(b)) => Some(a.cmp(b)),
         (Value::Uuid(a), Value::Uuid(b)) => Some(a.cmp(b)),
         (Value::Bytes(a), Value::Bytes(b)) => Some(a.cmp(b)),
+        (Value::List(a), Value::List(b)) => Some(a.cmp(b)),
         _ => None,
     }
 }
@@ -334,6 +338,17 @@ pub fn value_to_plain_string(v: &Value) -> String {
                 s.push(HEX[(byte & 0x0F) as usize] as char);
             }
             s
+        }
+        Value::List(items) => {
+            let mut out = String::from("[");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&value_to_plain_string(item));
+            }
+            out.push(']');
+            out
         }
     }
 }
@@ -638,6 +653,9 @@ pub fn is_known_function(fn_name: &str) -> bool {
             | "<="
             | ">"
             | ">="
+            | "and"
+            | "or"
+            | "not"
             | "starts-with?"
             | "starts_with"
             | "ends-with?"
@@ -649,17 +667,30 @@ pub fn is_known_function(fn_name: &str) -> bool {
             | "-"
             | "*"
             | "/"
+            | "mod"
+            | "abs"
+            | "min"
+            | "max"
+            | "floor"
+            | "ceil"
+            | "round"
             | "str"
             | "upper"
             | "upper-case"
             | "lower"
             | "lower-case"
             | "trim"
+            | "subs"
             | "length"
-            | "abs"
+            | "year"
+            | "month"
+            | "day"
+            | "hour"
+            | "epoch"
             | "coalesce"
             | "ground"
             | "tuple"
+            | "untuple"
             | "vector"
             | "split"
             | "range"
@@ -678,6 +709,9 @@ pub fn is_predicate_function(fn_name: &str) -> bool {
             | "<="
             | ">"
             | ">="
+            | "and"
+            | "or"
+            | "not"
             | "starts-with?"
             | "starts_with"
             | "ends-with?"
@@ -691,7 +725,62 @@ pub fn is_predicate_function(fn_name: &str) -> bool {
 enum ResolvedArg {
     Const(Value),
     Col(usize),
+    Vector(Vec<ResolvedArg>),
     Unbound,
+}
+
+fn resolve_term_arg(
+    term: &Term,
+    fn_name: &str,
+    rel: &Relation,
+    interner: &VarInterner,
+) -> Result<ResolvedArg, MesoError> {
+    match term {
+        Term::Variable(v) => {
+            if let Some(vid) = interner.lookup(v)
+                && let Some(ci) = rel.col_index(vid)
+            {
+                Ok(ResolvedArg::Col(ci))
+            } else if fn_name == "coalesce" {
+                Ok(ResolvedArg::Unbound)
+            } else {
+                Err(MesoError::PlanError(format!(
+                    "Unbound variable {} in function {}",
+                    v, fn_name
+                )))
+            }
+        }
+        Term::Integer(i) => Ok(ResolvedArg::Const(Value::Int64(*i))),
+        Term::Float(f) => Ok(ResolvedArg::Const(Value::Float64(canonicalize_f64(*f)))),
+        Term::String(s) => Ok(ResolvedArg::Const(Value::String(s.clone()))),
+        Term::Boolean(b) => Ok(ResolvedArg::Const(Value::Boolean(*b))),
+        Term::Keyword(k) => Ok(ResolvedArg::Const(Value::Keyword(k.clone()))),
+        Term::Timestamp(t) => Ok(ResolvedArg::Const(Value::Timestamp(*t))),
+        Term::Uuid(u) => Ok(ResolvedArg::Const(Value::Uuid(*u))),
+        Term::Vector(elems) => {
+            let mut resolved = Vec::with_capacity(elems.len());
+            for e in elems {
+                resolved.push(resolve_term_arg(e, fn_name, rel, interner)?);
+            }
+            Ok(ResolvedArg::Vector(resolved))
+        }
+        Term::Blank | Term::DataSource(_) | Term::LookupRef(_, _) => Ok(ResolvedArg::Unbound),
+    }
+}
+
+fn eval_resolved_arg(row: &[Value], spec: &ResolvedArg) -> Option<Value> {
+    match spec {
+        ResolvedArg::Const(v) => Some(v.clone()),
+        ResolvedArg::Col(idx) => Some(row[*idx].clone()),
+        ResolvedArg::Vector(elems) => {
+            let mut out = Vec::with_capacity(elems.len());
+            for e in elems {
+                out.push(eval_resolved_arg(row, e)?);
+            }
+            Some(Value::List(out))
+        }
+        ResolvedArg::Unbound => None,
+    }
 }
 
 pub fn eval_function_clause(
@@ -710,32 +799,7 @@ pub fn eval_function_clause(
 
     let mut resolved_args = Vec::with_capacity(args.len());
     for term in args {
-        match term {
-            Term::Variable(v) => {
-                if let Some(vid) = interner.lookup(v)
-                    && let Some(ci) = rel.col_index(vid)
-                {
-                    resolved_args.push(ResolvedArg::Col(ci));
-                } else if fn_name == "coalesce" {
-                    resolved_args.push(ResolvedArg::Unbound);
-                } else {
-                    return Err(MesoError::PlanError(format!(
-                        "Unbound variable {} in function {}",
-                        v, fn_name
-                    )));
-                }
-            }
-            Term::Integer(i) => resolved_args.push(ResolvedArg::Const(Value::Int64(*i))),
-            Term::Float(f) => resolved_args.push(ResolvedArg::Const(Value::Float64(*f))),
-            Term::String(s) => resolved_args.push(ResolvedArg::Const(Value::String(s.clone()))),
-            Term::Boolean(b) => resolved_args.push(ResolvedArg::Const(Value::Boolean(*b))),
-            Term::Keyword(k) => resolved_args.push(ResolvedArg::Const(Value::Keyword(k.clone()))),
-            Term::Timestamp(t) => resolved_args.push(ResolvedArg::Const(Value::Timestamp(*t))),
-            Term::Uuid(u) => resolved_args.push(ResolvedArg::Const(Value::Uuid(*u))),
-            Term::Blank | Term::DataSource(_) | Term::LookupRef(_, _) | Term::Vector(_) => {
-                resolved_args.push(ResolvedArg::Unbound)
-            }
-        }
+        resolved_args.push(resolve_term_arg(term, fn_name, rel, interner)?);
     }
 
     match binding {
@@ -825,7 +889,7 @@ pub fn eval_function_clause(
             for r in 0..rel.rows {
                 let row = rel.row(r);
                 fill_row_args(row, &resolved_args, &mut arg_vals);
-                if let Some(tuple_vals) = eval_tuple_fn(fn_name, &arg_vals, var_names.len()) {
+                if let Some(tuple_vals) = eval_tuple_fn(fn_name, &arg_vals, var_names.len())? {
                     row_buf.clear();
                     row_buf.extend_from_slice(row);
                     let mut matches_existing = true;
@@ -847,9 +911,43 @@ pub fn eval_function_clause(
 
             Ok(out)
         }
-        Some(Binding::Collection(_)) => Err(MesoError::PlanError(
-            "Collection function binding is not yet implemented".into(),
-        )),
+        Some(Binding::Collection(var_name)) => {
+            let target_vid = interner.get_or_intern(var_name)?;
+            let existing_col = rel.col_index(target_vid);
+
+            let mut out_vars = rel.vars.clone();
+            if existing_col.is_none() {
+                out_vars.push(target_vid);
+            }
+
+            if rel.is_empty() {
+                return Ok(Relation::empty(out_vars));
+            }
+
+            let mut out = Relation::with_capacity(out_vars.clone(), rel.rows);
+            let mut arg_vals: Vec<Option<Value>> = Vec::with_capacity(resolved_args.len());
+            let mut row_buf = Vec::with_capacity(out_vars.len());
+
+            for r in 0..rel.rows {
+                let row = rel.row(r);
+                fill_row_args(row, &resolved_args, &mut arg_vals);
+                let items = eval_collection_fn(fn_name, &arg_vals)?;
+                for val in items {
+                    if let Some(existing_idx) = existing_col {
+                        if values_pred_equal(&row[existing_idx], &val) {
+                            out.push_row_slice(row);
+                        }
+                    } else {
+                        row_buf.clear();
+                        row_buf.extend_from_slice(row);
+                        row_buf.push(val);
+                        out.push_row_slice(&row_buf);
+                    }
+                }
+            }
+
+            Ok(out)
+        }
         Some(Binding::Relation(var_names)) => {
             let mut target_cols: Vec<(VarId, Option<usize>)> = Vec::with_capacity(var_names.len());
             let mut out_vars = rel.vars.clone();
@@ -873,7 +971,7 @@ pub fn eval_function_clause(
             for r in 0..rel.rows {
                 let row = rel.row(r);
                 fill_row_args(row, &resolved_args, &mut arg_vals);
-                let produced_rows = eval_relation_fn(fn_name, &arg_vals, var_names.len());
+                let produced_rows = eval_relation_fn(fn_name, &arg_vals, var_names.len())?;
                 for tuple_vals in produced_rows {
                     row_buf.clear();
                     row_buf.extend_from_slice(row);
@@ -903,61 +1001,69 @@ pub fn eval_function_clause(
 fn fill_row_args(row: &[Value], specs: &[ResolvedArg], out: &mut Vec<Option<Value>>) {
     out.clear();
     for spec in specs {
-        match spec {
-            ResolvedArg::Const(v) => out.push(Some(v.clone())),
-            ResolvedArg::Col(idx) => out.push(Some(row[*idx].clone())),
-            ResolvedArg::Unbound => out.push(None),
-        }
+        out.push(eval_resolved_arg(row, spec));
     }
 }
 
 fn eval_predicate(fn_name: &str, args: &[Option<Value>]) -> bool {
-    if args.len() != 2 {
-        return false;
-    }
-    let (Some(lhs), Some(rhs)) = (&args[0], &args[1]) else {
-        return false;
-    };
-
     match fn_name {
-        "=" | "==" => values_pred_equal(lhs, rhs),
-        "!=" | "not=" | "<>" => {
-            if let (Value::Float64(a), Value::Float64(b)) = (lhs, rhs)
-                && (a.is_nan() || b.is_nan())
-            {
+        "and" => {
+            if args.is_empty() {
+                return true;
+            }
+            args.iter().all(|a| matches!(a, Some(Value::Boolean(true))))
+        }
+        "or" => args.iter().any(|a| matches!(a, Some(Value::Boolean(true)))),
+        "not" => args.len() == 1 && matches!(args[0], Some(Value::Boolean(false))),
+        _ => {
+            if args.len() != 2 {
                 return false;
             }
-            !values_pred_equal(lhs, rhs)
+            let (Some(lhs), Some(rhs)) = (&args[0], &args[1]) else {
+                return false;
+            };
+
+            match fn_name {
+                "=" | "==" => values_pred_equal(lhs, rhs),
+                "!=" | "not=" | "<>" => {
+                    if let (Value::Float64(a), Value::Float64(b)) = (lhs, rhs)
+                        && (a.is_nan() || b.is_nan())
+                    {
+                        return false;
+                    }
+                    !values_pred_equal(lhs, rhs)
+                }
+                "<" => compare_values_pred(lhs, rhs) == Some(Ordering::Less),
+                "<=" => matches!(
+                    compare_values_pred(lhs, rhs),
+                    Some(Ordering::Less | Ordering::Equal)
+                ),
+                ">" => compare_values_pred(lhs, rhs) == Some(Ordering::Greater),
+                ">=" => matches!(
+                    compare_values_pred(lhs, rhs),
+                    Some(Ordering::Greater | Ordering::Equal)
+                ),
+                "starts-with?" | "starts_with" => match (lhs, rhs) {
+                    (Value::String(s), Value::String(pat))
+                    | (Value::Keyword(s), Value::String(pat)) => s.starts_with(pat),
+                    _ => false,
+                },
+                "ends-with?" | "ends_with" => match (lhs, rhs) {
+                    (Value::String(s), Value::String(pat))
+                    | (Value::Keyword(s), Value::String(pat)) => s.ends_with(pat),
+                    _ => false,
+                },
+                "contains?" | "includes?" | "contains" => match (lhs, rhs) {
+                    (Value::String(s), Value::String(pat))
+                    | (Value::Keyword(s), Value::String(pat)) => s.contains(pat),
+                    (Value::List(items), target) => {
+                        items.iter().any(|item| values_pred_equal(item, target))
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
         }
-        "<" => compare_values_pred(lhs, rhs) == Some(Ordering::Less),
-        "<=" => matches!(
-            compare_values_pred(lhs, rhs),
-            Some(Ordering::Less | Ordering::Equal)
-        ),
-        ">" => compare_values_pred(lhs, rhs) == Some(Ordering::Greater),
-        ">=" => matches!(
-            compare_values_pred(lhs, rhs),
-            Some(Ordering::Greater | Ordering::Equal)
-        ),
-        "starts-with?" | "starts_with" => match (lhs, rhs) {
-            (Value::String(s), Value::String(pat)) | (Value::Keyword(s), Value::String(pat)) => {
-                s.starts_with(pat)
-            }
-            _ => false,
-        },
-        "ends-with?" | "ends_with" => match (lhs, rhs) {
-            (Value::String(s), Value::String(pat)) | (Value::Keyword(s), Value::String(pat)) => {
-                s.ends_with(pat)
-            }
-            _ => false,
-        },
-        "contains?" | "includes?" | "contains" => match (lhs, rhs) {
-            (Value::String(s), Value::String(pat)) | (Value::Keyword(s), Value::String(pat)) => {
-                s.contains(pat)
-            }
-            _ => false,
-        },
-        _ => false,
     }
 }
 
@@ -967,6 +1073,22 @@ fn eval_scalar(fn_name: &str, args: &[Option<Value>]) -> Option<Value> {
         "ground" => {
             if args.len() == 1 {
                 args[0].clone()
+            } else {
+                None
+            }
+        }
+        "tuple" | "vector" => {
+            let mut items = Vec::with_capacity(args.len());
+            for a in args {
+                items.push(a.clone()?);
+            }
+            Some(Value::List(items))
+        }
+        "untuple" => {
+            if args.len() == 1
+                && let Some(Value::List(items)) = &args[0]
+            {
+                Some(Value::List(items.clone()))
             } else {
                 None
             }
@@ -992,10 +1114,40 @@ fn eval_scalar(fn_name: &str, args: &[Option<Value>]) -> Option<Value> {
             Value::String(s) => Some(Value::String(s.trim().to_string())),
             _ => None,
         },
+        "subs" => {
+            if args.len() != 2 && args.len() != 3 {
+                return None;
+            }
+            let Value::String(s) = args[0].as_ref()? else {
+                return None;
+            };
+            let Value::Int64(start_i) = args[1].as_ref()? else {
+                return None;
+            };
+            if *start_i < 0 {
+                return None;
+            }
+            let start = usize::try_from(*start_i).ok()?;
+            if args.len() == 2 {
+                let sliced: String = s.chars().skip(start).collect();
+                Some(Value::String(sliced))
+            } else {
+                let Value::Int64(end_i) = args[2].as_ref()? else {
+                    return None;
+                };
+                if *end_i < *start_i {
+                    return None;
+                }
+                let end = usize::try_from(*end_i).ok()?;
+                let sliced: String = s.chars().skip(start).take(end - start).collect();
+                Some(Value::String(sliced))
+            }
+        }
         "length" => match args.first()?.as_ref()? {
             Value::String(s) => Some(Value::Int64(s.chars().count() as i64)),
             Value::Keyword(k) => Some(Value::Int64(k.chars().count() as i64)),
             Value::Bytes(b) => Some(Value::Int64(b.len() as i64)),
+            Value::List(items) => Some(Value::Int64(items.len() as i64)),
             _ => None,
         },
         "abs" => match args.first()?.as_ref()? {
@@ -1007,6 +1159,84 @@ fn eval_scalar(fn_name: &str, args: &[Option<Value>]) -> Option<Value> {
             }
             _ => None,
         },
+        "floor" | "ceil" | "round" => {
+            if args.len() != 1 {
+                return None;
+            }
+            match args[0].as_ref()? {
+                Value::Int64(i) => Some(Value::Int64(*i)),
+                Value::Ref(u) => i64::try_from(*u).ok().map(Value::Int64),
+                Value::Float64(f) => {
+                    if !f.is_finite() {
+                        return None;
+                    }
+                    let res = match fn_name {
+                        "floor" => f.floor(),
+                        "ceil" => f.ceil(),
+                        _ => f.round(),
+                    };
+                    float_to_int_or_float(res)
+                }
+                Value::Decimal { mantissa, scale } => {
+                    let f = decimal_to_f64(*mantissa, *scale);
+                    if !f.is_finite() {
+                        return None;
+                    }
+                    let res = match fn_name {
+                        "floor" => f.floor(),
+                        "ceil" => f.ceil(),
+                        _ => f.round(),
+                    };
+                    float_to_int_or_float(res)
+                }
+                _ => None,
+            }
+        }
+        "min" | "max" => {
+            if args.is_empty() {
+                return None;
+            }
+            let want = if fn_name == "min" {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+            let mut best = args[0].clone()?;
+            if let Value::Float64(f) = best
+                && f.is_nan()
+            {
+                return None;
+            }
+            for item in &args[1..] {
+                let v = item.as_ref()?;
+                if let Value::Float64(f) = v
+                    && f.is_nan()
+                {
+                    return None;
+                }
+                if compare_values_pred(v, &best) == Some(want) {
+                    best = v.clone();
+                }
+            }
+            Some(best)
+        }
+        "year" | "month" | "day" | "hour" | "epoch" => {
+            if args.len() != 1 {
+                return None;
+            }
+            let Value::Timestamp(micros) = args[0].as_ref()? else {
+                return None;
+            };
+            let dt = DateTime::from_timestamp_micros(*micros)?;
+            let out = match fn_name {
+                "year" => i64::from(dt.year()),
+                "month" => i64::from(dt.month()),
+                "day" => i64::from(dt.day()),
+                "hour" => i64::from(dt.hour()),
+                _ => dt.timestamp(),
+            };
+            Some(Value::Int64(out))
+        }
         "-" if args.len() == 1 => match args[0].as_ref()? {
             Value::Int64(i) => i.checked_neg().map(Value::Int64),
             Value::Ref(u) => i64::try_from(*u)
@@ -1019,7 +1249,7 @@ fn eval_scalar(fn_name: &str, args: &[Option<Value>]) -> Option<Value> {
             }
             _ => None,
         },
-        "+" | "-" | "*" | "/" => {
+        "+" | "-" | "*" | "/" | "mod" => {
             if args.len() < 2 {
                 return None;
             }
@@ -1031,6 +1261,19 @@ fn eval_scalar(fn_name: &str, args: &[Option<Value>]) -> Option<Value> {
             Some(acc)
         }
         _ => None,
+    }
+}
+
+#[inline]
+fn float_to_int_or_float(f: f64) -> Option<Value> {
+    if !f.is_finite() {
+        return None;
+    }
+    // Safe range where f64 -> i64 conversion never saturates/overflows
+    if (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&f) {
+        Some(Value::Int64(f as i64))
+    } else {
+        Some(Value::Float64(canonicalize_f64(f)))
     }
 }
 
@@ -1061,6 +1304,18 @@ fn eval_binary_math(op: &str, lhs_raw: &Value, rhs_raw: &Value) -> Option<Value>
                     None
                 } else {
                     a.checked_div(*b).map(Value::Int64)
+                }
+            }
+            "mod" => {
+                if *b == 0 {
+                    None
+                } else {
+                    let rem = a.checked_rem(*b)?;
+                    if (rem > 0 && *b < 0) || (rem < 0 && *b > 0) {
+                        rem.checked_add(*b).map(Value::Int64)
+                    } else {
+                        Some(Value::Int64(rem))
+                    }
                 }
             }
             _ => None,
@@ -1105,6 +1360,17 @@ fn eval_f64_math(op: &str, a: f64, b: f64) -> Option<Value> {
                 None
             } else {
                 Some(Value::Float64(canonicalize_f64(a / b)))
+            }
+        }
+        "mod" => {
+            if b == 0.0 {
+                None
+            } else {
+                let mut r = a % b;
+                if (r > 0.0 && b < 0.0) || (r < 0.0 && b > 0.0) {
+                    r += b;
+                }
+                Some(Value::Float64(canonicalize_f64(r)))
             }
         }
         _ => None,
@@ -1158,59 +1424,177 @@ fn eval_decimal_math(op: &str, m1: i128, s1: u8, m2: i128, s2: u8) -> Option<Val
                 eval_f64_math("/", decimal_to_f64(m1, s1), decimal_to_f64(m2, s2))
             }
         }
+        "mod" => eval_f64_math("mod", decimal_to_f64(m1, s1), decimal_to_f64(m2, s2)),
         _ => None,
     }
 }
 
-fn eval_tuple_fn(fn_name: &str, args: &[Option<Value>], arity: usize) -> Option<Vec<Value>> {
+fn eval_tuple_fn(
+    fn_name: &str,
+    args: &[Option<Value>],
+    arity: usize,
+) -> Result<Option<Vec<Value>>, MesoError> {
     match fn_name {
-        "tuple" | "vector" | "ground" => {
+        "untuple" => {
+            if args.len() != 1 {
+                return Err(MesoError::PlanError(
+                    "untuple expects exactly 1 argument".into(),
+                ));
+            }
+            match &args[0] {
+                Some(Value::List(items)) => {
+                    if items.len() != arity {
+                        return Err(MesoError::PlanError(format!(
+                            "Tuple binding arity mismatch in untuple: expected {}, got {}",
+                            arity,
+                            items.len()
+                        )));
+                    }
+                    Ok(Some(items.clone()))
+                }
+                _ => Ok(None),
+            }
+        }
+        "ground" => {
+            if args.len() == 1
+                && let Some(Value::List(items)) = &args[0]
+            {
+                if items.len() != arity {
+                    return Err(MesoError::PlanError(format!(
+                        "Tuple binding arity mismatch in ground: expected {}, got {}",
+                        arity,
+                        items.len()
+                    )));
+                }
+                return Ok(Some(items.clone()));
+            }
             if args.len() != arity {
-                return None;
+                return Err(MesoError::PlanError(format!(
+                    "Tuple binding arity mismatch in ground: expected {}, got {}",
+                    arity,
+                    args.len()
+                )));
             }
             let mut out = Vec::with_capacity(arity);
             for a in args {
-                out.push(a.clone()?);
+                let Some(v) = a else {
+                    return Ok(None);
+                };
+                out.push(v.clone());
             }
-            Some(out)
+            Ok(Some(out))
+        }
+        "tuple" | "vector" => {
+            if args.len() != arity {
+                return Err(MesoError::PlanError(format!(
+                    "Tuple binding arity mismatch in {}: expected {}, got {}",
+                    fn_name,
+                    arity,
+                    args.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(arity);
+            for a in args {
+                let Some(v) = a else {
+                    return Ok(None);
+                };
+                out.push(v.clone());
+            }
+            Ok(Some(out))
         }
         "split" => {
             if args.len() != 2 {
-                return None;
+                return Ok(None);
             }
             let (Some(Value::String(s)), Some(Value::String(delim))) = (&args[0], &args[1]) else {
-                return None;
+                return Ok(None);
             };
             let parts: Vec<Value> = s
                 .split(delim.as_str())
                 .map(|p| Value::String(p.to_string()))
                 .collect();
             if parts.len() == arity {
-                Some(parts)
+                Ok(Some(parts))
             } else {
-                None
+                Ok(None)
             }
         }
-        _ => None,
+        _ => {
+            if let Some(Value::List(items)) = eval_scalar(fn_name, args)
+                && items.len() == arity
+            {
+                return Ok(Some(items));
+            }
+            Ok(None)
+        }
     }
 }
 
-fn eval_relation_fn(fn_name: &str, args: &[Option<Value>], arity: usize) -> Vec<Vec<Value>> {
+fn eval_collection_fn(fn_name: &str, args: &[Option<Value>]) -> Result<Vec<Value>, MesoError> {
+    match fn_name {
+        "split" if args.len() == 2 => {
+            let (Some(Value::String(s)), Some(Value::String(delim))) = (&args[0], &args[1]) else {
+                return Ok(Vec::new());
+            };
+            Ok(s.split(delim.as_str())
+                .map(|p| Value::String(p.to_string()))
+                .collect())
+        }
+        "range" if args.len() == 2 => {
+            let (Some(Value::Int64(start)), Some(Value::Int64(end))) = (&args[0], &args[1]) else {
+                return Ok(Vec::new());
+            };
+            if start >= end {
+                return Ok(Vec::new());
+            }
+            let cap = (*end - *start).min(100_000) as usize;
+            let mut items = Vec::with_capacity(cap);
+            for v in *start..*end {
+                items.push(Value::Int64(v));
+                if items.len() >= 1_000_000 {
+                    break;
+                }
+            }
+            Ok(items)
+        }
+        "ground" | "untuple" | "tuple" | "vector" => {
+            if args.len() == 1
+                && let Some(Value::List(items)) = &args[0]
+            {
+                return Ok(items.clone());
+            }
+            if matches!(fn_name, "tuple" | "vector") {
+                return Ok(args.iter().flatten().cloned().collect());
+            }
+            Ok(Vec::new())
+        }
+        _ => match eval_scalar(fn_name, args) {
+            Some(Value::List(items)) => Ok(items),
+            _ => Ok(Vec::new()),
+        },
+    }
+}
+
+fn eval_relation_fn(
+    fn_name: &str,
+    args: &[Option<Value>],
+    arity: usize,
+) -> Result<Vec<Vec<Value>>, MesoError> {
     match fn_name {
         "split" if arity == 1 && args.len() == 2 => {
             let (Some(Value::String(s)), Some(Value::String(delim))) = (&args[0], &args[1]) else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
-            s.split(delim.as_str())
+            Ok(s.split(delim.as_str())
                 .map(|p| vec![Value::String(p.to_string())])
-                .collect()
+                .collect())
         }
         "range" if arity == 1 && args.len() == 2 => {
             let (Some(Value::Int64(start)), Some(Value::Int64(end))) = (&args[0], &args[1]) else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
             if start >= end {
-                return Vec::new();
+                return Ok(Vec::new());
             }
             let cap = (*end - *start).min(100_000) as usize;
             let mut rows = Vec::with_capacity(cap);
@@ -1220,9 +1604,41 @@ fn eval_relation_fn(fn_name: &str, args: &[Option<Value>], arity: usize) -> Vec<
                     break;
                 }
             }
-            rows
+            Ok(rows)
         }
-        _ => Vec::new(),
+        "ground" | "untuple" => {
+            if args.len() != 1 {
+                return Ok(Vec::new());
+            }
+            let Some(Value::List(outer)) = &args[0] else {
+                return Ok(Vec::new());
+            };
+            let mut rows = Vec::with_capacity(outer.len());
+            for elem in outer {
+                match elem {
+                    Value::List(inner) => {
+                        if inner.len() != arity {
+                            return Err(MesoError::PlanError(format!(
+                                "Relation binding arity mismatch in {}: expected {}, got {}",
+                                fn_name,
+                                arity,
+                                inner.len()
+                            )));
+                        }
+                        rows.push(inner.clone());
+                    }
+                    other if arity == 1 => rows.push(vec![other.clone()]),
+                    _ => {
+                        return Err(MesoError::PlanError(format!(
+                            "Relation binding in {} expects tuple rows of arity {}",
+                            fn_name, arity
+                        )));
+                    }
+                }
+            }
+            Ok(rows)
+        }
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -2124,6 +2540,7 @@ enum ColKind {
     Uuid,
     Decimal,
     Bytes,
+    List,
 }
 
 impl ColKind {
@@ -2139,6 +2556,7 @@ impl ColKind {
             Value::Uuid(_) => ColKind::Uuid,
             Value::Decimal { .. } => ColKind::Decimal,
             Value::Bytes(_) => ColKind::Bytes,
+            Value::List(_) => ColKind::List,
         }
     }
 }
@@ -2277,6 +2695,108 @@ pub fn values_to_arrow_column(name: &str, vals: &[Value]) -> Result<(Field, Arra
             Ok((
                 Field::new(name, DataType::Binary, true),
                 Arc::new(BinaryArray::from_vec(slices)),
+            ))
+        }
+        ColKind::List => {
+            let mut list_slices: Vec<&[Value]> = Vec::with_capacity(vals.len());
+            for v in vals {
+                if let Value::List(items) = v {
+                    list_slices.push(items.as_slice());
+                }
+            }
+
+            // 1. Check if all non-empty elements share a single homogeneous scalar/list ColKind
+            let mut first_elem_kind: Option<ColKind> = None;
+            let mut homogeneous_elems = true;
+            for slice in &list_slices {
+                for elem in *slice {
+                    let k = ColKind::of(elem);
+                    match first_elem_kind {
+                        None => first_elem_kind = Some(k),
+                        Some(prev) if prev != k => {
+                            homogeneous_elems = false;
+                            break;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if !homogeneous_elems {
+                    break;
+                }
+            }
+
+            if homogeneous_elems {
+                let mut offsets: Vec<i32> = Vec::with_capacity(list_slices.len() + 1);
+                offsets.push(0);
+                let mut flat: Vec<Value> = Vec::new();
+                for slice in &list_slices {
+                    flat.extend_from_slice(slice);
+                    let off = i32::try_from(flat.len()).map_err(|_| {
+                        MesoError::PlanError("List column exceeded Arrow i32 offset limit".into())
+                    })?;
+                    offsets.push(off);
+                }
+                let (item_field, child_arr) = values_to_arrow_column("item", &flat)?;
+                let item_field_arc = Arc::new(item_field);
+                let list_arr = ListArray::try_new(
+                    Arc::clone(&item_field_arc),
+                    OffsetBuffer::new(offsets.into()),
+                    child_arr,
+                    None,
+                )
+                .map_err(MesoError::Arrow)?;
+                return Ok((
+                    Field::new(name, DataType::List(item_field_arc), true),
+                    Arc::new(list_arr),
+                ));
+            }
+
+            // 2. Fixed-arity heterogeneous tuples -> Arrow StructArray (`_0`, `_1`, ...)
+            let fixed_arity = list_slices.first().map(|s| s.len()).unwrap_or(0);
+            if fixed_arity > 0 && list_slices.iter().all(|s| s.len() == fixed_arity) {
+                let mut sub_fields: Vec<Arc<Field>> = Vec::with_capacity(fixed_arity);
+                let mut sub_arrays: Vec<ArrayRef> = Vec::with_capacity(fixed_arity);
+                for pos in 0..fixed_arity {
+                    let mut pos_vals = Vec::with_capacity(list_slices.len());
+                    for slice in &list_slices {
+                        pos_vals.push(slice[pos].clone());
+                    }
+                    let (sf, sa) = values_to_arrow_column(&format!("_{pos}"), &pos_vals)?;
+                    sub_fields.push(Arc::new(sf));
+                    sub_arrays.push(sa);
+                }
+                let fields_struct = Fields::from(sub_fields);
+                let dt = DataType::Struct(fields_struct.clone());
+                let struct_arr = StructArray::try_new(fields_struct, sub_arrays, None)
+                    .map_err(MesoError::Arrow)?;
+                return Ok((Field::new(name, dt, true), Arc::new(struct_arr)));
+            }
+
+            // 3. Variable-arity heterogeneous lists -> List<Utf8> fallback
+            let mut offsets: Vec<i32> = Vec::with_capacity(list_slices.len() + 1);
+            offsets.push(0);
+            let mut flat_strs: Vec<String> = Vec::new();
+            for slice in &list_slices {
+                for elem in *slice {
+                    flat_strs.push(value_to_plain_string(elem));
+                }
+                let off = i32::try_from(flat_strs.len()).map_err(|_| {
+                    MesoError::PlanError("List column exceeded Arrow i32 offset limit".into())
+                })?;
+                offsets.push(off);
+            }
+            let item_field = Arc::new(Field::new("item", DataType::Utf8, true));
+            let child_arr: ArrayRef = Arc::new(StringArray::from(flat_strs));
+            let list_arr = ListArray::try_new(
+                Arc::clone(&item_field),
+                OffsetBuffer::new(offsets.into()),
+                child_arr,
+                None,
+            )
+            .map_err(MesoError::Arrow)?;
+            Ok((
+                Field::new(name, DataType::List(item_field), true),
+                Arc::new(list_arr),
             ))
         }
     }

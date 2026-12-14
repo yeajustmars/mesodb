@@ -74,6 +74,7 @@ pub fn hash_value(value: &Value) -> u128 {
         Value::Keyword(_) => (7, [0; 8]),
         Value::Decimal { .. } => (8, [0; 8]),
         Value::Bytes(_) => (9, [0; 8]),
+        Value::List(_) => (10, [0; 8]),
     };
 
     let mut lo = fnv1a_update(OFFSET_LO, PRIME_LO, &[tag]);
@@ -110,6 +111,16 @@ pub fn hash_value(value: &Value) -> u128 {
             hi = fnv1a_update(hi, PRIME_HI, &len_bytes);
             lo = fnv1a_update(lo, PRIME_LO, b);
             hi = fnv1a_update(hi, PRIME_HI, b);
+        }
+        Value::List(items) => {
+            let len_bytes = (items.len() as u64).to_le_bytes();
+            lo = fnv1a_update(lo, PRIME_LO, &len_bytes);
+            hi = fnv1a_update(hi, PRIME_HI, &len_bytes);
+            for item in items {
+                let h = hash_value(item).to_le_bytes();
+                lo = fnv1a_update(lo, PRIME_LO, &h);
+                hi = fnv1a_update(hi, PRIME_HI, &h);
+            }
         }
     }
 

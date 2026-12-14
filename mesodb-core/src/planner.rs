@@ -664,20 +664,37 @@ impl<'a> QueryPlanner<'a> {
                 args,
                 binding,
             } => {
-                let all_args_ready = args.iter().all(|arg| match arg {
-                    Term::Variable(v) => {
-                        if is_var_bound(v) {
-                            true
-                        } else if fn_name == "coalesce" {
-                            // Ready once no remaining positive clause can still bind `v`
-                            !interner
+                fn term_ready(
+                    term: &Term,
+                    fn_name: &str,
+                    bound_vars: &AHashSet<VarId>,
+                    future_positive_vars: &AHashSet<VarId>,
+                    interner: &VarInterner,
+                ) -> bool {
+                    match term {
+                        Term::Variable(v) => {
+                            if interner
                                 .lookup(v)
-                                .is_some_and(|vid| future_positive_vars.contains(&vid))
-                        } else {
-                            false
+                                .is_some_and(|vid| bound_vars.contains(&vid))
+                            {
+                                true
+                            } else if fn_name == "coalesce" {
+                                !interner
+                                    .lookup(v)
+                                    .is_some_and(|vid| future_positive_vars.contains(&vid))
+                            } else {
+                                false
+                            }
                         }
+                        Term::Vector(elems) => elems.iter().all(|e| {
+                            term_ready(e, fn_name, bound_vars, future_positive_vars, interner)
+                        }),
+                        _ => true,
                     }
-                    _ => true,
+                }
+
+                let all_args_ready = args.iter().all(|arg| {
+                    term_ready(arg, fn_name, bound_vars, future_positive_vars, interner)
                 });
 
                 if !all_args_ready {
@@ -2618,10 +2635,22 @@ fn collect_positive_vars_in_clause(
             }
         }
         WhereClause::Function { binding, args, .. } => {
-            for arg in args {
-                if let Term::Variable(name) = arg {
-                    let _ = interner.get_or_intern(name)?;
+            fn intern_term_vars(term: &Term, interner: &mut VarInterner) -> Result<(), MesoError> {
+                match term {
+                    Term::Variable(name) => {
+                        let _ = interner.get_or_intern(name)?;
+                    }
+                    Term::Vector(elems) => {
+                        for e in elems {
+                            intern_term_vars(e, interner)?;
+                        }
+                    }
+                    _ => {}
                 }
+                Ok(())
+            }
+            for arg in args {
+                intern_term_vars(arg, interner)?;
             }
             if let Some(b) = binding {
                 match b {
@@ -2724,10 +2753,23 @@ fn collect_all_var_names_in_clauses(clauses: &[WhereClause], out: &mut Vec<Strin
                 }
             }
             WhereClause::Function { args, binding, .. } => {
-                for arg in args {
-                    if let Term::Variable(s) = arg {
-                        push_unique(out, s);
+                fn collect_term_vars(term: &Term, out: &mut Vec<String>) {
+                    match term {
+                        Term::Variable(s) => {
+                            if !out.iter().any(|existing| existing == s) {
+                                out.push(s.to_string());
+                            }
+                        }
+                        Term::Vector(elems) => {
+                            for e in elems {
+                                collect_term_vars(e, out);
+                            }
+                        }
+                        _ => {}
                     }
+                }
+                for arg in args {
+                    collect_term_vars(arg, out);
                 }
                 if let Some(b) = binding {
                     match b {

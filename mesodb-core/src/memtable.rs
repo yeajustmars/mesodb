@@ -172,6 +172,9 @@ impl MemTable {
                 self.v_bytes.append_value(b);
                 self.null_all_except(9);
             }
+            Value::List(_) => {
+                self.null_all_except(10);
+            }
         }
 
         self.row_count += 1;

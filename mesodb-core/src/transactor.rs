@@ -548,6 +548,7 @@ fn infer_value_type(v: &Value) -> ValueType {
         Value::Keyword(_) => ValueType::Keyword,
         Value::Decimal { .. } => ValueType::Decimal,
         Value::Bytes(_) => ValueType::Bytes,
+        Value::List(_) => ValueType::Bytes,
     }
 }
 

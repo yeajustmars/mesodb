@@ -264,6 +264,11 @@ impl WireBatchBuilder {
                 b_bytes.append_value(val);
                 9
             }
+            Value::List(_) => {
+                return Err(MesoError::InvalidWirePayload(
+                    "List values cannot be transmitted as datom values".into(),
+                ));
+            }
         };
 
         if active_idx != 0 {
