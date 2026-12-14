@@ -5,6 +5,7 @@ use arrow::{array::ArrayRef, datatypes::Schema, record_batch::RecordBatch};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -232,6 +233,555 @@ impl<'a> QueryPlanner<'a> {
 
         let projected = self.execute_to_projected(query, deadline)?;
         rows_to_record_batches(&projected)
+    }
+
+    /// Builds and formats the chosen logical/physical execution plan without executing scans.
+    pub fn explain(&self, query: &Query) -> Result<String, MesoError> {
+        let mut interner = VarInterner::new();
+        let (init_bound, ctx) = self.prepare_explain_env(query, &mut interner)?;
+
+        let mut static_rules: RuleStore = AHashMap::new();
+        if let Some(ref rs) = ctx.ruleset {
+            for def in &rs.rules {
+                static_rules
+                    .entry(def.head.name.clone())
+                    .or_insert_with(|| CompiledRuleTable {
+                        arity: def.head.args.len(),
+                        rows: Vec::new(),
+                    });
+            }
+        }
+
+        let mut out = String::with_capacity(512);
+        let _ = writeln!(out, "Query Plan:");
+        let _ = writeln!(
+            out,
+            "  Find: {:?} (shape={:?})",
+            query.find, query.find_shape
+        );
+
+        let mut source_names: Vec<&str> = ctx.db_env.sources.keys().map(String::as_str).collect();
+        source_names.sort_unstable();
+        let _ = writeln!(
+            out,
+            "  Sources: [{}] (default={})",
+            source_names.join(", "),
+            ctx.db_env.default_name
+        );
+
+        if ctx.use_now_indexes {
+            let _ = writeln!(out, "  Mode: NowIndexes");
+        } else {
+            let _ = writeln!(
+                out,
+                "  Mode: TemporalScan (history={}, as_of={:?}, as_of_tx={:?})",
+                self.history, self.as_of, self.as_of_tx
+            );
+        }
+
+        // Report aggregate register fast-path if eligible
+        if ctx.use_now_indexes
+            && query.in_vars.is_none()
+            && self.inputs.is_empty()
+            && ctx.ruleset.is_none()
+            && query.find_shape == FindReturnShape::Relation
+            && query.return_keys.is_none()
+            && query.with_vars.is_empty()
+            && query.order_by.is_empty()
+            && query.limit.is_none()
+            && query.offset.is_none()
+            && query.timeout_ms.is_none()
+            && query.where_clauses.len() == 1
+            && !query.find.is_empty()
+            && query
+                .find
+                .iter()
+                .all(|f| matches!(f, FindSpec::Aggregate { param: None, .. }))
+            && let WhereClause::DataPattern {
+                src: None,
+                e: Term::Variable(e_var),
+                a: Term::Keyword(a_kw),
+                v: Term::Variable(v_var),
+                tx: None,
+                op: None,
+            } = &query.where_clauses[0]
+            && e_var != v_var
+            && let Ok(default_ctx) = ctx.db_env.default_ctx()
+            && let Some(a_id) = default_ctx.active_schema.get_id(a_kw)
+        {
+            let is_card_one = default_ctx
+                .active_schema
+                .get_by_id(a_id)
+                .is_some_and(|attr| attr.cardinality == Cardinality::One);
+            let fast_ok = query.find.iter().all(|f| match f {
+                FindSpec::Aggregate {
+                    func,
+                    arg,
+                    param: None,
+                } => match AggKind::parse(func, None) {
+                    Ok(kind) => {
+                        let dup_insens = matches!(
+                            kind,
+                            AggKind::Min
+                                | AggKind::Max
+                                | AggKind::CountDistinct
+                                | AggKind::Distinct
+                        );
+                        dup_insens || (arg == e_var && is_card_one)
+                    }
+                    Err(_) => false,
+                },
+                _ => false,
+            });
+            if fast_ok {
+                let _ = writeln!(
+                    out,
+                    "  FastPath: AggregateScanFastPath (AEVT register scan on {})",
+                    a_kw
+                );
+            }
+        }
+
+        let _ = writeln!(out, "  Steps:");
+        let mut bound_set = init_bound;
+        let mut step_num = 1usize;
+        self.explain_clauses(
+            &query.where_clauses,
+            &mut bound_set,
+            &mut interner,
+            &ctx,
+            &static_rules,
+            4,
+            &mut step_num,
+            &mut out,
+        )?;
+
+        let mut mods = Vec::new();
+        if let Some(ref rk) = query.return_keys {
+            mods.push(format!("return_keys={:?}", rk));
+        }
+        if !query.with_vars.is_empty() {
+            mods.push(format!("with={:?}", query.with_vars));
+        }
+        if !query.order_by.is_empty() {
+            mods.push(format!("order_by={:?}", query.order_by));
+        }
+        if let Some(off) = query.offset {
+            mods.push(format!("offset={}", off));
+        }
+        if let Some(lim) = query.limit {
+            mods.push(format!("limit={}", lim));
+        }
+        if let Some(ms) = query.timeout_ms {
+            mods.push(format!("timeout_ms={}", ms));
+        }
+        let _ = writeln!(
+            out,
+            "  Modifiers: {}",
+            if mods.is_empty() {
+                "none".to_string()
+            } else {
+                mods.join(", ")
+            }
+        );
+
+        Ok(out)
+    }
+
+    fn prepare_explain_env(
+        &self,
+        query: &Query,
+        interner: &mut VarInterner,
+    ) -> Result<(AHashSet<VarId>, ExecCtx<'a>), MesoError> {
+        let mut init_bound = AHashSet::new();
+        let mut db_views: Vec<(String, ViewHandle<'a>)> = Vec::new();
+        let mut effective_ruleset = self.ruleset.clone();
+
+        if let Some(in_specs) = &query.in_vars {
+            let db_spec_count = in_specs
+                .iter()
+                .filter(|s| matches!(s, InSpec::DataSource(ds) if ds != "%"))
+                .count();
+            let first_db_name = in_specs.iter().find_map(|s| match s {
+                InSpec::DataSource(ds) if ds != "%" => Some(ds.as_str()),
+                _ => None,
+            });
+            let db_input_count = self
+                .inputs
+                .iter()
+                .filter(|i| matches!(i, QueryInput::Database(_)))
+                .count();
+            let first_db_is_implicit = db_spec_count > 0
+                && db_input_count + 1 == db_spec_count
+                && matches!(first_db_name, Some("$" | "$1"));
+
+            let mut input_idx = 0usize;
+            let mut seen_db_specs = 0usize;
+
+            for spec in in_specs {
+                match spec {
+                    InSpec::DataSource(ds) if ds == "%" => {
+                        if let Some(QueryInput::Rules(rs)) = self.inputs.get(input_idx) {
+                            input_idx += 1;
+                            effective_ruleset = Some(crate::parser::parse_ruleset(rs)?);
+                        }
+                    }
+                    InSpec::DataSource(ds) => {
+                        let is_first = seen_db_specs == 0;
+                        seen_db_specs += 1;
+                        if is_first && first_db_is_implicit {
+                            db_views.push((ds.clone(), ViewHandle::Borrowed(self.view)));
+                        } else if let Some(QueryInput::Database(arc)) = self.inputs.get(input_idx) {
+                            input_idx += 1;
+                            db_views.push((ds.clone(), ViewHandle::Owned(Arc::clone(arc))));
+                        } else {
+                            // Allow zero-input `db.explain()` inspection by falling back to `self.view`
+                            db_views.push((ds.clone(), ViewHandle::Borrowed(self.view)));
+                        }
+                    }
+                    InSpec::Variable(v) | InSpec::Collection(v) => {
+                        if input_idx < self.inputs.len() {
+                            input_idx += 1;
+                        }
+                        init_bound.insert(interner.get_or_intern(v)?);
+                    }
+                    InSpec::Tuple(vs) | InSpec::Relation(vs) => {
+                        if input_idx < self.inputs.len() {
+                            input_idx += 1;
+                        }
+                        for v in vs {
+                            init_bound.insert(interner.get_or_intern(v)?);
+                        }
+                    }
+                }
+            }
+        }
+
+        let default_db_name = if db_views.iter().any(|(n, _)| n == "$") {
+            "$".to_string()
+        } else if let Some((first_name, _)) = db_views.first() {
+            first_name.clone()
+        } else {
+            db_views.push(("$".to_string(), ViewHandle::Borrowed(self.view)));
+            "$".to_string()
+        };
+
+        let use_now_indexes = !self.history
+            && self.as_of.is_none()
+            && self.as_of_tx.is_none()
+            && !query_uses_tx_or_op(query, effective_ruleset.as_ref());
+
+        let mut sources = AHashMap::with_capacity(db_views.len());
+        for (name, handle) in db_views {
+            sources.insert(
+                name,
+                DbSourceCtx::from_view(handle, self.as_of, self.as_of_tx, use_now_indexes),
+            );
+        }
+
+        Ok((
+            init_bound,
+            ExecCtx {
+                db_env: DbEnv {
+                    default_name: default_db_name,
+                    sources,
+                },
+                use_now_indexes,
+                ruleset: effective_ruleset,
+                deadline: None,
+            },
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn explain_clauses(
+        &self,
+        clauses: &[WhereClause],
+        bound_set: &mut AHashSet<VarId>,
+        interner: &mut VarInterner,
+        ctx: &ExecCtx<'_>,
+        rules: &RuleStore,
+        indent: usize,
+        step_num: &mut usize,
+        out: &mut String,
+    ) -> Result<(), MesoError> {
+        if clauses.is_empty() {
+            return Ok(());
+        }
+
+        let mut positive_vars_per_clause: Vec<AHashSet<VarId>> = Vec::with_capacity(clauses.len());
+        for clause in clauses {
+            let mut pvars = AHashSet::new();
+            collect_positive_vars_in_clause(clause, interner, &mut pvars)?;
+            positive_vars_per_clause.push(pvars);
+        }
+
+        let static_ranges = extract_static_range_bounds(clauses, interner);
+        let mut scheduled = vec![false; clauses.len()];
+        let mut remaining_count = clauses.len();
+        let pad = " ".repeat(indent);
+
+        while remaining_count > 0 {
+            let mut future_positive_vars = AHashSet::new();
+            for (idx, clause) in clauses.iter().enumerate() {
+                if !scheduled[idx] && !matches!(clause, WhereClause::Not { .. }) {
+                    future_positive_vars.extend(positive_vars_per_clause[idx].iter().copied());
+                }
+            }
+
+            let mut best_idx: Option<usize> = None;
+            let mut best_cost = u64::MAX;
+
+            for (idx, clause) in clauses.iter().enumerate() {
+                if scheduled[idx] {
+                    continue;
+                }
+                if let Some(cost) = self.score_clause(
+                    clause,
+                    bound_set,
+                    &future_positive_vars,
+                    &static_ranges,
+                    interner,
+                    ctx,
+                    rules,
+                )? && cost < best_cost
+                {
+                    best_cost = cost;
+                    best_idx = Some(idx);
+                    if cost == 0 {
+                        break;
+                    }
+                }
+            }
+
+            let chosen_idx = match best_idx {
+                Some(i) => i,
+                None => {
+                    let Some(fallback) = scheduled.iter().position(|&s| !s) else {
+                        break;
+                    };
+                    fallback
+                }
+            };
+
+            scheduled[chosen_idx] = true;
+            remaining_count -= 1;
+
+            let clause = &clauses[chosen_idx];
+            let cur_step = *step_num;
+            *step_num += 1;
+
+            match clause {
+                WhereClause::DataPattern { src, e, a, v, .. } => {
+                    let db_name = src.as_deref().unwrap_or(ctx.db_env.default_name.as_str());
+                    let db_ctx = ctx.db_env.get(src.as_deref())?;
+                    let active_schema = db_ctx.active_schema.as_ref();
+
+                    let is_bound = |name: &str| {
+                        interner
+                            .lookup(name)
+                            .is_some_and(|vid| bound_set.contains(&vid))
+                    };
+                    let has_prior = !bound_set.is_empty();
+
+                    let e_bound = match e {
+                        Term::Integer(_) | Term::LookupRef(_, _) => true,
+                        Term::Variable(var) => is_bound(var),
+                        _ => false,
+                    };
+                    let resolved_attr = match a {
+                        Term::Keyword(kw) => active_schema
+                            .get_id(kw)
+                            .and_then(|id| active_schema.get_by_id(id)),
+                        _ => None,
+                    };
+                    let a_bound = resolved_attr.is_some()
+                        || matches!(a, Term::Variable(var) if is_bound(var))
+                        || matches!(a, Term::Integer(_));
+                    let v_is_lit = is_literal_term(v);
+                    let v_bound_var = matches!(v, Term::Variable(var) if is_bound(var));
+                    let has_v_range = matches!(v, Term::Variable(vv) if interner
+                        .lookup(vv)
+                        .is_some_and(|id| static_ranges.contains_key(&id)));
+
+                    let (index_desc, join_desc, est_card): (&str, &str, u64) = if !ctx
+                        .use_now_indexes
+                    {
+                        (
+                            "TemporalScan",
+                            if has_prior { "HashJoin" } else { "Scan" },
+                            best_cost,
+                        )
+                    } else if matches!(e, Term::LookupRef(_, _)) {
+                        (
+                            "AVET/VAET (LookupRef) -> EAVT",
+                            if has_prior { "IndexProbe" } else { "Scan" },
+                            best_cost,
+                        )
+                    } else if e_bound && a_bound {
+                        (
+                            "EAVT",
+                            if has_prior { "IndexProbe" } else { "Scan" },
+                            best_cost,
+                        )
+                    } else if !e_bound
+                        && let Some(ref attr) = resolved_attr
+                        && v_is_lit
+                    {
+                        let card = coerce_literal_for_attr(v, &attr.value_type).map_or(0, |lit| {
+                            db_ctx.view().bitmap_index.cardinality(attr.id, &lit)
+                        });
+                        let idx_name = if attr.value_type == ValueType::Ref {
+                            "Bitmap + VAET"
+                        } else {
+                            "Bitmap + AVET"
+                        };
+                        (
+                            idx_name,
+                            if has_prior { "IndexProbe" } else { "Scan" },
+                            card,
+                        )
+                    } else if e_bound && !a_bound {
+                        (
+                            "EAVT (EntityScan)",
+                            if has_prior { "IndexProbe" } else { "Scan" },
+                            best_cost,
+                        )
+                    } else if !e_bound
+                        && let Some(ref attr) = resolved_attr
+                        && v_bound_var
+                    {
+                        let idx_name = if attr.value_type == ValueType::Ref {
+                            "VAET"
+                        } else {
+                            "AVET"
+                        };
+                        (idx_name, "IndexProbe", best_cost)
+                    } else if !e_bound && resolved_attr.is_some() && has_v_range {
+                        (
+                            "AVET RangeScan",
+                            if has_prior { "HashJoin" } else { "Scan" },
+                            best_cost,
+                        )
+                    } else if !e_bound && a_bound {
+                        (
+                            "AEVT",
+                            if has_prior { "HashJoin" } else { "Scan" },
+                            best_cost,
+                        )
+                    } else {
+                        (
+                            "EAVT (FullScan)",
+                            if has_prior { "HashJoin" } else { "Scan" },
+                            best_cost,
+                        )
+                    };
+
+                    let _ = writeln!(
+                        out,
+                        "{pad}{cur_step}. DataPattern [{} {:?} {:?} {:?}] -> index={}, join={}, est_card={}",
+                        db_name, e, a, v, index_desc, join_desc, est_card
+                    );
+                }
+                WhereClause::Function {
+                    fn_name, binding, ..
+                } => {
+                    let kind = if is_db_builtin_function(fn_name) {
+                        "DbBuiltin (IndexProbe)"
+                    } else if binding.is_none() {
+                        "Filter"
+                    } else {
+                        "FunctionProject"
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{pad}{cur_step}. {kind} ({fn_name}) binding={:?} est_cost={best_cost}",
+                        binding
+                    );
+                }
+                WhereClause::RuleExpr { rule_name, args } => {
+                    let _ = writeln!(
+                        out,
+                        "{pad}{cur_step}. RuleLookup ({rule_name} {:?}) -> join=HashJoin, est_cost={best_cost}",
+                        args
+                    );
+                }
+                WhereClause::And(sub) => {
+                    let _ = writeln!(out, "{pad}{cur_step}. And (est_cost={best_cost}):");
+                    let mut sub_bound = bound_set.clone();
+                    self.explain_clauses(
+                        sub,
+                        &mut sub_bound,
+                        interner,
+                        ctx,
+                        rules,
+                        indent + 2,
+                        step_num,
+                        out,
+                    )?;
+                }
+                WhereClause::Or {
+                    join_vars,
+                    clauses: branches,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "{pad}{cur_step}. Or (join_vars={:?}) -> join=Union + HashJoin, est_cost={best_cost}:",
+                        join_vars
+                    );
+                    for (b_idx, branch) in branches.iter().enumerate() {
+                        let _ = writeln!(out, "{pad}  Branch {b_idx}:");
+                        let mut b_bound = bound_set.clone();
+                        self.explain_clauses(
+                            std::slice::from_ref(branch),
+                            &mut b_bound,
+                            interner,
+                            ctx,
+                            rules,
+                            indent + 4,
+                            step_num,
+                            out,
+                        )?;
+                    }
+                }
+                WhereClause::Not {
+                    join_vars,
+                    clauses: sub,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "{pad}{cur_step}. Not (join_vars={:?}) -> join=AntiJoin, est_cost={best_cost}:",
+                        join_vars
+                    );
+                    let mut n_bound = bound_set.clone();
+                    self.explain_clauses(
+                        sub,
+                        &mut n_bound,
+                        interner,
+                        ctx,
+                        rules,
+                        indent + 2,
+                        step_num,
+                        out,
+                    )?;
+                }
+                WhereClause::Subquery {
+                    inputs, binding, ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "{pad}{cur_step}. CorrelatedMemoizedSubquery inputs={:?} binding={:?} est_cost={best_cost}",
+                        inputs, binding
+                    );
+                }
+            }
+
+            if !matches!(clause, WhereClause::Not { .. }) {
+                bound_set.extend(positive_vars_per_clause[chosen_idx].iter().copied());
+            }
+        }
+
+        Ok(())
     }
 
     fn execute_to_projected(

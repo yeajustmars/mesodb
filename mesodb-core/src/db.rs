@@ -127,6 +127,32 @@ async fn execute_query_on_view(
     planner.execute(&ast).await
 }
 
+fn explain_query_on_view(
+    view: &WorldView,
+    query_str: &str,
+    options: QueryOptions,
+) -> Result<String> {
+    let mut ast = parser::parse_query(query_str)?;
+    normalize_parsed_query(&mut ast);
+
+    let ruleset = match &options.rules {
+        Some(r) => Some(parser::parse_ruleset(r)?),
+        None => None,
+    };
+
+    let planner = QueryPlanner::new(
+        view,
+        options.format,
+        options.as_of,
+        options.as_of_tx,
+        options.history,
+        ruleset,
+        &options.inputs,
+    );
+
+    planner.explain(&ast)
+}
+
 /// Transient, `IndexManager`-backed read view hydrated from `WorldView.ram_batches`
 /// + persisted Tier-1 snapshots for exact `Transactor`-parity validation inside `db.with()`.
 struct WorldViewTxReader<'a> {
@@ -1943,6 +1969,12 @@ impl MesoDb {
         execute_query_on_view(&view, query_str, options).await
     }
 
+    /// Builds and formats the chosen logical/physical execution plan without executing scans.
+    pub fn explain(&self, query_str: &str, options: QueryOptions) -> Result<String> {
+        let view = self.world_view.read().clone();
+        explain_query_on_view(&view, query_str, options)
+    }
+
     pub async fn query_native(
         &self,
         query_str: &str,
@@ -2241,6 +2273,11 @@ impl SpeculativeDb {
         options: QueryOptions,
     ) -> Result<Vec<RecordBatch>> {
         execute_query_on_view(&self.view, query_str, options).await
+    }
+
+    /// Builds and formats the chosen logical/physical execution plan without executing scans.
+    pub fn explain(&self, query_str: &str, options: QueryOptions) -> Result<String> {
+        explain_query_on_view(&self.view, query_str, options)
     }
 
     pub async fn query_native(
