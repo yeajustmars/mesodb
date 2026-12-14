@@ -2,13 +2,16 @@
 
 use ahash::{AHashMap, AHashSet};
 use arrow::array::StringArray as ArrowStringArray;
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 use crate::{
-    ast::{PullAttribute, PullPattern, PullRecursion},
+    ast::{PullAttrSpec, PullAttribute, PullPattern, PullRecursion, Term},
     db::{OutputFormat, WorldView},
     error::MesoError,
-    schema::{Cardinality, SchemaMap},
+    schema::{Attribute, Cardinality, SchemaMap, ValueType},
     temporal::{self, ScanFilter},
     types::{AttributeId, EntityId, Value, canonicalize_f64, format_decimal},
 };
@@ -24,6 +27,12 @@ enum PullDocValue {
     Scalar(Value),
     Object(BTreeMap<String, PullDocValue>),
     Many(Vec<PullDocValue>),
+}
+
+struct PullContext {
+    many_attrs: AHashSet<AttributeId>,
+    entity_cache: AHashMap<EntityId, Vec<(AttributeId, Value)>>,
+    reverse_cache: AHashMap<AttributeId, AHashMap<EntityId, Vec<EntityId>>>,
 }
 
 pub struct PullEngine<'a> {
@@ -80,24 +89,21 @@ impl<'a> PullEngine<'a> {
             AHashSet::new()
         };
 
-        let mut entity_cache: AHashMap<EntityId, Vec<(AttributeId, Value)>> = AHashMap::new();
-        self.prefetch_entities(entity_ids, &many_attrs, &mut entity_cache)?;
+        let mut ctx = PullContext {
+            many_attrs,
+            entity_cache: AHashMap::new(),
+            reverse_cache: AHashMap::new(),
+        };
+        self.prefetch_entities(entity_ids, &mut ctx)?;
 
         let mut results = Vec::with_capacity(entity_ids.len());
         let mut built_docs: AHashMap<EntityId, BTreeMap<String, PullDocValue>> =
-            AHashMap::with_capacity(entity_cache.len());
+            AHashMap::with_capacity(ctx.entity_cache.len());
 
         for &e in entity_ids {
             if !built_docs.contains_key(&e) {
                 let mut ancestors = HashSet::new();
-                let doc = self.build_entity_doc(
-                    e,
-                    pattern,
-                    0,
-                    &mut ancestors,
-                    &many_attrs,
-                    &mut entity_cache,
-                )?;
+                let doc = self.build_entity_doc(e, pattern, 0, &mut ancestors, &mut ctx)?;
                 built_docs.insert(e, doc);
             }
 
@@ -135,13 +141,12 @@ impl<'a> PullEngine<'a> {
     fn prefetch_entities(
         &self,
         e_ids: &[EntityId],
-        many_attrs: &AHashSet<AttributeId>,
-        cache: &mut AHashMap<EntityId, Vec<(AttributeId, Value)>>,
+        ctx: &mut PullContext,
     ) -> Result<(), MesoError> {
         let mut missing = Vec::new();
         let mut missing_set = AHashSet::new();
         for &e in e_ids {
-            if !cache.contains_key(&e) && missing_set.insert(e) {
+            if !ctx.entity_cache.contains_key(&e) && missing_set.insert(e) {
                 missing.push(e);
             }
         }
@@ -153,7 +158,7 @@ impl<'a> PullEngine<'a> {
         if !self.is_time_travel() {
             for e in missing {
                 let pairs = self.view.now_scan_entity(e)?;
-                cache.insert(e, pairs);
+                ctx.entity_cache.insert(e, pairs);
             }
             return Ok(());
         }
@@ -171,11 +176,11 @@ impl<'a> PullEngine<'a> {
                     &self.view.compacted_files,
                     &self.view.volatile_files,
                     &self.view.ram_batches,
-                    many_attrs,
+                    &ctx.many_attrs,
                     &filter,
                 )?;
                 let pairs = rows.into_iter().map(|r| (r.a, r.v)).collect();
-                cache.insert(e, pairs);
+                ctx.entity_cache.insert(e, pairs);
             }
         } else {
             let mut min_e = u64::MAX;
@@ -183,7 +188,7 @@ impl<'a> PullEngine<'a> {
             for &e in &missing {
                 min_e = min_e.min(e);
                 max_e = max_e.max(e);
-                cache.insert(e, Vec::new());
+                ctx.entity_cache.insert(e, Vec::new());
             }
 
             let filter = ScanFilter {
@@ -197,13 +202,13 @@ impl<'a> PullEngine<'a> {
                 &self.view.compacted_files,
                 &self.view.volatile_files,
                 &self.view.ram_batches,
-                many_attrs,
+                &ctx.many_attrs,
                 &filter,
             )?;
 
             for row in rows {
                 if missing_set.contains(&row.e)
-                    && let Some(vec) = cache.get_mut(&row.e)
+                    && let Some(vec) = ctx.entity_cache.get_mut(&row.e)
                 {
                     vec.push((row.a, row.v));
                 }
@@ -213,14 +218,115 @@ impl<'a> PullEngine<'a> {
         Ok(())
     }
 
+    fn resolve_reverse_attr(
+        &self,
+        spec: &PullAttrSpec,
+    ) -> Result<Option<Arc<Attribute>>, MesoError> {
+        let forward_ident = spec.forward_ident();
+        let Some(attr) = self.schema.get_by_ident(forward_ident.as_ref()) else {
+            return Ok(None);
+        };
+        if attr.value_type != ValueType::Ref {
+            return Err(MesoError::InvalidQuery(format!(
+                "Reverse pull attribute '{}' requires a Ref attribute, but '{}' has type {:?}",
+                spec.ident, attr.ident, attr.value_type
+            )));
+        }
+        Ok(Some(attr))
+    }
+
+    fn fetch_reverse_refs(
+        &self,
+        target_e: EntityId,
+        forward_attr_id: AttributeId,
+        ctx: &mut PullContext,
+    ) -> Result<Vec<EntityId>, MesoError> {
+        if !self.is_time_travel() {
+            let mut sources = self.view.now_get_reverse_refs(target_e, forward_attr_id)?;
+            sources.sort_unstable();
+            sources.dedup();
+            return Ok(sources);
+        }
+
+        if !ctx.reverse_cache.contains_key(&forward_attr_id) {
+            let filter = ScanFilter {
+                attr_id: Some(forward_attr_id),
+                valid_at: self.as_of,
+                as_of_tx: self.as_of_tx,
+                history: false,
+                ..Default::default()
+            };
+            let rows = temporal::scan_temporal(
+                &self.view.compacted_files,
+                &self.view.volatile_files,
+                &self.view.ram_batches,
+                &ctx.many_attrs,
+                &filter,
+            )?;
+
+            let mut by_target: AHashMap<EntityId, Vec<EntityId>> = AHashMap::new();
+            for row in rows {
+                if let Value::Ref(ref_target) = row.v {
+                    by_target.entry(ref_target).or_default().push(row.e);
+                }
+            }
+            for sources in by_target.values_mut() {
+                sources.sort_unstable();
+                sources.dedup();
+            }
+            ctx.reverse_cache.insert(forward_attr_id, by_target);
+        }
+
+        Ok(ctx
+            .reverse_cache
+            .get(&forward_attr_id)
+            .and_then(|m| m.get(&target_e))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn term_to_pull_doc(term: &Term) -> Result<PullDocValue, MesoError> {
+        match term {
+            Term::Boolean(b) => Ok(PullDocValue::Scalar(Value::Boolean(*b))),
+            Term::Integer(i) => Ok(PullDocValue::Scalar(Value::Int64(*i))),
+            Term::Float(f) => Ok(PullDocValue::Scalar(Value::Float64(*f))),
+            Term::String(s) => Ok(PullDocValue::Scalar(Value::String(s.clone()))),
+            Term::Keyword(k) => Ok(PullDocValue::Scalar(Value::Keyword(k.clone()))),
+            Term::Timestamp(t) => Ok(PullDocValue::Scalar(Value::Timestamp(*t))),
+            Term::Uuid(u) => Ok(PullDocValue::Scalar(Value::Uuid(*u))),
+            Term::Vector(elems) => {
+                let mut items = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    items.push(Self::term_to_pull_doc(elem)?);
+                }
+                Ok(PullDocValue::Many(items))
+            }
+            other => Err(MesoError::InvalidQuery(format!(
+                "Unsupported :default literal in pull pattern: {other:?}"
+            ))),
+        }
+    }
+
+    fn apply_default(
+        doc: &mut BTreeMap<String, PullDocValue>,
+        spec: &PullAttrSpec,
+    ) -> Result<(), MesoError> {
+        if let Some(ref default_term) = spec.default {
+            doc.insert(
+                spec.output_key().to_string(),
+                Self::term_to_pull_doc(default_term)?,
+            );
+        }
+        Ok(())
+    }
+
     fn build_entity_doc(
         &self,
         e: EntityId,
         pattern: &PullPattern,
         depth: usize,
         ancestors: &mut HashSet<(u64, usize)>,
-        many_attrs: &AHashSet<AttributeId>,
-        cache: &mut AHashMap<EntityId, Vec<(AttributeId, Value)>>,
+        ctx: &mut PullContext,
     ) -> Result<BTreeMap<String, PullDocValue>, MesoError> {
         if depth >= MAX_PULL_DEPTH {
             return Ok(BTreeMap::new());
@@ -232,106 +338,195 @@ impl<'a> PullEngine<'a> {
         }
 
         let res = (|| {
-            if !cache.contains_key(&e) {
-                self.prefetch_entities(&[e], many_attrs, cache)?;
+            if !ctx.entity_cache.contains_key(&e) {
+                self.prefetch_entities(&[e], ctx)?;
             }
 
             let mut requested_wildcard = false;
-            let mut requested_simples: AHashSet<&str> = AHashSet::new();
-            let mut requested_maps: AHashMap<&str, &PullPattern> = AHashMap::new();
+            let mut unaliased_explicit_forwards: AHashSet<&str> = AHashSet::new();
 
             for attr in &pattern.0 {
                 match attr {
                     PullAttribute::Wildcard => requested_wildcard = true,
-                    PullAttribute::Simple(spec) => {
-                        requested_simples.insert(spec.ident.as_str());
-                    }
-                    PullAttribute::Map(spec, PullRecursion::SubPattern(sub)) => {
-                        requested_maps.insert(spec.ident.as_str(), sub);
-                    }
-                    PullAttribute::Map(_, PullRecursion::Bounded(_) | PullRecursion::Unbounded) => {
+                    PullAttribute::Simple(spec) | PullAttribute::Map(spec, _) => {
+                        if !spec.is_reverse && spec.alias.is_none() {
+                            unaliased_explicit_forwards.insert(spec.ident.as_str());
+                        }
                     }
                 }
             }
 
-            let pairs = cache.get(&e).cloned().unwrap_or_default();
-
-            // Batch-prefetch any referenced child entities before recursing
-            if !requested_maps.is_empty() && depth + 1 < MAX_PULL_DEPTH {
-                let mut child_ids = Vec::new();
-                for &(a_id, ref val) in &pairs {
-                    if let Value::Ref(target_e) = val
-                        && let Some(meta) = self.schema.get_by_id(a_id)
-                        && requested_maps.contains_key(meta.ident.as_str())
-                    {
-                        child_ids.push(*target_e);
-                    }
-                }
-                if !child_ids.is_empty() {
-                    self.prefetch_entities(&child_ids, many_attrs, cache)?;
-                }
+            // Group entity's forward datoms by AttributeId for O(1) pattern-driven lookup
+            let pairs = ctx.entity_cache.get(&e).cloned().unwrap_or_default();
+            let mut grouped: AHashMap<AttributeId, Vec<Value>> = AHashMap::new();
+            for (a_id, val) in pairs {
+                grouped.entry(a_id).or_default().push(val);
             }
 
             let mut doc: BTreeMap<String, PullDocValue> = BTreeMap::new();
-            let mut seen_many_refs: AHashMap<AttributeId, AHashSet<EntityId>> = AHashMap::new();
 
-            for (a_id, val) in pairs {
-                let Some(attr_meta) = self.schema.get_by_id(a_id) else {
-                    continue;
-                };
-                let ident = attr_meta.ident.as_str();
+            // 1. Evaluate `[*]` wildcard first (explicit unaliased specs override below)
+            if requested_wildcard {
+                doc.insert(":db/id".to_string(), PullDocValue::Scalar(Value::Ref(e)));
 
-                if let Some(&sub_pattern) = requested_maps.get(ident) {
-                    if let Value::Ref(target_e) = val {
-                        if attr_meta.cardinality == Cardinality::Many {
-                            if !seen_many_refs.entry(a_id).or_default().insert(target_e) {
+                for (&a_id, raw_vals) in &grouped {
+                    let Some(attr_meta) = self.schema.get_by_id(a_id) else {
+                        continue;
+                    };
+                    if unaliased_explicit_forwards.contains(attr_meta.ident.as_str()) {
+                        continue;
+                    }
+                    if attr_meta.cardinality == Cardinality::Many {
+                        let mut vals = raw_vals.clone();
+                        vals.sort();
+                        vals.dedup();
+                        let items = vals.into_iter().map(PullDocValue::Scalar).collect();
+                        doc.insert(attr_meta.ident.clone(), PullDocValue::Many(items));
+                    } else if let Some(val) = raw_vals.last() {
+                        doc.insert(attr_meta.ident.clone(), PullDocValue::Scalar(val.clone()));
+                    }
+                }
+            }
+
+            // 2. Evaluate explicit pattern items in order
+            for attr in &pattern.0 {
+                match attr {
+                    PullAttribute::Wildcard => {}
+                    PullAttribute::Simple(spec) => {
+                        if !spec.is_reverse && spec.ident == ":db/id" {
+                            doc.insert(
+                                spec.output_key().to_string(),
+                                PullDocValue::Scalar(Value::Ref(e)),
+                            );
+                            continue;
+                        }
+
+                        if spec.is_reverse {
+                            let Some(forward_attr) = self.resolve_reverse_attr(spec)? else {
+                                Self::apply_default(&mut doc, spec)?;
+                                continue;
+                            };
+                            let mut sources = self.fetch_reverse_refs(e, forward_attr.id, ctx)?;
+                            if sources.is_empty() {
+                                Self::apply_default(&mut doc, spec)?;
                                 continue;
                             }
-                            let sub_doc = self.build_entity_doc(
-                                target_e,
-                                sub_pattern,
-                                depth + 1,
-                                ancestors,
-                                many_attrs,
-                                cache,
-                            )?;
-                            let entry = doc
-                                .entry(attr_meta.ident.clone())
-                                .or_insert_with(|| PullDocValue::Many(Vec::new()));
-                            if let PullDocValue::Many(items) = entry {
-                                items.push(PullDocValue::Object(sub_doc));
+                            if let Some(lim) = spec.limit {
+                                sources.truncate(lim);
                             }
-                        } else {
-                            let sub_doc = self.build_entity_doc(
-                                target_e,
-                                sub_pattern,
-                                depth + 1,
-                                ancestors,
-                                many_attrs,
-                                cache,
-                            )?;
-                            doc.insert(attr_meta.ident.clone(), PullDocValue::Object(sub_doc));
+                            let items = sources
+                                .into_iter()
+                                .map(|id| PullDocValue::Scalar(Value::Ref(id)))
+                                .collect();
+                            doc.insert(spec.output_key().to_string(), PullDocValue::Many(items));
+                            continue;
+                        }
+
+                        let Some(attr_meta) = self.schema.get_by_ident(&spec.ident) else {
+                            Self::apply_default(&mut doc, spec)?;
+                            continue;
+                        };
+                        let Some(raw_vals) = grouped.get(&attr_meta.id) else {
+                            Self::apply_default(&mut doc, spec)?;
+                            continue;
+                        };
+                        if raw_vals.is_empty() {
+                            Self::apply_default(&mut doc, spec)?;
+                            continue;
+                        }
+
+                        if attr_meta.cardinality == Cardinality::Many {
+                            let mut vals = raw_vals.clone();
+                            vals.sort();
+                            vals.dedup();
+                            if let Some(lim) = spec.limit {
+                                vals.truncate(lim);
+                            }
+                            let items = vals.into_iter().map(PullDocValue::Scalar).collect();
+                            doc.insert(spec.output_key().to_string(), PullDocValue::Many(items));
+                        } else if let Some(val) = raw_vals.last() {
+                            doc.insert(
+                                spec.output_key().to_string(),
+                                PullDocValue::Scalar(val.clone()),
+                            );
                         }
                     }
-                    continue;
-                }
+                    PullAttribute::Map(spec, recursion) => {
+                        let (is_multi, mut target_ids) = if spec.is_reverse {
+                            let Some(forward_attr) = self.resolve_reverse_attr(spec)? else {
+                                Self::apply_default(&mut doc, spec)?;
+                                continue;
+                            };
+                            (true, self.fetch_reverse_refs(e, forward_attr.id, ctx)?)
+                        } else {
+                            let Some(attr_meta) = self.schema.get_by_ident(&spec.ident) else {
+                                Self::apply_default(&mut doc, spec)?;
+                                continue;
+                            };
+                            let is_many = attr_meta.cardinality == Cardinality::Many;
+                            let mut refs = Vec::new();
+                            if let Some(raw_vals) = grouped.get(&attr_meta.id) {
+                                for val in raw_vals {
+                                    if let Value::Ref(target_e) = val {
+                                        refs.push(*target_e);
+                                    }
+                                }
+                            }
+                            refs.sort_unstable();
+                            refs.dedup();
+                            (is_many, refs)
+                        };
 
-                if !requested_wildcard && !requested_simples.contains(ident) {
-                    continue;
-                }
+                        if target_ids.is_empty() {
+                            Self::apply_default(&mut doc, spec)?;
+                            continue;
+                        }
 
-                let scalar = PullDocValue::Scalar(val);
-                if attr_meta.cardinality == Cardinality::Many {
-                    let entry = doc
-                        .entry(attr_meta.ident.clone())
-                        .or_insert_with(|| PullDocValue::Many(Vec::new()));
-                    if let PullDocValue::Many(items) = entry
-                        && !items.contains(&scalar)
-                    {
-                        items.push(scalar);
+                        if is_multi && let Some(lim) = spec.limit {
+                            target_ids.truncate(lim);
+                        }
+
+                        match recursion {
+                            PullRecursion::SubPattern(sub_pattern) => {
+                                if depth + 1 < MAX_PULL_DEPTH && !target_ids.is_empty() {
+                                    self.prefetch_entities(&target_ids, ctx)?;
+                                }
+
+                                if is_multi {
+                                    let mut items = Vec::with_capacity(target_ids.len());
+                                    for target_e in target_ids {
+                                        let sub_doc = self.build_entity_doc(
+                                            target_e,
+                                            sub_pattern,
+                                            depth + 1,
+                                            ancestors,
+                                            ctx,
+                                        )?;
+                                        items.push(PullDocValue::Object(sub_doc));
+                                    }
+                                    doc.insert(
+                                        spec.output_key().to_string(),
+                                        PullDocValue::Many(items),
+                                    );
+                                } else if let Some(&target_e) = target_ids.first() {
+                                    let sub_doc = self.build_entity_doc(
+                                        target_e,
+                                        sub_pattern,
+                                        depth + 1,
+                                        ancestors,
+                                        ctx,
+                                    )?;
+                                    doc.insert(
+                                        spec.output_key().to_string(),
+                                        PullDocValue::Object(sub_doc),
+                                    );
+                                }
+                            }
+                            PullRecursion::Bounded(_) | PullRecursion::Unbounded => {
+                                // Implemented in Chunk 3
+                            }
+                        }
                     }
-                } else {
-                    doc.insert(attr_meta.ident.clone(), scalar);
                 }
             }
 
@@ -439,8 +634,7 @@ impl<'a> PullEngine<'a> {
                     if k.starts_with(':') {
                         out.push_str(k);
                     } else {
-                        out.push(':');
-                        out.push_str(k);
+                        Self::write_escaped_str(k, false, out);
                     }
                     out.push(' ');
                     Self::write_edn(v, out);

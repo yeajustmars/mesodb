@@ -2667,6 +2667,16 @@ impl WorldView {
             }
         }
 
+        if !self.is_card_many(a) && !self.ram_overlay.eavt.is_empty() {
+            sources.retain(
+                |&source_e| match self.ram_overlay.eavt.get(&(source_e, a, 0)) {
+                    Some(Some(Value::Ref(curr_target))) => *curr_target == target_e,
+                    Some(_) => false,
+                    None => true,
+                },
+            );
+        }
+
         Ok(sources.into_iter().collect())
     }
 
@@ -2693,6 +2703,20 @@ impl WorldView {
             } else {
                 sources.remove(&(source_e, a));
             }
+        }
+
+        if !self.ram_overlay.eavt.is_empty() {
+            sources.retain(|&(source_e, a)| {
+                if self.is_card_many(a) {
+                    true
+                } else {
+                    match self.ram_overlay.eavt.get(&(source_e, a, 0)) {
+                        Some(Some(Value::Ref(curr_target))) => *curr_target == target_e,
+                        Some(_) => false,
+                        None => true,
+                    }
+                }
+            });
         }
 
         Ok(sources.into_iter().collect())
