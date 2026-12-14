@@ -67,7 +67,7 @@ fn unescape_edn_str(raw: &str) -> Result<Cow<'_, str>> {
     Ok(Cow::Owned(out))
 }
 
-fn parse_uuid_bytes(s: &str) -> Result<[u8; 16]> {
+pub(crate) fn parse_uuid_str(s: &str) -> std::result::Result<[u8; 16], String> {
     let bytes = s.as_bytes();
     if !s.is_ascii()
         || bytes.len() != 36
@@ -76,9 +76,7 @@ fn parse_uuid_bytes(s: &str) -> Result<[u8; 16]> {
         || bytes[18] != b'-'
         || bytes[23] != b'-'
     {
-        return Err(MesoError::Serialization(format!(
-            "Invalid #uuid format: {s}"
-        )));
+        return Err(format!("Invalid #uuid format: {s}"));
     }
     let mut out = [0u8; 16];
     let mut out_idx = 0;
@@ -89,12 +87,22 @@ fn parse_uuid_bytes(s: &str) -> Result<[u8; 16]> {
             continue;
         }
         let hex_pair = &s[i..i + 2];
-        out[out_idx] = u8::from_str_radix(hex_pair, 16)
-            .map_err(|_| MesoError::Serialization(format!("Invalid #uuid hex: {s}")))?;
+        out[out_idx] =
+            u8::from_str_radix(hex_pair, 16).map_err(|_| format!("Invalid #uuid hex: {s}"))?;
         out_idx += 1;
         i += 2;
     }
     Ok(out)
+}
+
+pub(crate) fn parse_inst_rfc3339_str(s: &str) -> std::result::Result<i64, String> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.timestamp_micros())
+        .map_err(|e| format!("Invalid #inst format: {e}"))
+}
+
+fn parse_uuid_bytes(s: &str) -> Result<[u8; 16]> {
+    parse_uuid_str(s).map_err(MesoError::Serialization)
 }
 
 struct EdnLexer<'a> {
@@ -214,10 +222,9 @@ impl<'a> EdnLexer<'a> {
                             ));
                         }
                         let dt_str = self.read_quoted_raw("Unterminated #inst literal")?;
-                        let dt = DateTime::parse_from_rfc3339(dt_str).map_err(|e| {
-                            MesoError::Serialization(format!("Invalid #inst format: {e}"))
-                        })?;
-                        Ok(Some(RawToken::Inst(dt.timestamp_micros())))
+                        let micros =
+                            parse_inst_rfc3339_str(dt_str).map_err(MesoError::Serialization)?;
+                        Ok(Some(RawToken::Inst(micros)))
                     }
                     "uuid" => {
                         self.skip_whitespace_and_commas();

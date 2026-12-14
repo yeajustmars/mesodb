@@ -189,7 +189,7 @@ impl<'a> QueryPlanner<'a> {
             || !query
                 .find
                 .iter()
-                .all(|f| matches!(f, FindSpec::Aggregate(_, _)))
+                .all(|f| matches!(f, FindSpec::Aggregate { param: None, .. }))
         {
             return Ok(None);
         }
@@ -200,6 +200,7 @@ impl<'a> QueryPlanner<'a> {
             v: Term::Variable(v_var),
             tx: None,
             op: None,
+            src: None,
         } = &query.where_clauses[0]
         else {
             return Ok(None);
@@ -222,7 +223,7 @@ impl<'a> QueryPlanner<'a> {
         let mut specs: Vec<(String, AggKind, SourceSlot)> = Vec::with_capacity(query.find.len());
         let mut needs_val = false;
         for fs in &query.find {
-            if let FindSpec::Aggregate(func, var) = fs {
+            if let FindSpec::Aggregate { func, arg: var, .. } = fs {
                 let kind = AggKind::parse(func)?;
                 let slot = if var == e_var {
                     SourceSlot::Entity
@@ -772,6 +773,8 @@ impl<'a> QueryPlanner<'a> {
                     .is_some_and(|jvs| jvs.iter().any(|v| is_var_bound(v)));
                 Ok(Some(if any_bound { 100 } else { 5_000 }))
             }
+            WhereClause::And(_) => Ok(Some(50)), // TODO: review this hard-coded value
+            WhereClause::Subquery { .. } => Ok(Some(200)), // TODO: review this hard-coded value
         }
     }
 
@@ -794,7 +797,14 @@ impl<'a> QueryPlanner<'a> {
                 binding,
             } => eval_function_clause(&current_rel, fn_name, args, binding.as_ref(), interner),
 
-            WhereClause::DataPattern { e, a, v, tx, op } => self.execute_data_pattern(
+            WhereClause::DataPattern {
+                src: _,
+                e,
+                a,
+                v,
+                tx,
+                op,
+            } => self.execute_data_pattern(
                 e,
                 a,
                 v,
@@ -1079,6 +1089,12 @@ impl<'a> QueryPlanner<'a> {
 
                 anti_join(&current_rel, &inner_rel, &corr_vars)
             }
+            WhereClause::And(_) => Err(MesoError::PlanError(
+                "And clause execution is not yet implemented".into(),
+            )),
+            WhereClause::Subquery { .. } => Err(MesoError::PlanError(
+                "Subquery execution is not yet implemented".into(),
+            )),
         }
     }
 
@@ -2294,12 +2310,16 @@ fn clauses_use_tx_or_op(clauses: &[WhereClause]) -> bool {
                     return true;
                 }
             }
-            WhereClause::Or { clauses: sub, .. } | WhereClause::Not { clauses: sub, .. } => {
+            WhereClause::Or { clauses: sub, .. }
+            | WhereClause::Not { clauses: sub, .. }
+            | WhereClause::And(sub) => {
                 if clauses_use_tx_or_op(sub) {
                     return true;
                 }
             }
-            WhereClause::RuleExpr { .. } | WhereClause::Function { .. } => {}
+            WhereClause::RuleExpr { .. }
+            | WhereClause::Function { .. }
+            | WhereClause::Subquery { .. } => {}
         }
     }
     false
@@ -2474,7 +2494,9 @@ fn collect_positive_vars_in_clause(
     out: &mut AHashSet<VarId>,
 ) -> Result<(), MesoError> {
     match clause {
-        WhereClause::DataPattern { e, a, v, tx, op } => {
+        WhereClause::DataPattern {
+            e, a, v, tx, op, ..
+        } => {
             for t in [Some(e), Some(a), Some(v), tx.as_ref(), op.as_ref()]
                 .into_iter()
                 .flatten()
@@ -2499,7 +2521,7 @@ fn collect_positive_vars_in_clause(
             }
             if let Some(b) = binding {
                 match b {
-                    crate::ast::Binding::Scalar(v) => {
+                    crate::ast::Binding::Scalar(v) | crate::ast::Binding::Collection(v) => {
                         out.insert(interner.get_or_intern(v)?);
                     }
                     crate::ast::Binding::Tuple(vs) | crate::ast::Binding::Relation(vs) => {
@@ -2540,6 +2562,30 @@ fn collect_positive_vars_in_clause(
                 collect_positive_vars_in_clause(c, interner, &mut dummy)?;
             }
         }
+        WhereClause::And(sub) => {
+            for c in sub {
+                collect_positive_vars_in_clause(c, interner, out)?;
+            }
+        }
+        WhereClause::Subquery {
+            inputs, binding, ..
+        } => {
+            for arg in inputs {
+                if let Term::Variable(name) = arg {
+                    let _ = interner.get_or_intern(name)?;
+                }
+            }
+            match binding {
+                crate::ast::Binding::Scalar(v) | crate::ast::Binding::Collection(v) => {
+                    out.insert(interner.get_or_intern(v)?);
+                }
+                crate::ast::Binding::Tuple(vs) | crate::ast::Binding::Relation(vs) => {
+                    for v in vs {
+                        out.insert(interner.get_or_intern(v)?);
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -2554,7 +2600,9 @@ fn collect_all_var_names_in_clauses(clauses: &[WhereClause], out: &mut Vec<Strin
 
     for clause in clauses {
         match clause {
-            WhereClause::DataPattern { e, a, v, tx, op } => {
+            WhereClause::DataPattern {
+                e, a, v, tx, op, ..
+            } => {
                 for t in [Some(e), Some(a), Some(v), tx.as_ref(), op.as_ref()]
                     .into_iter()
                     .flatten()
@@ -2579,7 +2627,9 @@ fn collect_all_var_names_in_clauses(clauses: &[WhereClause], out: &mut Vec<Strin
                 }
                 if let Some(b) = binding {
                     match b {
-                        crate::ast::Binding::Scalar(s) => push_unique(out, s),
+                        crate::ast::Binding::Scalar(s) | crate::ast::Binding::Collection(s) => {
+                            push_unique(out, s);
+                        }
                         crate::ast::Binding::Tuple(vs) | crate::ast::Binding::Relation(vs) => {
                             for s in vs {
                                 push_unique(out, s);
@@ -2602,6 +2652,28 @@ fn collect_all_var_names_in_clauses(clauses: &[WhereClause], out: &mut Vec<Strin
                     }
                 }
                 collect_all_var_names_in_clauses(sub, out);
+            }
+            WhereClause::And(sub) => {
+                collect_all_var_names_in_clauses(sub, out);
+            }
+            WhereClause::Subquery {
+                inputs, binding, ..
+            } => {
+                for arg in inputs {
+                    if let Term::Variable(s) = arg {
+                        push_unique(out, s);
+                    }
+                }
+                match binding {
+                    crate::ast::Binding::Scalar(s) | crate::ast::Binding::Collection(s) => {
+                        push_unique(out, s);
+                    }
+                    crate::ast::Binding::Tuple(vs) | crate::ast::Binding::Relation(vs) => {
+                        for s in vs {
+                            push_unique(out, s);
+                        }
+                    }
+                }
             }
         }
     }
@@ -2824,7 +2896,9 @@ fn count_stratum_rule_calls(clauses: &[WhereClause], stratum_set: &AHashSet<&str
                     count += 1;
                 }
             }
-            WhereClause::Or { clauses: sub, .. } | WhereClause::Not { clauses: sub, .. } => {
+            WhereClause::Or { clauses: sub, .. }
+            | WhereClause::Not { clauses: sub, .. }
+            | WhereClause::And(sub) => {
                 count += count_stratum_rule_calls(sub, stratum_set);
             }
             _ => {}
@@ -2856,7 +2930,9 @@ fn collect_referenced_rules(clauses: &[WhereClause], out: &mut Vec<String>) {
                     out.push(rule_name.clone());
                 }
             }
-            WhereClause::Or { clauses: sub, .. } | WhereClause::Not { clauses: sub, .. } => {
+            WhereClause::Or { clauses: sub, .. }
+            | WhereClause::Not { clauses: sub, .. }
+            | WhereClause::And(sub) => {
                 collect_referenced_rules(sub, out);
             }
             _ => {}

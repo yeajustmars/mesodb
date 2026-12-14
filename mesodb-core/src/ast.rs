@@ -8,14 +8,19 @@ pub enum Term {
     Integer(i64),
     Float(f64),
     Boolean(bool),
+    Timestamp(i64),
+    Uuid([u8; 16]),
     Blank,
     DataSource(String),
+    LookupRef(String, Box<Term>),
+    Vector(Vec<Term>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Binding {
     Scalar(String),
     Tuple(Vec<String>),
+    Collection(String),
     Relation(Vec<String>),
 }
 
@@ -29,11 +34,45 @@ pub enum PullAttribute {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PullPattern(pub Vec<PullAttribute>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FindReturnShape {
+    #[default]
+    Relation,
+    Scalar,
+    Collection,
+    Tuple,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReturnKeys {
+    Keys(Vec<String>),
+    Strs(Vec<String>),
+    Syms(Vec<String>),
+}
+
+impl ReturnKeys {
+    pub fn names(&self) -> &[String] {
+        match self {
+            ReturnKeys::Keys(v) | ReturnKeys::Strs(v) | ReturnKeys::Syms(v) => v,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortDir {
+    Asc,
+    Desc,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum FindSpec {
     Variable(String),
     Pull(String, PullPattern),
-    Aggregate(String, String),
+    Aggregate {
+        func: String,
+        arg: String,
+        param: Option<usize>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +87,7 @@ pub enum InSpec {
 #[derive(Debug, Clone, PartialEq)]
 pub enum WhereClause {
     DataPattern {
+        src: Option<String>,
         e: Term,
         a: Term,
         v: Term,
@@ -63,6 +103,7 @@ pub enum WhereClause {
         args: Vec<Term>,
         binding: Option<Binding>,
     },
+    And(Vec<WhereClause>),
     Or {
         join_vars: Option<Vec<String>>,
         clauses: Vec<WhereClause>,
@@ -70,6 +111,11 @@ pub enum WhereClause {
     Not {
         join_vars: Option<Vec<String>>,
         clauses: Vec<WhereClause>,
+    },
+    Subquery {
+        query: Box<Query>,
+        inputs: Vec<Term>,
+        binding: Binding,
     },
 }
 
@@ -93,6 +139,13 @@ pub struct RuleSet {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Query {
     pub find: Vec<FindSpec>,
+    pub find_shape: FindReturnShape,
+    pub return_keys: Option<ReturnKeys>,
+    pub with_vars: Vec<String>,
     pub in_vars: Option<Vec<InSpec>>,
     pub where_clauses: Vec<WhereClause>,
+    pub order_by: Vec<(String, SortDir)>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub timeout_ms: Option<u64>,
 }

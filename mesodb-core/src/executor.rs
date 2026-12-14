@@ -665,7 +665,11 @@ pub fn eval_function_clause(
             Term::String(s) => resolved_args.push(ResolvedArg::Const(Value::String(s.clone()))),
             Term::Boolean(b) => resolved_args.push(ResolvedArg::Const(Value::Boolean(*b))),
             Term::Keyword(k) => resolved_args.push(ResolvedArg::Const(Value::Keyword(k.clone()))),
-            Term::Blank | Term::DataSource(_) => resolved_args.push(ResolvedArg::Unbound),
+            Term::Timestamp(t) => resolved_args.push(ResolvedArg::Const(Value::Timestamp(*t))),
+            Term::Uuid(u) => resolved_args.push(ResolvedArg::Const(Value::Uuid(*u))),
+            Term::Blank | Term::DataSource(_) | Term::LookupRef(_, _) | Term::Vector(_) => {
+                resolved_args.push(ResolvedArg::Unbound)
+            }
         }
     }
 
@@ -778,6 +782,9 @@ pub fn eval_function_clause(
 
             Ok(out)
         }
+        Some(Binding::Collection(_)) => Err(MesoError::PlanError(
+            "Collection function binding is not yet implemented".into(),
+        )),
         Some(Binding::Relation(var_names)) => {
             let mut target_cols: Vec<(VarId, Option<usize>)> = Vec::with_capacity(var_names.len());
             let mut out_vars = rel.vars.clone();
@@ -1406,7 +1413,7 @@ pub fn materialize_query_output(
 
     let has_agg = find_specs
         .iter()
-        .any(|fs| matches!(fs, FindSpec::Aggregate(_, _)));
+        .any(|fs| matches!(fs, FindSpec::Aggregate { .. }));
 
     // Validate all `:find` and `Aggregate` variables are bound in `rel` upfront
     enum ResolvedFind<'a> {
@@ -1469,7 +1476,11 @@ pub fn materialize_query_output(
                     });
                 }
             }
-            FindSpec::Aggregate(func, v) => {
+            FindSpec::Aggregate {
+                func,
+                arg: v,
+                param: _,
+            } => {
                 let kind = AggKind::parse(func)?;
                 let vid = interner.lookup(v).ok_or_else(|| {
                     MesoError::PlanError(format!("Unbound aggregate variable: {}", v))
