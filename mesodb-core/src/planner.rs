@@ -15,10 +15,10 @@ use crate::{
     db::{OutputFormat, QueryInput, WorldView},
     error::MesoError,
     executor::{
-        AggAccumulator, AggKind, Relation, VarId, VarInterner, anti_join_with_deadline,
-        check_deadline, compare_values_pred, eval_function_clause, hash_join_with_deadline,
-        project_query_rows, rows_to_record_batches, union_relations_dedup, value_as_entity_id,
-        values_join_equal, values_pred_equal, values_to_arrow_column,
+        AggAccumulator, AggKind, ProjectedOutput, Relation, VarId, VarInterner,
+        anti_join_with_deadline, check_deadline, compare_values_pred, eval_function_clause,
+        hash_join_with_deadline, project_query_rows, rows_to_record_batches, union_relations_dedup,
+        value_as_entity_id, values_join_equal, values_pred_equal, values_to_arrow_column,
     },
     page::{AevtKey, EavtKey, encode_value_sort_key},
     schema::{Attribute, Cardinality, SchemaMap, ValueType},
@@ -74,6 +74,108 @@ struct RangeBound {
     val: Value,
 }
 
+#[derive(Clone)]
+enum ViewHandle<'a> {
+    Borrowed(&'a WorldView),
+    Owned(Arc<WorldView>),
+}
+
+impl<'a> ViewHandle<'a> {
+    #[inline]
+    fn as_ref(&self) -> &WorldView {
+        match self {
+            ViewHandle::Borrowed(v) => v,
+            ViewHandle::Owned(arc) => arc.as_ref(),
+        }
+    }
+
+    fn to_arc(&self) -> Arc<WorldView> {
+        match self {
+            ViewHandle::Borrowed(v) => Arc::new((*v).clone()),
+            ViewHandle::Owned(arc) => Arc::clone(arc),
+        }
+    }
+}
+
+struct DbSourceCtx<'a> {
+    view: ViewHandle<'a>,
+    active_schema: Arc<SchemaMap>,
+    many_attrs: AHashSet<AttributeId>,
+}
+
+impl<'a> DbSourceCtx<'a> {
+    fn from_view(
+        view: ViewHandle<'a>,
+        as_of: Option<i64>,
+        as_of_tx: Option<u64>,
+        use_now_indexes: bool,
+    ) -> Self {
+        let active_schema = resolve_active_schema_for_view(view.as_ref(), as_of, as_of_tx);
+        let many_attrs = if use_now_indexes {
+            AHashSet::new()
+        } else {
+            view.as_ref()
+                .schema
+                .many_attribute_ids()
+                .into_iter()
+                .collect()
+        };
+        Self {
+            view,
+            active_schema,
+            many_attrs,
+        }
+    }
+
+    #[inline]
+    fn view(&self) -> &WorldView {
+        self.view.as_ref()
+    }
+}
+
+struct DbEnv<'a> {
+    default_name: String,
+    sources: AHashMap<String, DbSourceCtx<'a>>,
+}
+
+impl<'a> DbEnv<'a> {
+    fn get(&self, src: Option<&str>) -> Result<&DbSourceCtx<'a>, MesoError> {
+        let name = src.unwrap_or(self.default_name.as_str());
+        self.sources
+            .get(name)
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown database source: {}", name)))
+    }
+
+    fn default_ctx(&self) -> Result<&DbSourceCtx<'a>, MesoError> {
+        self.get(None)
+    }
+}
+
+struct ExecCtx<'a> {
+    db_env: DbEnv<'a>,
+    use_now_indexes: bool,
+    ruleset: Option<RuleSet>,
+    deadline: Option<Instant>,
+}
+
+fn resolve_active_schema_for_view(
+    view: &WorldView,
+    as_of: Option<i64>,
+    as_of_tx: Option<u64>,
+) -> Arc<SchemaMap> {
+    if let Some(t) = as_of {
+        let tx = view.timeline.tx_for_timestamp(t);
+        if view.timeline.latest_tx() > 0 {
+            return view.timeline.get_schema_at(tx);
+        }
+    } else if let Some(tx) = as_of_tx
+        && view.timeline.latest_tx() > 0
+    {
+        return view.timeline.get_schema_at(tx);
+    }
+    Arc::clone(&view.schema)
+}
+
 pub struct QueryPlanner<'a> {
     pub view: &'a WorldView,
     pub format: OutputFormat,
@@ -110,80 +212,87 @@ impl<'a> QueryPlanner<'a> {
     }
 
     pub fn execute_sync(&self, query: &Query) -> Result<Vec<RecordBatch>, MesoError> {
-        let deadline = match query.timeout_ms {
-            Some(0) => return Err(MesoError::InvalidQuery("Query timed out".into())),
-            Some(ms) => Some(Instant::now() + Duration::from_millis(ms)),
-            None => None,
-        };
-
-        let active_schema = self.resolve_active_schema();
-        let use_now_indexes = !self.history
-            && self.as_of.is_none()
-            && self.as_of_tx.is_none()
-            && !query_uses_tx_or_op(query, self.ruleset.as_ref());
-
-        let many_attrs: AHashSet<AttributeId> = if use_now_indexes {
-            AHashSet::new()
-        } else {
-            self.view.schema.many_attribute_ids().into_iter().collect()
-        };
+        let deadline = compute_deadline(None, query.timeout_ms)?;
 
         // Check single-DataPattern ungrouped aggregate register fast-path first
-        if use_now_indexes
+        // (only valid when no `:in` / inputs / ruleset exist, so `$` is always `self.view`)
+        let use_now_fast = !self.history
+            && self.as_of.is_none()
+            && self.as_of_tx.is_none()
             && query.in_vars.is_none()
             && self.inputs.is_empty()
             && self.ruleset.is_none()
-            && let Some(batches) = self.try_aggregate_scan_fast_path(query, &active_schema)?
-        {
-            return Ok(batches);
+            && !query_uses_tx_or_op(query, None);
+        if use_now_fast {
+            let active_schema = self.resolve_active_schema();
+            if let Some(batches) = self.try_aggregate_scan_fast_path(query, &active_schema)? {
+                return Ok(batches);
+            }
         }
 
-        let mut interner = VarInterner::new();
-        let init_rel = self.bind_in_clause(query, &mut interner, deadline)?;
+        let projected = self.execute_to_projected(query, deadline)?;
+        rows_to_record_batches(&projected)
+    }
 
-        let rules = if let Some(rs) = &self.ruleset {
-            self.evaluate_ruleset(rs, &active_schema, use_now_indexes, &many_attrs, deadline)?
+    fn execute_to_projected(
+        &self,
+        query: &Query,
+        outer_deadline: Option<Instant>,
+    ) -> Result<ProjectedOutput, MesoError> {
+        let deadline = compute_deadline(outer_deadline, query.timeout_ms)?;
+
+        let mut interner = VarInterner::new();
+        let (init_rel, raw_dbs, default_db_name, effective_ruleset) =
+            self.bind_in_clause(query, &mut interner, deadline)?;
+
+        let use_now_indexes = !self.history
+            && self.as_of.is_none()
+            && self.as_of_tx.is_none()
+            && !query_uses_tx_or_op(query, effective_ruleset.as_ref());
+
+        let mut sources = AHashMap::with_capacity(raw_dbs.len());
+        for (name, handle) in raw_dbs {
+            sources.insert(
+                name,
+                DbSourceCtx::from_view(handle, self.as_of, self.as_of_tx, use_now_indexes),
+            );
+        }
+
+        let ctx = ExecCtx {
+            db_env: DbEnv {
+                default_name: default_db_name,
+                sources,
+            },
+            use_now_indexes,
+            ruleset: effective_ruleset,
+            deadline,
+        };
+
+        let rules = if let Some(ref rs) = ctx.ruleset {
+            self.evaluate_ruleset(rs, &ctx)?
         } else {
             AHashMap::new()
         };
 
-        let final_rel = self.eval_clauses(
-            &query.where_clauses,
-            init_rel,
-            &mut interner,
-            &active_schema,
-            use_now_indexes,
-            &many_attrs,
-            &rules,
-            deadline,
-        )?;
+        let final_rel =
+            self.eval_clauses(&query.where_clauses, init_rel, &mut interner, &ctx, &rules)?;
 
-        let projected = project_query_rows(
+        let default_ctx = ctx.db_env.default_ctx()?;
+        project_query_rows(
             query,
             &final_rel,
             &interner,
-            self.view,
-            &active_schema,
+            default_ctx.view(),
+            &default_ctx.active_schema,
             &self.format,
             self.as_of,
             self.as_of_tx,
-            deadline,
-        )?;
-        rows_to_record_batches(&projected)
+            ctx.deadline,
+        )
     }
 
     fn resolve_active_schema(&self) -> Arc<SchemaMap> {
-        if let Some(t) = self.as_of {
-            let tx = self.view.timeline.tx_for_timestamp(t);
-            if self.view.timeline.latest_tx() > 0 {
-                return self.view.timeline.get_schema_at(tx);
-            }
-        } else if let Some(tx) = self.as_of_tx
-            && self.view.timeline.latest_tx() > 0
-        {
-            return self.view.timeline.get_schema_at(tx);
-        }
-        Arc::clone(&self.view.schema)
+        resolve_active_schema_for_view(self.view, self.as_of, self.as_of_tx)
     }
 
     // =========================================================================
@@ -366,27 +475,99 @@ impl<'a> QueryPlanner<'a> {
     // `:in` Clause Binding & Validation
     // =========================================================================
 
+    #[allow(clippy::type_complexity)]
     fn bind_in_clause(
         &self,
         query: &Query,
         interner: &mut VarInterner,
         deadline: Option<Instant>,
-    ) -> Result<Relation, MesoError> {
+    ) -> Result<
+        (
+            Relation,
+            Vec<(String, ViewHandle<'a>)>,
+            String,
+            Option<RuleSet>,
+        ),
+        MesoError,
+    > {
+        let mut db_views: Vec<(String, ViewHandle<'a>)> = Vec::new();
+        let mut effective_ruleset = self.ruleset.clone();
+
         let Some(in_specs) = &query.in_vars else {
             if !self.inputs.is_empty() {
                 return Err(MesoError::InvalidQuery(
                     "Inputs were provided for a query without an :in clause".into(),
                 ));
             }
-            return Ok(Relation::unit());
+            db_views.push(("$".to_string(), ViewHandle::Borrowed(self.view)));
+            return Ok((
+                Relation::unit(),
+                db_views,
+                "$".to_string(),
+                effective_ruleset,
+            ));
         };
+
+        let mut db_spec_count = 0usize;
+        let mut first_db_name: Option<&str> = None;
+        for spec in in_specs {
+            if let InSpec::DataSource(ds) = spec
+                && ds != "%"
+            {
+                if first_db_name.is_none() {
+                    first_db_name = Some(ds.as_str());
+                }
+                db_spec_count += 1;
+            }
+        }
+        let db_input_count = self
+            .inputs
+            .iter()
+            .filter(|i| matches!(i, QueryInput::Database(_)))
+            .count();
+
+        // Backwards-compatible implicit default DB binding:
+        // - `:in $ ?x` with `[Scalar(v)]` -> `$` binds to `self.view`
+        // - `:in $ $spec` with `[Database(spec)]` -> `$` binds to `self.view`, `$spec` binds to `spec`
+        // - `:in $1 $2` with `[Database(d1), Database(d2)]` -> both bind positionally
+        let first_db_is_implicit = db_spec_count > 0
+            && db_input_count + 1 == db_spec_count
+            && matches!(first_db_name, Some("$" | "$1"));
 
         let mut rel = Relation::unit();
         let mut input_idx = 0usize;
+        let mut seen_db_specs = 0usize;
 
         for spec in in_specs {
             match spec {
-                InSpec::DataSource(_) => {}
+                InSpec::DataSource(ds) if ds == "%" => {
+                    if let Some(QueryInput::Rules(rules_str)) = self.inputs.get(input_idx) {
+                        input_idx += 1;
+                        effective_ruleset = Some(crate::parser::parse_ruleset(rules_str)?);
+                    }
+                }
+                InSpec::DataSource(ds) => {
+                    let is_first = seen_db_specs == 0;
+                    seen_db_specs += 1;
+                    if is_first && first_db_is_implicit {
+                        db_views.push((ds.clone(), ViewHandle::Borrowed(self.view)));
+                    } else {
+                        let input = self.inputs.get(input_idx).ok_or_else(|| {
+                            MesoError::InvalidQuery(format!(
+                                "Missing QueryInput::Database argument for {}",
+                                ds
+                            ))
+                        })?;
+                        input_idx += 1;
+                        let QueryInput::Database(view_arc) = input else {
+                            return Err(MesoError::InvalidQuery(format!(
+                                "Expected QueryInput::Database for {}",
+                                ds
+                            )));
+                        };
+                        db_views.push((ds.clone(), ViewHandle::Owned(Arc::clone(view_arc))));
+                    }
+                }
                 InSpec::Variable(var) => {
                     let input = self.inputs.get(input_idx).ok_or_else(|| {
                         MesoError::InvalidQuery(format!("Missing scalar :in argument for {}", var))
@@ -499,24 +680,29 @@ impl<'a> QueryPlanner<'a> {
             )));
         }
 
-        Ok(rel)
+        let default_db_name = if db_views.iter().any(|(n, _)| n == "$") {
+            "$".to_string()
+        } else if let Some((first_name, _)) = db_views.first() {
+            first_name.clone()
+        } else {
+            db_views.push(("$".to_string(), ViewHandle::Borrowed(self.view)));
+            "$".to_string()
+        };
+
+        Ok((rel, db_views, default_db_name, effective_ruleset))
     }
 
     // =========================================================================
     // Cardinality-Driven Clause Optimizer & Block Executor
     // =========================================================================
 
-    #[allow(clippy::too_many_arguments)]
     fn eval_clauses(
         &self,
         clauses: &[WhereClause],
         mut current_rel: Relation,
         interner: &mut VarInterner,
-        active_schema: &SchemaMap,
-        use_now_indexes: bool,
-        many_attrs: &AHashSet<AttributeId>,
+        ctx: &ExecCtx<'_>,
         rules: &RuleStore,
-        deadline: Option<Instant>,
     ) -> Result<Relation, MesoError> {
         if clauses.is_empty() {
             return Ok(current_rel);
@@ -537,7 +723,7 @@ impl<'a> QueryPlanner<'a> {
         let mut remaining_count = clauses.len();
 
         while remaining_count > 0 {
-            check_deadline(deadline)?;
+            check_deadline(ctx.deadline)?;
 
             let bound_set: AHashSet<VarId> = current_rel.vars.iter().copied().collect();
 
@@ -563,8 +749,7 @@ impl<'a> QueryPlanner<'a> {
                     &future_positive_vars,
                     &static_ranges,
                     interner,
-                    active_schema,
-                    use_now_indexes,
+                    ctx,
                     rules,
                 )? && cost < best_cost
                 {
@@ -577,7 +762,7 @@ impl<'a> QueryPlanner<'a> {
             }
 
             let Some(chosen_idx) = best_idx else {
-                // Identify the exact unschedulable clause (`not-join` or `Function` with unbound variable)
+                let mut made_progress = false;
                 for (idx, clause) in clauses.iter().enumerate() {
                     if scheduled[idx] {
                         continue;
@@ -599,23 +784,35 @@ impl<'a> QueryPlanner<'a> {
                                 }
                             }
                         }
-                        WhereClause::Function { .. } => {
-                            // Execute via `execute_single_clause` so both pure built-ins (including
-                            // `coalesce`) and DB-backed built-ins (`get-else`/`get-some`/`missing?`)
-                            // surface exact unbound-variable diagnostics.
+                        WhereClause::Function { .. } | WhereClause::And(_) => {
                             current_rel = self.execute_single_clause(
                                 clause,
                                 current_rel,
                                 &static_ranges,
                                 interner,
-                                active_schema,
-                                use_now_indexes,
-                                many_attrs,
+                                ctx,
                                 rules,
-                                deadline,
                             )?;
                             scheduled[idx] = true;
                             remaining_count -= 1;
+                            made_progress = true;
+                            break;
+                        }
+                        WhereClause::Subquery { inputs, .. } => {
+                            for term in inputs {
+                                validate_term_vars_bound(term, "q", &current_rel, interner)?;
+                            }
+                            current_rel = self.execute_single_clause(
+                                clause,
+                                current_rel,
+                                &static_ranges,
+                                interner,
+                                ctx,
+                                rules,
+                            )?;
+                            scheduled[idx] = true;
+                            remaining_count -= 1;
+                            made_progress = true;
                             break;
                         }
                         WhereClause::DataPattern {
@@ -632,6 +829,12 @@ impl<'a> QueryPlanner<'a> {
                         _ => {}
                     }
                 }
+                if !made_progress {
+                    return Err(MesoError::PlanError(
+                        "Unable to schedule remaining query clauses (unbound variable dependency)"
+                            .into(),
+                    ));
+                }
                 continue;
             };
 
@@ -643,11 +846,8 @@ impl<'a> QueryPlanner<'a> {
                 current_rel,
                 &static_ranges,
                 interner,
-                active_schema,
-                use_now_indexes,
-                many_attrs,
+                ctx,
                 rules,
-                deadline,
             )?;
         }
 
@@ -662,8 +862,7 @@ impl<'a> QueryPlanner<'a> {
         future_positive_vars: &AHashSet<VarId>,
         static_ranges: &AHashMap<VarId, Vec<RangeBound>>,
         interner: &VarInterner,
-        active_schema: &SchemaMap,
-        use_now_indexes: bool,
+        ctx: &ExecCtx<'_>,
         rules: &RuleStore,
     ) -> Result<Option<u64>, MesoError> {
         let is_var_bound = |name: &str| -> bool {
@@ -745,7 +944,11 @@ impl<'a> QueryPlanner<'a> {
                     Ok(Some(5))
                 }
             }
-            WhereClause::DataPattern { e, a, v, .. } => {
+            WhereClause::DataPattern { src, e, a, v, .. } => {
+                let db_ctx = ctx.db_env.get(src.as_deref())?;
+                let active_schema = db_ctx.active_schema.as_ref();
+                let use_now_indexes = ctx.use_now_indexes;
+
                 let e_bound = match e {
                     Term::Integer(_) => true,
                     Term::Variable(var) => is_var_bound(var),
@@ -790,7 +993,7 @@ impl<'a> QueryPlanner<'a> {
                 {
                     if use_now_indexes {
                         if let Some(lit_val) = coerce_literal_for_attr(v, &attr.value_type) {
-                            let card = self.view.bitmap_index.cardinality(attr.id, &lit_val);
+                            let card = db_ctx.view().bitmap_index.cardinality(attr.id, &lit_val);
                             return Ok(Some(card.max(1)));
                         } else {
                             // Incompatible literal type matches 0 rows -> schedule early to short-circuit
@@ -862,25 +1065,66 @@ impl<'a> QueryPlanner<'a> {
                     .is_some_and(|jvs| jvs.iter().any(|v| is_var_bound(v)));
                 Ok(Some(if any_bound { 100 } else { 5_000 }))
             }
-            WhereClause::And(_) => Ok(Some(50)), // TODO: review this hard-coded value
-            WhereClause::Subquery { .. } => Ok(Some(200)), // TODO: review this hard-coded value
+            WhereClause::And(sub_clauses) => {
+                // Ensure any variable needed by functions/subqueries/not-join inside `And`
+                // that is NOT produced inside `And` is already bound if an outer clause will bind it.
+                let mut local_positive_names = Vec::new();
+                collect_positive_var_names_in_clauses(sub_clauses, &mut local_positive_names);
+                let local_pos_set: AHashSet<&str> =
+                    local_positive_names.iter().map(String::as_str).collect();
+
+                let mut all_names = Vec::new();
+                collect_all_var_names_in_clauses(sub_clauses, &mut all_names);
+                for name in &all_names {
+                    if !local_pos_set.contains(name.as_str())
+                        && !is_var_bound(name)
+                        && interner
+                            .lookup(name)
+                            .is_some_and(|vid| future_positive_vars.contains(&vid))
+                    {
+                        return Ok(None);
+                    }
+                }
+                let shares_bound = all_names.iter().any(|n| is_var_bound(n));
+                Ok(Some(if shares_bound { 25 } else { 500 }))
+            }
+            WhereClause::Subquery { inputs, .. } => {
+                fn sq_term_ready(
+                    term: &Term,
+                    bound_vars: &AHashSet<VarId>,
+                    interner: &VarInterner,
+                ) -> bool {
+                    match term {
+                        Term::Variable(v) => interner
+                            .lookup(v)
+                            .is_some_and(|vid| bound_vars.contains(&vid)),
+                        Term::Vector(elems) => {
+                            elems.iter().all(|e| sq_term_ready(e, bound_vars, interner))
+                        }
+                        _ => true,
+                    }
+                }
+                if !inputs
+                    .iter()
+                    .all(|t| sq_term_ready(t, bound_vars, interner))
+                {
+                    return Ok(None);
+                }
+                Ok(Some(200))
+            }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn execute_single_clause(
         &self,
         clause: &WhereClause,
         current_rel: Relation,
         static_ranges: &AHashMap<VarId, Vec<RangeBound>>,
         interner: &mut VarInterner,
-        active_schema: &SchemaMap,
-        use_now_indexes: bool,
-        many_attrs: &AHashSet<AttributeId>,
+        ctx: &ExecCtx<'_>,
         rules: &RuleStore,
-        deadline: Option<Instant>,
     ) -> Result<Relation, MesoError> {
-        check_deadline(deadline)?;
+        check_deadline(ctx.deadline)?;
 
         match clause {
             WhereClause::Function {
@@ -895,23 +1139,21 @@ impl<'a> QueryPlanner<'a> {
                         binding.as_ref(),
                         &current_rel,
                         interner,
-                        active_schema,
-                        use_now_indexes,
-                        many_attrs,
-                        deadline,
+                        ctx,
                     )
                 } else {
                     eval_function_clause(&current_rel, fn_name, args, binding.as_ref(), interner)
                 }
             }
             WhereClause::DataPattern {
-                src: _,
+                src,
                 e,
                 a,
                 v,
                 tx,
                 op,
             } => self.execute_data_pattern(
+                src.as_deref(),
                 e,
                 a,
                 v,
@@ -920,10 +1162,7 @@ impl<'a> QueryPlanner<'a> {
                 current_rel,
                 static_ranges,
                 interner,
-                active_schema,
-                use_now_indexes,
-                many_attrs,
-                deadline,
+                ctx,
             ),
 
             WhereClause::RuleExpr { rule_name, args } => {
@@ -1005,7 +1244,7 @@ impl<'a> QueryPlanner<'a> {
                 };
 
                 rule_rel = rule_rel.deduplicate();
-                hash_join_with_deadline(&current_rel, &rule_rel, deadline)
+                hash_join_with_deadline(&current_rel, &rule_rel, ctx.deadline)
             }
 
             WhereClause::Or {
@@ -1066,11 +1305,8 @@ impl<'a> QueryPlanner<'a> {
                             std::slice::from_ref(branch_clause),
                             Relation::empty(current_rel.vars.clone()),
                             interner,
-                            active_schema,
-                            use_now_indexes,
-                            many_attrs,
+                            ctx,
                             rules,
-                            deadline,
                         )?;
                     }
                     let mut out_vars = current_rel.vars;
@@ -1100,11 +1336,8 @@ impl<'a> QueryPlanner<'a> {
                         std::slice::from_ref(branch_clause),
                         seed,
                         interner,
-                        active_schema,
-                        use_now_indexes,
-                        many_attrs,
+                        ctx,
                         rules,
-                        deadline,
                     )?;
 
                     if join_vars.is_some() {
@@ -1124,7 +1357,7 @@ impl<'a> QueryPlanner<'a> {
 
                 let unioned = union_relations_dedup(&branch_rels, &projected_vars);
 
-                hash_join_with_deadline(&current_rel, &unioned, deadline)
+                hash_join_with_deadline(&current_rel, &unioned, ctx.deadline)
             }
 
             WhereClause::Not {
@@ -1175,16 +1408,7 @@ impl<'a> QueryPlanner<'a> {
                 };
 
                 let seed = current_rel.project_and_dedup(&corr_vars)?;
-                let inner_rel = self.eval_clauses(
-                    not_clauses,
-                    seed,
-                    interner,
-                    active_schema,
-                    use_now_indexes,
-                    many_attrs,
-                    rules,
-                    deadline,
-                )?;
+                let inner_rel = self.eval_clauses(not_clauses, seed, interner, ctx, rules)?;
 
                 if let Some(jvars) = join_vars {
                     for vname in jvars {
@@ -1199,14 +1423,16 @@ impl<'a> QueryPlanner<'a> {
                     }
                 }
 
-                anti_join_with_deadline(&current_rel, &inner_rel, &corr_vars, deadline)
+                anti_join_with_deadline(&current_rel, &inner_rel, &corr_vars, ctx.deadline)
             }
-            WhereClause::And(_) => Err(MesoError::PlanError(
-                "And clause execution is not yet implemented".into(),
-            )),
-            WhereClause::Subquery { .. } => Err(MesoError::PlanError(
-                "Subquery execution is not yet implemented".into(),
-            )),
+            WhereClause::And(sub_clauses) => {
+                self.eval_clauses(sub_clauses, current_rel, interner, ctx, rules)
+            }
+            WhereClause::Subquery {
+                query: sub_query,
+                inputs,
+                binding,
+            } => self.execute_subquery(sub_query, inputs, binding, &current_rel, interner, ctx),
         }
     }
 
@@ -1217,6 +1443,7 @@ impl<'a> QueryPlanner<'a> {
     #[allow(clippy::too_many_arguments)]
     fn execute_data_pattern(
         &self,
+        src: Option<&str>,
         e_term: &Term,
         a_term: &Term,
         v_term: &Term,
@@ -1225,15 +1452,13 @@ impl<'a> QueryPlanner<'a> {
         current_rel: Relation,
         static_ranges: &AHashMap<VarId, Vec<RangeBound>>,
         interner: &mut VarInterner,
-        active_schema: &SchemaMap,
-        use_now_indexes: bool,
-        many_attrs: &AHashSet<AttributeId>,
-        deadline: Option<Instant>,
+        ctx: &ExecCtx<'_>,
     ) -> Result<Relation, MesoError> {
-        check_deadline(deadline)?;
+        check_deadline(ctx.deadline)?;
 
         if let Term::LookupRef(lref_attr_kw, lref_val_term) = e_term {
             return self.execute_lookup_ref_data_pattern(
+                src,
                 lref_attr_kw,
                 lref_val_term,
                 a_term,
@@ -1243,12 +1468,16 @@ impl<'a> QueryPlanner<'a> {
                 current_rel,
                 static_ranges,
                 interner,
-                active_schema,
-                use_now_indexes,
-                many_attrs,
-                deadline,
+                ctx,
             );
         }
+
+        let db_ctx = ctx.db_env.get(src)?;
+        let target_view = db_ctx.view();
+        let active_schema = db_ctx.active_schema.as_ref();
+        let use_now_indexes = ctx.use_now_indexes;
+        let many_attrs = &db_ctx.many_attrs;
+        let deadline = ctx.deadline;
 
         // 1. Validate constant terms & resolve schema attribute upfront
         let e_const: Option<Option<EntityId>> = match e_term {
@@ -1402,6 +1631,7 @@ impl<'a> QueryPlanner<'a> {
                     || (a_const.is_some() && (v_col_in_curr.is_some() || typed_v_lit.is_some())))
             {
                 return self.probe_now_index(
+                    target_view,
                     &current_rel,
                     e_const.flatten(),
                     e_var,
@@ -1420,6 +1650,7 @@ impl<'a> QueryPlanner<'a> {
 
             // Strategy B: Materialize standalone pattern `Relation` via optimal Now index & Hash Join
             let pat_rel = self.scan_now_pattern(
+                target_view,
                 e_const.flatten(),
                 e_var,
                 a_const.as_deref(),
@@ -1436,6 +1667,7 @@ impl<'a> QueryPlanner<'a> {
 
         // --- TEMPORAL / HISTORY MODE EXECUTION ---
         let pat_rel = self.scan_temporal_pattern(
+            target_view,
             &current_rel,
             e_const.flatten(),
             e_var,
@@ -1557,6 +1789,7 @@ impl<'a> QueryPlanner<'a> {
     #[allow(clippy::too_many_arguments)]
     fn execute_lookup_ref_data_pattern(
         &self,
+        src: Option<&str>,
         lref_attr_kw: &str,
         lref_val_term: &Term,
         a_term: &Term,
@@ -1566,11 +1799,15 @@ impl<'a> QueryPlanner<'a> {
         current_rel: Relation,
         static_ranges: &AHashMap<VarId, Vec<RangeBound>>,
         interner: &mut VarInterner,
-        active_schema: &SchemaMap,
-        use_now_indexes: bool,
-        many_attrs: &AHashSet<AttributeId>,
-        deadline: Option<Instant>,
+        ctx: &ExecCtx<'_>,
     ) -> Result<Relation, MesoError> {
+        let db_ctx = ctx.db_env.get(src)?;
+        let target_view = db_ctx.view();
+        let active_schema = db_ctx.active_schema.as_ref();
+        let use_now_indexes = ctx.use_now_indexes;
+        let many_attrs = &db_ctx.many_attrs;
+        let deadline = ctx.deadline;
+
         // Validate lookup ref attribute and pattern attribute upfront
         if active_schema.get_id(lref_attr_kw).is_none() {
             return Err(MesoError::PlanError(format!(
@@ -1610,7 +1847,7 @@ impl<'a> QueryPlanner<'a> {
                 }
                 let row_slice = current_rel.row(r);
                 let matched_eids = self.resolve_lookup_ref_entities(
-                    self.view,
+                    target_view,
                     lref_attr_kw,
                     &row_slice[col_idx],
                     active_schema,
@@ -1627,6 +1864,7 @@ impl<'a> QueryPlanner<'a> {
                         continue;
                     };
                     let part = self.execute_data_pattern(
+                        src,
                         &Term::Integer(eid_i64),
                         a_term,
                         v_term,
@@ -1635,10 +1873,7 @@ impl<'a> QueryPlanner<'a> {
                         single.clone(),
                         static_ranges,
                         interner,
-                        active_schema,
-                        use_now_indexes,
-                        many_attrs,
-                        deadline,
+                        ctx,
                     )?;
                     match &mut out_opt {
                         None => out_opt = Some(part),
@@ -1682,7 +1917,7 @@ impl<'a> QueryPlanner<'a> {
         }
 
         let matched_eids = self.resolve_lookup_ref_entities(
-            self.view,
+            target_view,
             lref_attr_kw,
             &lit_val,
             active_schema,
@@ -1703,6 +1938,7 @@ impl<'a> QueryPlanner<'a> {
             && let Ok(eid_i64) = i64::try_from(matched_eids[0])
         {
             return self.execute_data_pattern(
+                src,
                 &Term::Integer(eid_i64),
                 a_term,
                 v_term,
@@ -1711,10 +1947,7 @@ impl<'a> QueryPlanner<'a> {
                 current_rel,
                 static_ranges,
                 interner,
-                active_schema,
-                use_now_indexes,
-                many_attrs,
-                deadline,
+                ctx,
             );
         }
 
@@ -1725,6 +1958,7 @@ impl<'a> QueryPlanner<'a> {
                 continue;
             };
             let part = self.execute_data_pattern(
+                src,
                 &Term::Integer(eid_i64),
                 a_term,
                 v_term,
@@ -1733,10 +1967,7 @@ impl<'a> QueryPlanner<'a> {
                 current_rel.clone(),
                 static_ranges,
                 interner,
-                active_schema,
-                use_now_indexes,
-                many_attrs,
-                deadline,
+                ctx,
             )?;
             match &mut out_opt {
                 None => out_opt = Some(part),
@@ -1808,18 +2039,20 @@ impl<'a> QueryPlanner<'a> {
         binding: Option<&Binding>,
         rel: &Relation,
         interner: &mut VarInterner,
-        active_schema: &SchemaMap,
-        use_now_indexes: bool,
-        many_attrs: &AHashSet<AttributeId>,
-        deadline: Option<Instant>,
+        ctx: &ExecCtx<'_>,
     ) -> Result<Relation, MesoError> {
+        let deadline = ctx.deadline;
         check_deadline(deadline)?;
 
-        let (_src_name, rest_args): (&str, &[Term]) = match args.first() {
-            Some(Term::DataSource(ds)) => (ds.as_str(), &args[1..]),
-            _ => ("$", args),
+        let (src_opt, rest_args): (Option<&str>, &[Term]) = match args.first() {
+            Some(Term::DataSource(ds)) => (Some(ds.as_str()), &args[1..]),
+            _ => (None, args),
         };
-        let target_view = self.view;
+        let db_ctx = ctx.db_env.get(src_opt)?;
+        let target_view = db_ctx.view();
+        let active_schema = db_ctx.active_schema.as_ref();
+        let use_now_indexes = ctx.use_now_indexes;
+        let many_attrs = &db_ctx.many_attrs;
 
         // Validate all variable arguments are bound upfront (even when `rel` is empty)
         for term in rest_args {
@@ -2232,9 +2465,351 @@ impl<'a> QueryPlanner<'a> {
         }
     }
 
+    fn execute_subquery(
+        &self,
+        sub_query: &Query,
+        inputs: &[Term],
+        binding: &Binding,
+        rel: &Relation,
+        interner: &mut VarInterner,
+        ctx: &ExecCtx<'_>,
+    ) -> Result<Relation, MesoError> {
+        check_deadline(ctx.deadline)?;
+
+        // Validate all variable inputs are bound in `rel` upfront
+        for term in inputs {
+            validate_term_vars_bound(term, "q", rel, interner)?;
+        }
+
+        // Compute output columns according to binding shape
+        let (target_cols, out_vars): (Vec<(VarId, Option<usize>)>, Vec<VarId>) = match binding {
+            Binding::Scalar(v) | Binding::Collection(v) => {
+                let vid = interner.get_or_intern(v)?;
+                let existing = rel.col_index(vid);
+                let mut vars = rel.vars.clone();
+                if existing.is_none() {
+                    vars.push(vid);
+                }
+                (vec![(vid, existing)], vars)
+            }
+            Binding::Tuple(vs) | Binding::Relation(vs) => {
+                let mut cols = Vec::with_capacity(vs.len());
+                let mut vars = rel.vars.clone();
+                for v in vs {
+                    let vid = interner.get_or_intern(v)?;
+                    let existing = vars.iter().position(|&x| x == vid);
+                    if existing.is_none() {
+                        vars.push(vid);
+                    }
+                    cols.push((vid, existing));
+                }
+                (cols, vars)
+            }
+        };
+
+        if rel.is_empty() {
+            return Ok(Relation::empty(out_vars));
+        }
+
+        let mut inner_query = sub_query.clone();
+        crate::db::normalize_parsed_query(&mut inner_query);
+
+        // Pre-resolve datasource arguments once outside the outer row loop
+        let default_view = ctx.db_env.default_ctx()?.view();
+        let mut pre_resolved_dbs: AHashMap<usize, Arc<WorldView>> = AHashMap::new();
+        let mut inner_default_view: &WorldView = default_view;
+        let mut pass_rules = false;
+
+        match &inner_query.in_vars {
+            None => {
+                if inputs.len() == 1
+                    && let Term::DataSource(ds) = &inputs[0]
+                    && ds != "%"
+                {
+                    inner_default_view = ctx.db_env.get(Some(ds.as_str()))?.view();
+                } else if !inputs.is_empty() {
+                    return Err(MesoError::InvalidQuery(
+                        "Subquery inputs were provided for an inner query without an :in clause"
+                            .into(),
+                    ));
+                }
+            }
+            Some(in_specs) => {
+                if inputs.len() != in_specs.len() {
+                    return Err(MesoError::InvalidQuery(format!(
+                        "Subquery input count ({}) does not match inner :in count ({})",
+                        inputs.len(),
+                        in_specs.len()
+                    )));
+                }
+                for (i, (spec, term)) in in_specs.iter().zip(inputs.iter()).enumerate() {
+                    if let InSpec::DataSource(ds_spec) = spec {
+                        if ds_spec == "%" {
+                            if matches!(term, Term::DataSource(s) if s == "%") {
+                                pass_rules = true;
+                            } else if !matches!(term, Term::String(_) | Term::Variable(_)) {
+                                return Err(MesoError::InvalidQuery(
+                                    "Subquery % ruleset argument must be % or a ruleset string"
+                                        .into(),
+                                ));
+                            }
+                        } else if let Term::DataSource(src_name) = term
+                            && src_name != "%"
+                        {
+                            let src_ctx = ctx.db_env.get(Some(src_name.as_str()))?;
+                            pre_resolved_dbs.insert(i, src_ctx.view.to_arc());
+                        } else {
+                            return Err(MesoError::InvalidQuery(format!(
+                                "Expected database source for inner :in {}",
+                                ds_spec
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut cache: AHashMap<Vec<Value>, ProjectedOutput> = AHashMap::new();
+        let mut out = Relation::with_capacity(out_vars.clone(), rel.rows);
+        let mut row_buf = Vec::with_capacity(out_vars.len());
+
+        for r in 0..rel.rows {
+            if (r & 0xFF) == 0 {
+                check_deadline(ctx.deadline)?;
+            }
+            let row = rel.row(r);
+
+            // Build memoization key (evaluated non-DB values) & inner QueryInput vector
+            let mut cache_key: Vec<Value> = Vec::new();
+            let mut inner_inputs: Vec<QueryInput> = Vec::new();
+
+            if let Some(ref in_specs) = inner_query.in_vars {
+                for (i, (spec, term)) in in_specs.iter().zip(inputs.iter()).enumerate() {
+                    match spec {
+                        InSpec::DataSource(ds_spec) if ds_spec == "%" => {
+                            if !matches!(term, Term::DataSource(s) if s == "%") {
+                                let Some(Value::String(rs)) =
+                                    eval_term_for_row(term, row, rel, interner)?
+                                else {
+                                    return Err(MesoError::InvalidQuery(
+                                        "Subquery % ruleset argument must evaluate to a string"
+                                            .into(),
+                                    ));
+                                };
+                                cache_key.push(Value::String(rs.clone()));
+                                inner_inputs.push(QueryInput::Rules(rs));
+                            }
+                        }
+                        InSpec::DataSource(_) => {
+                            if let Some(arc) = pre_resolved_dbs.get(&i) {
+                                inner_inputs.push(QueryInput::Database(Arc::clone(arc)));
+                            }
+                        }
+                        InSpec::Variable(_) => {
+                            let Some(val) = eval_term_for_row(term, row, rel, interner)? else {
+                                return Err(MesoError::InvalidQuery(
+                                    "Subquery scalar input could not be evaluated".into(),
+                                ));
+                            };
+                            cache_key.push(val.clone());
+                            inner_inputs.push(QueryInput::Scalar(val));
+                        }
+                        InSpec::Collection(_) => {
+                            let Some(val) = eval_term_for_row(term, row, rel, interner)? else {
+                                return Err(MesoError::InvalidQuery(
+                                    "Subquery collection input could not be evaluated".into(),
+                                ));
+                            };
+                            cache_key.push(val.clone());
+                            let items = match val {
+                                Value::List(vs) => vs,
+                                single => vec![single],
+                            };
+                            inner_inputs.push(QueryInput::Collection(items));
+                        }
+                        InSpec::Tuple(_) => {
+                            let Some(val) = eval_term_for_row(term, row, rel, interner)? else {
+                                return Err(MesoError::InvalidQuery(
+                                    "Subquery tuple input could not be evaluated".into(),
+                                ));
+                            };
+                            cache_key.push(val.clone());
+                            let Value::List(items) = val else {
+                                return Err(MesoError::InvalidQuery(
+                                    "Subquery tuple input must evaluate to a list/tuple".into(),
+                                ));
+                            };
+                            inner_inputs.push(QueryInput::Tuple(items));
+                        }
+                        InSpec::Relation(_) => {
+                            let Some(val) = eval_term_for_row(term, row, rel, interner)? else {
+                                return Err(MesoError::InvalidQuery(
+                                    "Subquery relation input could not be evaluated".into(),
+                                ));
+                            };
+                            cache_key.push(val.clone());
+                            let Value::List(outer_rows) = val else {
+                                return Err(MesoError::InvalidQuery(
+                                    "Subquery relation input must evaluate to a list of tuples"
+                                        .into(),
+                                ));
+                            };
+                            let mut rel_rows = Vec::with_capacity(outer_rows.len());
+                            for item in outer_rows {
+                                match item {
+                                    Value::List(cols) => rel_rows.push(cols),
+                                    single => rel_rows.push(vec![single]),
+                                }
+                            }
+                            inner_inputs.push(QueryInput::Relation(rel_rows));
+                        }
+                    }
+                }
+            }
+
+            if !cache.contains_key(&cache_key) {
+                let inner_ruleset = if pass_rules {
+                    ctx.ruleset.clone()
+                } else {
+                    None
+                };
+                let inner_planner = QueryPlanner::new(
+                    inner_default_view,
+                    self.format.clone(),
+                    self.as_of,
+                    self.as_of_tx,
+                    self.history,
+                    inner_ruleset,
+                    &inner_inputs,
+                );
+                let result = inner_planner.execute_to_projected(&inner_query, ctx.deadline)?;
+                cache.insert(cache_key.clone(), result);
+            }
+
+            let Some(inner_out) = cache.get(&cache_key) else {
+                continue;
+            };
+            if inner_out.rows.is_empty() {
+                continue;
+            }
+
+            match binding {
+                Binding::Scalar(_) => {
+                    let val = match inner_query.find_shape {
+                        FindReturnShape::Collection => {
+                            let items: Vec<Value> = inner_out
+                                .rows
+                                .iter()
+                                .filter_map(|ir| ir.first().cloned())
+                                .collect();
+                            Value::List(items)
+                        }
+                        FindReturnShape::Tuple => Value::List(inner_out.rows[0].clone()),
+                        FindReturnShape::Scalar | FindReturnShape::Relation => {
+                            if inner_out.col_names.len() != 1 {
+                                return Err(MesoError::PlanError(format!(
+                                    "Scalar subquery binding requires 1 projected column, got {}",
+                                    inner_out.col_names.len()
+                                )));
+                            }
+                            inner_out.rows[0][0].clone()
+                        }
+                    };
+                    if let Some(existing_idx) = target_cols[0].1 {
+                        if values_pred_equal(&row[existing_idx], &val) {
+                            out.push_row_slice(row);
+                        }
+                    } else {
+                        row_buf.clear();
+                        row_buf.extend_from_slice(row);
+                        row_buf.push(val);
+                        out.push_row_slice(&row_buf);
+                    }
+                }
+                Binding::Tuple(vars) => {
+                    if inner_out.col_names.len() != vars.len() {
+                        return Err(MesoError::PlanError(format!(
+                            "Tuple subquery binding arity mismatch: expected {}, got {}",
+                            vars.len(),
+                            inner_out.col_names.len()
+                        )));
+                    }
+                    let first_row = &inner_out.rows[0];
+                    row_buf.clear();
+                    row_buf.extend_from_slice(row);
+                    let mut matches_existing = true;
+                    for ((_, existing), val) in target_cols.iter().zip(first_row.iter()) {
+                        if let Some(idx) = existing {
+                            if !values_pred_equal(&row_buf[*idx], val) {
+                                matches_existing = false;
+                                break;
+                            }
+                        } else {
+                            row_buf.push(val.clone());
+                        }
+                    }
+                    if matches_existing {
+                        out.push_row_slice(&row_buf);
+                    }
+                }
+                Binding::Collection(_) => {
+                    if inner_out.col_names.len() != 1 {
+                        return Err(MesoError::PlanError(format!(
+                            "Collection subquery binding requires 1 projected column, got {}",
+                            inner_out.col_names.len()
+                        )));
+                    }
+                    for ir in &inner_out.rows {
+                        let val = &ir[0];
+                        if let Some(existing_idx) = target_cols[0].1 {
+                            if values_pred_equal(&row[existing_idx], val) {
+                                out.push_row_slice(row);
+                            }
+                        } else {
+                            row_buf.clear();
+                            row_buf.extend_from_slice(row);
+                            row_buf.push(val.clone());
+                            out.push_row_slice(&row_buf);
+                        }
+                    }
+                }
+                Binding::Relation(vars) => {
+                    if inner_out.col_names.len() != vars.len() {
+                        return Err(MesoError::PlanError(format!(
+                            "Relation subquery binding arity mismatch: expected {}, got {}",
+                            vars.len(),
+                            inner_out.col_names.len()
+                        )));
+                    }
+                    for ir in &inner_out.rows {
+                        row_buf.clear();
+                        row_buf.extend_from_slice(row);
+                        let mut matches_existing = true;
+                        for ((_, existing), val) in target_cols.iter().zip(ir.iter()) {
+                            if let Some(idx) = existing {
+                                if !values_pred_equal(&row_buf[*idx], val) {
+                                    matches_existing = false;
+                                    break;
+                                }
+                            } else {
+                                row_buf.push(val.clone());
+                            }
+                        }
+                        if matches_existing {
+                            out.push_row_slice(&row_buf);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn probe_now_index(
         &self,
+        target_view: &WorldView,
         current_rel: &Relation,
         e_const: Option<EntityId>,
         e_var: Option<VarId>,
@@ -2364,14 +2939,14 @@ impl<'a> QueryPlanner<'a> {
                         .get_by_id(aid)
                         .is_some_and(|m| m.cardinality == Cardinality::Many);
                     if is_many {
-                        for val in self.view.now_get_many(eid, aid)? {
+                        for val in target_view.now_get_many(eid, aid)? {
                             emit(eid, aid, val);
                         }
-                    } else if let Some(val) = self.view.now_get_one(eid, aid)? {
+                    } else if let Some(val) = target_view.now_get_one(eid, aid)? {
                         emit(eid, aid, val);
                     }
                 } else {
-                    for (aid, val) in self.view.now_scan_entity(eid)? {
+                    for (aid, val) in target_view.now_scan_entity(eid)? {
                         if active_schema.get_by_id(aid).is_some() {
                             emit(eid, aid, val);
                         }
@@ -2410,12 +2985,13 @@ impl<'a> QueryPlanner<'a> {
                     && let Value::Ref(target_e) = probe_v
                 {
                     // VAET Reverse Reference Index Lookup
-                    for source_e in now_reverse_refs(self.view, active_schema, target_e, attr.id)? {
+                    for source_e in now_reverse_refs(target_view, active_schema, target_e, attr.id)?
+                    {
                         emit(source_e, attr.id, Value::Ref(target_e));
                     }
                 } else {
                     // AVET Exact Value Lookup
-                    for match_e in self.view.now_get_avet_exact(attr.id, &probe_v)? {
+                    for match_e in target_view.now_get_avet_exact(attr.id, &probe_v)? {
                         emit(match_e, attr.id, probe_v.clone());
                     }
                 }
@@ -2428,6 +3004,7 @@ impl<'a> QueryPlanner<'a> {
     #[allow(clippy::too_many_arguments)]
     fn scan_now_pattern(
         &self,
+        target_view: &WorldView,
         e_const: Option<EntityId>,
         e_var: Option<VarId>,
         a_const: Option<&Attribute>,
@@ -2501,14 +3078,14 @@ impl<'a> QueryPlanner<'a> {
         if let Some(eid) = e_const {
             if let Some(attr) = a_const {
                 if attr.cardinality == Cardinality::Many {
-                    for val in self.view.now_get_many(eid, attr.id)? {
+                    for val in target_view.now_get_many(eid, attr.id)? {
                         emit(eid, attr.id, val);
                     }
-                } else if let Some(val) = self.view.now_get_one(eid, attr.id)? {
+                } else if let Some(val) = target_view.now_get_one(eid, attr.id)? {
                     emit(eid, attr.id, val);
                 }
             } else {
-                for (aid, val) in self.view.now_scan_entity(eid)? {
+                for (aid, val) in target_view.now_scan_entity(eid)? {
                     if active_schema.get_by_id(aid).is_some() {
                         emit(eid, aid, val);
                     }
@@ -2522,11 +3099,12 @@ impl<'a> QueryPlanner<'a> {
                 if attr.value_type == ValueType::Ref
                     && let Value::Ref(target_e) = *lit
                 {
-                    for source_e in now_reverse_refs(self.view, active_schema, target_e, attr.id)? {
+                    for source_e in now_reverse_refs(target_view, active_schema, target_e, attr.id)?
+                    {
                         emit(source_e, attr.id, Value::Ref(target_e));
                     }
                 } else {
-                    for match_e in self.view.now_get_avet_exact(attr.id, lit)? {
+                    for match_e in target_view.now_get_avet_exact(attr.id, lit)? {
                         emit(match_e, attr.id, lit.clone());
                     }
                 }
@@ -2560,7 +3138,7 @@ impl<'a> QueryPlanner<'a> {
 
             // Scan attribute via AEVT (+ entity range pushdown if any)
             for (idx, (eid, val)) in
-                now_scan_aevt_range(self.view, active_schema, attr.id, e_min, e_max)?
+                now_scan_aevt_range(target_view, active_schema, attr.id, e_min, e_max)?
                     .into_iter()
                     .enumerate()
             {
@@ -2573,7 +3151,7 @@ impl<'a> QueryPlanner<'a> {
         }
 
         // Unbound `e` and unbound `a`: full EAVT + RamOverlay Now scan
-        for (idx, (eid, aid, val)) in now_scan_all_datoms(self.view, active_schema, e_min, e_max)?
+        for (idx, (eid, aid, val)) in now_scan_all_datoms(target_view, active_schema, e_min, e_max)?
             .into_iter()
             .enumerate()
         {
@@ -2589,6 +3167,7 @@ impl<'a> QueryPlanner<'a> {
     #[allow(clippy::too_many_arguments)]
     fn scan_temporal_pattern(
         &self,
+        target_view: &WorldView,
         current_rel: &Relation,
         e_const: Option<EntityId>,
         e_var: Option<VarId>,
@@ -2666,9 +3245,9 @@ impl<'a> QueryPlanner<'a> {
                 };
 
                 rows.extend(temporal::scan_temporal(
-                    &self.view.compacted_files,
-                    &self.view.volatile_files,
-                    &self.view.ram_batches,
+                    &target_view.compacted_files,
+                    &target_view.volatile_files,
+                    &target_view.ram_batches,
                     many_attrs,
                     &filter,
                 )?);
@@ -2692,9 +3271,9 @@ impl<'a> QueryPlanner<'a> {
                 ..Default::default()
             };
             rows = temporal::scan_temporal(
-                &self.view.compacted_files,
-                &self.view.volatile_files,
-                &self.view.ram_batches,
+                &target_view.compacted_files,
+                &target_view.volatile_files,
+                &target_view.ram_batches,
                 many_attrs,
                 &filter,
             )?;
@@ -2789,10 +3368,7 @@ impl<'a> QueryPlanner<'a> {
     fn evaluate_ruleset(
         &self,
         ruleset: &RuleSet,
-        active_schema: &SchemaMap,
-        use_now_indexes: bool,
-        many_attrs: &AHashSet<AttributeId>,
-        deadline: Option<Instant>,
+        ctx: &ExecCtx<'_>,
     ) -> Result<RuleStore, MesoError> {
         let mut rules_by_name: AHashMap<String, Vec<&RuleDef>> = AHashMap::new();
         let mut rule_order: Vec<String> = Vec::new();
@@ -2842,7 +3418,7 @@ impl<'a> QueryPlanner<'a> {
             let mut delta_rows: AHashMap<String, Vec<Vec<Value>>> = AHashMap::new();
 
             for rname in &stratum {
-                check_deadline(deadline)?;
+                check_deadline(ctx.deadline)?;
 
                 total_sets.insert(rname.clone(), AHashSet::new());
                 total_rows.insert(rname.clone(), Vec::new());
@@ -2851,7 +3427,7 @@ impl<'a> QueryPlanner<'a> {
 
             // 1. Evaluate base rule definitions (those that do NOT reference any rule in `stratum_set`)
             for rname in &stratum {
-                check_deadline(deadline)?;
+                check_deadline(ctx.deadline)?;
 
                 let defs = &rules_by_name[rname];
                 for def in defs {
@@ -2860,14 +3436,7 @@ impl<'a> QueryPlanner<'a> {
                         continue;
                     }
 
-                    let derived = self.eval_rule_def_once(
-                        def,
-                        active_schema,
-                        use_now_indexes,
-                        many_attrs,
-                        &completed_store,
-                        deadline,
-                    )?;
+                    let derived = self.eval_rule_def_once(def, &completed_store, ctx)?;
 
                     let t_set = total_sets.get_mut(rname).unwrap();
                     let t_vec = total_rows.get_mut(rname).unwrap();
@@ -2892,7 +3461,7 @@ impl<'a> QueryPlanner<'a> {
             if has_recursive_defs {
                 let mut iter = 0usize;
                 loop {
-                    check_deadline(deadline)?;
+                    check_deadline(ctx.deadline)?;
 
                     if delta_rows.values().all(Vec::is_empty) {
                         break;
@@ -2926,14 +3495,7 @@ impl<'a> QueryPlanner<'a> {
                                         },
                                     );
                                 }
-                                let derived = self.eval_rule_def_once(
-                                    def,
-                                    active_schema,
-                                    use_now_indexes,
-                                    many_attrs,
-                                    &env,
-                                    deadline,
-                                )?;
+                                let derived = self.eval_rule_def_once(def, &env, ctx)?;
                                 let t_set = total_sets.get(rname).unwrap();
                                 let nd = next_deltas.get_mut(rname).unwrap();
                                 for tuple in derived {
@@ -2989,14 +3551,8 @@ impl<'a> QueryPlanner<'a> {
                                         body: rewritten_body,
                                     };
 
-                                    let derived = self.eval_rule_def_once(
-                                        &rewritten_def,
-                                        active_schema,
-                                        use_now_indexes,
-                                        many_attrs,
-                                        &env,
-                                        deadline,
-                                    )?;
+                                    let derived =
+                                        self.eval_rule_def_once(&rewritten_def, &env, ctx)?;
 
                                     let t_set = total_sets.get(rname).unwrap();
                                     let nd = next_deltas.get_mut(rname).unwrap();
@@ -3041,23 +3597,11 @@ impl<'a> QueryPlanner<'a> {
     fn eval_rule_def_once(
         &self,
         def: &RuleDef,
-        active_schema: &SchemaMap,
-        use_now_indexes: bool,
-        many_attrs: &AHashSet<AttributeId>,
         env: &RuleStore,
-        deadline: Option<Instant>,
+        ctx: &ExecCtx<'_>,
     ) -> Result<Vec<Vec<Value>>, MesoError> {
         let mut interner = VarInterner::new();
-        let body_rel = self.eval_clauses(
-            &def.body,
-            Relation::unit(),
-            &mut interner,
-            active_schema,
-            use_now_indexes,
-            many_attrs,
-            env,
-            deadline,
-        )?;
+        let body_rel = self.eval_clauses(&def.body, Relation::unit(), &mut interner, ctx, env)?;
 
         let mut head_col_indices = Vec::with_capacity(def.head.args.len());
         for arg in &def.head.args {
@@ -3821,22 +4365,165 @@ fn collect_all_var_names_in_clauses(clauses: &[WhereClause], out: &mut Vec<Strin
     }
 }
 
+fn compute_deadline(
+    outer_deadline: Option<Instant>,
+    timeout_ms: Option<u64>,
+) -> Result<Option<Instant>, MesoError> {
+    let local = match timeout_ms {
+        Some(0) => return Err(MesoError::InvalidQuery("Query timed out".into())),
+        Some(ms) => Some(Instant::now() + Duration::from_millis(ms)),
+        None => None,
+    };
+    let merged = match (outer_deadline, local) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    check_deadline(merged)?;
+    Ok(merged)
+}
+
+fn collect_positive_var_names_in_clauses(clauses: &[WhereClause], out: &mut Vec<String>) {
+    #[inline]
+    fn push_unique(out: &mut Vec<String>, s: &str) {
+        if !out.iter().any(|existing| existing == s) {
+            out.push(s.to_string());
+        }
+    }
+
+    for clause in clauses {
+        match clause {
+            WhereClause::DataPattern {
+                e, a, v, tx, op, ..
+            } => {
+                for t in [Some(e), Some(a), Some(v), tx.as_ref(), op.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Term::Variable(s) = t {
+                        push_unique(out, s);
+                    }
+                }
+            }
+            WhereClause::RuleExpr { args, .. } => {
+                for arg in args {
+                    if let Term::Variable(s) = arg {
+                        push_unique(out, s);
+                    }
+                }
+            }
+            WhereClause::Function { binding, .. } => {
+                if let Some(b) = binding {
+                    match b {
+                        Binding::Scalar(s) | Binding::Collection(s) => push_unique(out, s),
+                        Binding::Tuple(vs) | Binding::Relation(vs) => {
+                            for s in vs {
+                                push_unique(out, s);
+                            }
+                        }
+                    }
+                }
+            }
+            WhereClause::Subquery { binding, .. } => match binding {
+                Binding::Scalar(s) | Binding::Collection(s) => push_unique(out, s),
+                Binding::Tuple(vs) | Binding::Relation(vs) => {
+                    for s in vs {
+                        push_unique(out, s);
+                    }
+                }
+            },
+            WhereClause::And(sub) => collect_positive_var_names_in_clauses(sub, out),
+            WhereClause::Or {
+                join_vars,
+                clauses: sub,
+            } => {
+                if let Some(jvars) = join_vars {
+                    for s in jvars {
+                        push_unique(out, s);
+                    }
+                } else if let Some(first) = sub.first() {
+                    collect_positive_var_names_in_clauses(std::slice::from_ref(first), out);
+                }
+            }
+            WhereClause::Not { .. } => {}
+        }
+    }
+}
+
 fn branch_requires_outer_seed(
     branch_clause: &WhereClause,
     current_rel: &Relation,
     interner: &VarInterner,
 ) -> bool {
+    fn term_uses_outer(term: &Term, current_rel: &Relation, interner: &VarInterner) -> bool {
+        match term {
+            Term::Variable(v) => interner
+                .lookup(v)
+                .is_some_and(|vid| current_rel.col_index(vid).is_some()),
+            Term::Vector(elems) => elems
+                .iter()
+                .any(|e| term_uses_outer(e, current_rel, interner)),
+            Term::LookupRef(_, inner) => term_uses_outer(inner, current_rel, interner),
+            _ => false,
+        }
+    }
+
     match branch_clause {
-        WhereClause::Function { args, .. } => args.iter().any(|a| {
-            if let Term::Variable(v) = a
-                && let Some(vid) = interner.lookup(v)
-            {
-                current_rel.col_index(vid).is_some()
-            } else {
-                false
-            }
-        }),
+        WhereClause::Function { args, .. } => args
+            .iter()
+            .any(|a| term_uses_outer(a, current_rel, interner)),
+        WhereClause::Subquery { inputs, .. } => inputs
+            .iter()
+            .any(|a| term_uses_outer(a, current_rel, interner)),
+        WhereClause::DataPattern {
+            e: Term::LookupRef(_, inner),
+            ..
+        } => term_uses_outer(inner, current_rel, interner),
         WhereClause::Not { .. } => true,
+        WhereClause::And(sub) => {
+            let mut local_pos = Vec::new();
+            collect_positive_var_names_in_clauses(sub, &mut local_pos);
+            let local_pos_set: AHashSet<&str> = local_pos.iter().map(String::as_str).collect();
+            sub.iter().any(|c| match c {
+                WhereClause::Function { args, .. } => {
+                    let mut used = Vec::new();
+                    collect_all_var_names_in_clauses(
+                        &[WhereClause::Function {
+                            fn_name: String::new(),
+                            args: args.clone(),
+                            binding: None,
+                        }],
+                        &mut used,
+                    );
+                    used.iter().any(|v| {
+                        !local_pos_set.contains(v.as_str())
+                            && interner
+                                .lookup(v)
+                                .is_some_and(|vid| current_rel.col_index(vid).is_some())
+                    })
+                }
+                WhereClause::Subquery { inputs, .. } => inputs.iter().any(|t| {
+                    let mut used = Vec::new();
+                    if let Term::Variable(v) = t {
+                        used.push(v.clone());
+                    } else if let Term::Vector(elems) = t {
+                        for e in elems {
+                            if let Term::Variable(v) = e {
+                                used.push(v.clone());
+                            }
+                        }
+                    }
+                    used.iter().any(|v| {
+                        !local_pos_set.contains(v.as_str())
+                            && interner
+                                .lookup(v)
+                                .is_some_and(|vid| current_rel.col_index(vid).is_some())
+                    })
+                }),
+                other => branch_requires_outer_seed(other, current_rel, interner),
+            })
+        }
         WhereClause::Or { clauses, .. } => clauses
             .iter()
             .any(|c| branch_requires_outer_seed(c, current_rel, interner)),

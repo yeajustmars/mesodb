@@ -86,12 +86,7 @@ fn current_unix_micros() -> i64 {
         .map_or(0, |d| d.as_micros() as i64)
 }
 
-async fn execute_query_on_view(
-    view: &WorldView,
-    query_str: &str,
-    options: QueryOptions,
-) -> Result<Vec<RecordBatch>> {
-    let mut ast = parser::parse_query(query_str)?;
+pub(crate) fn normalize_parsed_query(ast: &mut crate::ast::Query) {
     for fs in &ast.find {
         if let crate::ast::FindSpec::Pull(target, _) = fs
             && let Some(id_str) = target.strip_prefix("__lit_e_")
@@ -104,6 +99,15 @@ async fn execute_query_on_view(
             });
         }
     }
+}
+
+async fn execute_query_on_view(
+    view: &WorldView,
+    query_str: &str,
+    options: QueryOptions,
+) -> Result<Vec<RecordBatch>> {
+    let mut ast = parser::parse_query(query_str)?;
+    normalize_parsed_query(&mut ast);
 
     let ruleset = match &options.rules {
         Some(r) => Some(parser::parse_ruleset(r)?),
@@ -2667,12 +2671,44 @@ pub enum OutputFormat {
     Json,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone)]
 pub enum QueryInput {
     Scalar(Value),
     Collection(Vec<Value>),
     Tuple(Vec<Value>),
     Relation(Vec<Vec<Value>>),
+    Rules(String),
+    Database(Arc<WorldView>),
+}
+
+impl std::fmt::Debug for QueryInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QueryInput::Scalar(v) => f.debug_tuple("Scalar").field(v).finish(),
+            QueryInput::Collection(vs) => f.debug_tuple("Collection").field(vs).finish(),
+            QueryInput::Tuple(vs) => f.debug_tuple("Tuple").field(vs).finish(),
+            QueryInput::Relation(rows) => f.debug_tuple("Relation").field(rows).finish(),
+            QueryInput::Rules(s) => f.debug_tuple("Rules").field(s).finish(),
+            QueryInput::Database(view) => f
+                .debug_tuple("Database")
+                .field(&format!("WorldView(next_tx_id={})", view.next_tx_id))
+                .finish(),
+        }
+    }
+}
+
+impl PartialEq for QueryInput {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (QueryInput::Scalar(a), QueryInput::Scalar(b)) => a == b,
+            (QueryInput::Collection(a), QueryInput::Collection(b)) => a == b,
+            (QueryInput::Tuple(a), QueryInput::Tuple(b)) => a == b,
+            (QueryInput::Relation(a), QueryInput::Relation(b)) => a == b,
+            (QueryInput::Rules(a), QueryInput::Rules(b)) => a == b,
+            (QueryInput::Database(a), QueryInput::Database(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
