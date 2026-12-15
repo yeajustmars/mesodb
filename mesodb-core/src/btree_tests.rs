@@ -2053,3 +2053,177 @@ fn test_cow_vaet_unit_cells_reverse_refs_and_entity_eviction() {
     assert!(post_snap.get_all_reverse_refs(500).unwrap().is_empty());
     assert_eq!(post_snap.get_reverse_refs(600, 10).unwrap(), vec![777]);
 }
+
+#[test]
+fn test_last_live_key_single_leaf_multi_level_and_tombstoned_rightmost() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("last_live_key_cases.idx");
+    let mut idx = EavtIndex::open(&path).unwrap();
+
+    // 1. Empty tree
+    assert_eq!(idx.snapshot().core.last_live_key().unwrap(), None);
+    assert_eq!(idx.snapshot().max_entity_id().unwrap(), None);
+
+    // 2. Single leaf with live keys & trailing tombstones
+    for e in 1..=10u64 {
+        idx.put_one(e, 1, &Value::Int64(e as i64)).unwrap();
+    }
+    idx.flush().unwrap();
+    assert_eq!(
+        idx.snapshot().core.last_live_key().unwrap(),
+        Some(EavtKey::one(10, 1))
+    );
+    assert_eq!(idx.snapshot().max_entity_id().unwrap(), Some(10));
+
+    for e in 8..=10u64 {
+        idx.delete_one(e, 1).unwrap();
+    }
+    idx.flush().unwrap();
+    assert_eq!(
+        idx.snapshot().core.last_live_key().unwrap(),
+        Some(EavtKey::one(7, 1))
+    );
+    assert_eq!(idx.snapshot().max_entity_id().unwrap(), Some(7));
+
+    // 3. Multi-level tree (forces >= 3 levels / multiple internal splits)
+    let total = (NODE_CELLS * NODE_CELLS + 25) as u64;
+    for e in 1..=total {
+        idx.put_one(e, 1, &Value::Int64(e as i64)).unwrap();
+    }
+    idx.flush().unwrap();
+    assert_eq!(
+        idx.snapshot().core.last_live_key().unwrap(),
+        Some(EavtKey::one(total, 1))
+    );
+    assert_eq!(idx.snapshot().max_entity_id().unwrap(), Some(total));
+
+    // Partially tombstone the rightmost leaf (keep total - 5 live)
+    for e in (total - 4)..=total {
+        idx.delete_one(e, 1).unwrap();
+    }
+    idx.flush().unwrap();
+    assert_eq!(
+        idx.snapshot().core.last_live_key().unwrap(),
+        Some(EavtKey::one(total - 5, 1))
+    );
+    assert_eq!(idx.snapshot().max_entity_id().unwrap(), Some(total - 5));
+
+    // Fully tombstone the rightmost several leaves so backtracking crosses internal-node boundaries
+    let cutoff = total - (NODE_CELLS as u64) * 3;
+    for e in (cutoff + 1)..=total {
+        idx.delete_one(e, 1).unwrap();
+    }
+    idx.flush().unwrap();
+    assert_eq!(
+        idx.snapshot().core.last_live_key().unwrap(),
+        Some(EavtKey::one(cutoff, 1))
+    );
+    assert_eq!(idx.snapshot().max_entity_id().unwrap(), Some(cutoff));
+}
+
+#[test]
+fn test_clean_cow_btree_flush_does_not_increment_tx_gen() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("clean_flush_tx_gen.idx");
+    let mut tree = CowBTree::<EavtKey>::open(&path).unwrap();
+
+    // Genesis bootstrap sets tx_gen = 1; flushing with no dirty state must be a no-op
+    assert_eq!(tree.tx_gen, 1);
+    let initial_next_page = tree.write_pager.next_page_id;
+    tree.flush().unwrap();
+    assert_eq!(tree.tx_gen, 1);
+    assert_eq!(tree.write_pager.next_page_id, initial_next_page);
+
+    // Dirty write + flush increments tx_gen once
+    tree.put_value(EavtKey::one(1, 1), &Value::Int64(42))
+        .unwrap();
+    tree.flush().unwrap();
+    assert_eq!(tree.tx_gen, 2);
+    let post_write_next_page = tree.write_pager.next_page_id;
+
+    // Subsequent clean flushes must NOT increment tx_gen or allocate pages
+    tree.flush().unwrap();
+    tree.flush().unwrap();
+    assert_eq!(tree.tx_gen, 2);
+    assert_eq!(tree.write_pager.next_page_id, post_write_next_page);
+
+    // Reopen and flush cleanly -> tx_gen stays 2
+    drop(tree);
+    let mut reopened = CowBTree::<EavtKey>::open(&path).unwrap();
+    assert_eq!(reopened.tx_gen, 2);
+    reopened.flush().unwrap();
+    assert_eq!(reopened.tx_gen, 2);
+}
+
+#[test]
+fn test_for_each_range_early_stop_and_typed_visitors() {
+    let dir = tempdir().unwrap();
+    let eavt_path = dir.path().join("visitor_eavt.idx");
+    let aevt_path = dir.path().join("visitor_aevt.idx");
+
+    let mut eavt = EavtIndex::open(&eavt_path).unwrap();
+    let mut aevt = AevtIndex::open(&aevt_path).unwrap();
+
+    // Populate across multiple leaves with two attributes per entity
+    let count = (NODE_CELLS * 3) as u64;
+    for e in 1..=count {
+        let v1 = Value::Int64(e as i64);
+        let v2 = Value::String(format!("name_{e}"));
+        eavt.put_one(e, 1, &v1).unwrap();
+        eavt.put_one(e, 2, &v2).unwrap();
+        aevt.put_one(1, e, &v1).unwrap();
+        aevt.put_one(2, e, &v2).unwrap();
+    }
+    eavt.flush().unwrap();
+    aevt.flush().unwrap();
+
+    let eavt_snap = eavt.snapshot();
+    let aevt_snap = aevt.snapshot();
+
+    // 1. EavtSnapshot::get_one_cell
+    let cell = eavt_snap.get_one_cell(42, 1).unwrap().unwrap();
+    assert_eq!(
+        eavt_snap.core.decode_value(&cell).unwrap(),
+        Value::Int64(42)
+    );
+    assert!(eavt_snap.get_one_cell(999_999, 1).unwrap().is_none());
+
+    // 2. BTreeSnapshot::for_each_range early-stop on Ok(false)
+    let mut seen_early = Vec::new();
+    eavt_snap
+        .core
+        .for_each_range(EavtKey::one(10, 1), EavtKey::one(count, 2), |k, _| {
+            seen_early.push((k.e, k.a));
+            Ok(seen_early.len() < 5)
+        })
+        .unwrap();
+    assert_eq!(
+        seen_early,
+        vec![(10, 1), (10, 2), (11, 1), (11, 2), (12, 1)]
+    );
+
+    // 3. EavtSnapshot::for_each_entity_range filters out non-matching attributes cleanly
+    let mut range_attr2 = Vec::new();
+    eavt_snap
+        .for_each_entity_range(20, 25, 2, |e, cell| {
+            range_attr2.push((e, eavt_snap.core.decode_value(cell)?));
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(
+        range_attr2,
+        (20..=25)
+            .map(|e| (e, Value::String(format!("name_{e}"))))
+            .collect::<Vec<_>>()
+    );
+
+    // 4. AevtSnapshot::for_each_attr streams all entities for attr 1 and respects early-stop
+    let mut aevt_entities = Vec::new();
+    aevt_snap
+        .for_each_attr(1, |e, _| {
+            aevt_entities.push(e);
+            Ok(aevt_entities.len() < 10)
+        })
+        .unwrap();
+    assert_eq!(aevt_entities, (1..=10).collect::<Vec<_>>());
+}

@@ -1137,9 +1137,12 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
         }
     }
 
-    pub fn range_scan(&self, start_key: K, end_key: K) -> Result<Vec<(K, CellValue)>, MesoError> {
+    pub fn for_each_range<F>(&self, start_key: K, end_key: K, mut f: F) -> Result<(), MesoError>
+    where
+        F: FnMut(K, &CellValue) -> Result<bool, MesoError>,
+    {
         if start_key > end_key {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         let mut stack = [(0u32, 0usize); MAX_TREE_DEPTH];
@@ -1151,7 +1154,7 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
         loop {
             if depth >= MAX_TREE_DEPTH {
                 return Err(MesoError::CorruptedData(format!(
-                    "BTreeSnapshot::range_scan descent exceeded MAX_TREE_DEPTH ({})",
+                    "BTreeSnapshot::for_each_range descent exceeded MAX_TREE_DEPTH ({})",
                     MAX_TREE_DEPTH
                 )));
             }
@@ -1159,18 +1162,16 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
             let node = self.pager.get_node::<K>(current_page_id)?;
             let num_cells = usize::from(node.header.num_cells);
             if num_cells == 0 {
-                return Ok(Vec::new());
+                return Ok(());
             }
 
             if node.header.is_leaf == 1 {
                 break;
             }
 
-            let mut child_idx = 0usize;
-            while child_idx < num_cells && start_key >= node.keys[child_idx] {
-                child_idx += 1;
-            }
-            child_idx = child_idx.saturating_sub(1);
+            let child_idx = node.keys[..num_cells]
+                .partition_point(|k| *k <= start_key)
+                .saturating_sub(1);
 
             stack[stack_len] = (current_page_id, child_idx);
             stack_len += 1;
@@ -1179,14 +1180,13 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
         }
 
         // 2. Scan leaves and advance across subtrees via the zero-allocation parent stack
-        let mut results = Vec::new();
         let mut is_first_leaf = true;
 
         'leaf_scan: loop {
             let node = self.pager.get_node::<K>(current_page_id)?;
             if node.header.is_leaf != 1 {
                 return Err(MesoError::CorruptedData(format!(
-                    "Non-leaf page {} encountered during range_scan leaf traversal",
+                    "Non-leaf page {} encountered during for_each_range leaf traversal",
                     current_page_id
                 )));
             }
@@ -1202,10 +1202,10 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
             for i in start_idx..num_cells {
                 let key = node.keys[i];
                 if key > end_key {
-                    return Ok(results);
+                    return Ok(());
                 }
-                if node.values[i].type_tag != TAG_TOMBSTONE {
-                    results.push((key, node.values[i]));
+                if node.values[i].type_tag != TAG_TOMBSTONE && !f(key, &node.values[i])? {
+                    return Ok(());
                 }
             }
 
@@ -1218,7 +1218,7 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
 
                 if next_idx < p_cells {
                     if parent.keys[next_idx] > end_key {
-                        return Ok(results);
+                        return Ok(());
                     }
 
                     stack[stack_len] = (parent_id, next_idx);
@@ -1228,7 +1228,7 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
                     loop {
                         if stack_len >= MAX_TREE_DEPTH {
                             return Err(MesoError::CorruptedData(format!(
-                                "BTreeSnapshot::range_scan descent exceeded MAX_TREE_DEPTH ({})",
+                                "BTreeSnapshot::for_each_range descent exceeded MAX_TREE_DEPTH ({})",
                                 MAX_TREE_DEPTH
                             )));
                         }
@@ -1239,7 +1239,7 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
                         let sub_cells = usize::from(sub_node.header.num_cells);
                         if sub_cells == 0 {
                             return Err(MesoError::CorruptedData(format!(
-                                "Empty internal node {} encountered during range_scan",
+                                "Empty internal node {} encountered during for_each_range",
                                 current_page_id
                             )));
                         }
@@ -1255,6 +1255,15 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
             break;
         }
 
+        Ok(())
+    }
+
+    pub fn range_scan(&self, start_key: K, end_key: K) -> Result<Vec<(K, CellValue)>, MesoError> {
+        let mut results = Vec::new();
+        self.for_each_range(start_key, end_key, |k, cell| {
+            results.push((k, *cell));
+            Ok(true)
+        })?;
         Ok(results)
     }
 
@@ -1263,45 +1272,116 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
         decode_cell_with(cell, max_hops, |pid| self.pager.get_overflow(pid))
     }
 
-    fn find_max_live_key_in_subtree(
-        &self,
-        page_id: u32,
-        depth: usize,
-    ) -> Result<Option<K>, MesoError> {
-        if depth > MAX_TREE_DEPTH {
-            return Err(MesoError::CorruptedData(format!(
-                "BTreeSnapshot::max_key exceeded MAX_TREE_DEPTH ({})",
-                MAX_TREE_DEPTH
-            )));
+    /// Returns the maximum live (non-tombstoned) key in O(log N) by descending the rightmost
+    /// spine (`child_idx = num_cells - 1`) using a stack-allocated parent cursor, backtracking
+    /// left only if an entire leaf is tombstoned.
+    pub fn last_live_key(&self) -> Result<Option<K>, MesoError> {
+        let mut stack = [(0u32, 0usize); MAX_TREE_DEPTH];
+        let mut stack_len = 0usize;
+        let mut current_page_id = self.root_page_id;
+        let mut depth = 0usize;
+
+        // 1. Descend child_idx = num_cells - 1 to the rightmost leaf
+        loop {
+            if depth >= MAX_TREE_DEPTH {
+                return Err(MesoError::CorruptedData(format!(
+                    "BTreeSnapshot::last_live_key descent exceeded MAX_TREE_DEPTH ({})",
+                    MAX_TREE_DEPTH
+                )));
+            }
+
+            let node = self.pager.get_node::<K>(current_page_id)?;
+            let num_cells = usize::from(node.header.num_cells);
+            if num_cells == 0 {
+                if depth == 0 && node.header.is_leaf == 1 {
+                    return Ok(None);
+                }
+                return Err(MesoError::CorruptedData(format!(
+                    "Empty non-root or internal node {} encountered during last_live_key",
+                    current_page_id
+                )));
+            }
+
+            if node.header.is_leaf == 1 {
+                break;
+            }
+
+            let child_idx = num_cells - 1;
+            stack[stack_len] = (current_page_id, child_idx);
+            stack_len += 1;
+            current_page_id = node.values[child_idx].child_page_id()?;
+            depth += 1;
         }
 
-        let node = self.pager.get_node::<K>(page_id)?;
-        let num_cells = usize::from(node.header.num_cells);
-        if num_cells == 0 {
-            return Ok(None);
-        }
-
-        if node.header.is_leaf == 1 {
+        // 2. Scan leaf right-to-left; walk left via parent stack only if entirely tombstoned
+        'leaf_scan: loop {
+            let node = self.pager.get_node::<K>(current_page_id)?;
+            if node.header.is_leaf != 1 {
+                return Err(MesoError::CorruptedData(format!(
+                    "Non-leaf page {} encountered during last_live_key leaf traversal",
+                    current_page_id
+                )));
+            }
+            let num_cells = usize::from(node.header.num_cells);
             for i in (0..num_cells).rev() {
                 if node.values[i].type_tag != TAG_TOMBSTONE {
                     return Ok(Some(node.keys[i]));
                 }
             }
-            Ok(None)
-        } else {
-            for i in (0..num_cells).rev() {
-                let child_page_id = node.values[i].child_page_id()?;
-                if let Some(found) = self.find_max_live_key_in_subtree(child_page_id, depth + 1)? {
-                    return Ok(Some(found));
+
+            while stack_len > 0 {
+                stack_len -= 1;
+                let (parent_id, child_idx) = stack[stack_len];
+                if child_idx > 0 {
+                    let parent = self.pager.get_node::<K>(parent_id)?;
+                    let prev_idx = child_idx - 1;
+                    if prev_idx >= usize::from(parent.header.num_cells) {
+                        return Err(MesoError::CorruptedData(format!(
+                            "Parent node {} child index {} out of bounds",
+                            parent_id, prev_idx
+                        )));
+                    }
+
+                    stack[stack_len] = (parent_id, prev_idx);
+                    stack_len += 1;
+                    current_page_id = parent.values[prev_idx].child_page_id()?;
+
+                    loop {
+                        if stack_len >= MAX_TREE_DEPTH {
+                            return Err(MesoError::CorruptedData(format!(
+                                "BTreeSnapshot::last_live_key descent exceeded MAX_TREE_DEPTH ({})",
+                                MAX_TREE_DEPTH
+                            )));
+                        }
+                        let sub_node = self.pager.get_node::<K>(current_page_id)?;
+                        if sub_node.header.is_leaf == 1 {
+                            break;
+                        }
+                        let sub_cells = usize::from(sub_node.header.num_cells);
+                        if sub_cells == 0 {
+                            return Err(MesoError::CorruptedData(format!(
+                                "Empty internal node {} encountered during last_live_key",
+                                current_page_id
+                            )));
+                        }
+                        let rightmost_idx = sub_cells - 1;
+                        stack[stack_len] = (current_page_id, rightmost_idx);
+                        stack_len += 1;
+                        current_page_id = sub_node.values[rightmost_idx].child_page_id()?;
+                    }
+
+                    continue 'leaf_scan;
                 }
             }
-            Ok(None)
+
+            return Ok(None);
         }
     }
 
     /// Returns the maximum live (non-tombstoned) key present in the B+Tree, if any.
+    #[inline]
     pub fn max_key(&self) -> Result<Option<K>, MesoError> {
-        self.find_max_live_key_in_subtree(self.root_page_id, 1)
+        self.last_live_key()
     }
 }
 
@@ -1406,8 +1486,17 @@ impl EavtIndex {
 }
 
 impl EavtSnapshot {
+    #[inline]
+    pub fn get_one_cell(
+        &self,
+        e: EntityId,
+        a: AttributeId,
+    ) -> Result<Option<CellValue>, MesoError> {
+        self.core.get_kv(EavtKey::one(e, a))
+    }
+
     pub fn get_one(&self, e: EntityId, a: AttributeId) -> Result<Option<Value>, MesoError> {
-        if let Some(cell) = self.core.get_kv(EavtKey::one(e, a))? {
+        if let Some(cell) = self.get_one_cell(e, a)? {
             Ok(Some(self.core.decode_value(&cell)?))
         } else {
             Ok(None)
@@ -1429,11 +1518,11 @@ impl EavtSnapshot {
             v_hi: u64::MAX,
             v_lo: u64::MAX,
         };
-        let kvs = self.core.range_scan(start, end)?;
-        let mut out = Vec::with_capacity(kvs.len());
-        for (_, cell) in kvs {
-            out.push(self.core.decode_value(&cell)?);
-        }
+        let mut out = Vec::new();
+        self.core.for_each_range(start, end, |_, cell| {
+            out.push(self.core.decode_value(cell)?);
+            Ok(true)
+        })?;
         Ok(out)
     }
 
@@ -1452,20 +1541,27 @@ impl EavtSnapshot {
             v_hi: u64::MAX,
             v_lo: u64::MAX,
         };
-        let kvs = self.core.range_scan(start, end)?;
-        let mut out = Vec::with_capacity(kvs.len());
-        for (k, cell) in kvs {
-            out.push((k.a, self.core.decode_value(&cell)?));
-        }
+        let mut out = Vec::new();
+        self.core.for_each_range(start, end, |k, cell| {
+            out.push((k.a, self.core.decode_value(cell)?));
+            Ok(true)
+        })?;
         Ok(out)
     }
 
-    pub fn range_scan_entities(
+    pub fn for_each_entity_range<F>(
         &self,
         start_e: EntityId,
         end_e: EntityId,
         a: AttributeId,
-    ) -> Result<Vec<(EntityId, Value)>, MesoError> {
+        mut f: F,
+    ) -> Result<(), MesoError>
+    where
+        F: FnMut(EntityId, &CellValue) -> Result<bool, MesoError>,
+    {
+        if start_e > end_e {
+            return Ok(());
+        }
         let start = EavtKey {
             e: start_e,
             a,
@@ -1480,19 +1576,32 @@ impl EavtSnapshot {
             v_hi: u64::MAX,
             v_lo: u64::MAX,
         };
-        let kvs = self.core.range_scan(start, end)?;
-        let mut out = Vec::with_capacity(kvs.len());
-        for (k, cell) in kvs {
-            if k.a == a {
-                out.push((k.e, self.core.decode_value(&cell)?));
-            }
-        }
+        self.core.for_each_range(
+            start,
+            end,
+            |k, cell| {
+                if k.a == a { f(k.e, cell) } else { Ok(true) }
+            },
+        )
+    }
+
+    pub fn range_scan_entities(
+        &self,
+        start_e: EntityId,
+        end_e: EntityId,
+        a: AttributeId,
+    ) -> Result<Vec<(EntityId, Value)>, MesoError> {
+        let mut out = Vec::new();
+        self.for_each_entity_range(start_e, end_e, a, |e, cell| {
+            out.push((e, self.core.decode_value(cell)?));
+            Ok(true)
+        })?;
         Ok(out)
     }
 
     /// Returns the highest live EntityId recorded in the EAVT B+Tree, if non-empty.
     pub fn max_entity_id(&self) -> Result<Option<EntityId>, MesoError> {
-        Ok(self.core.max_key()?.map(|k| k.e))
+        Ok(self.core.last_live_key()?.map(|k| k.e))
     }
 
     // --- Phase 2A Compatibility Shims for NowIndexSnapshot ---
@@ -1608,24 +1717,27 @@ impl AevtSnapshot {
             v_hi: u64::MAX,
             v_lo: u64::MAX,
         };
-        let kvs = self.core.range_scan(start, end)?;
-        let mut out = Vec::with_capacity(kvs.len());
-        for (_, cell) in kvs {
-            out.push(self.core.decode_value(&cell)?);
-        }
+        let mut out = Vec::new();
+        self.core.for_each_range(start, end, |_, cell| {
+            out.push(self.core.decode_value(cell)?);
+            Ok(true)
+        })?;
         Ok(out)
     }
 
-    pub fn scan_attr(&self, a: AttributeId) -> Result<Vec<(EntityId, Value)>, MesoError> {
-        self.range_scan(a, 0, u64::MAX)
-    }
-
-    pub fn range_scan(
+    pub fn for_each_attr_range<F>(
         &self,
         a: AttributeId,
         start_e: EntityId,
         end_e: EntityId,
-    ) -> Result<Vec<(EntityId, Value)>, MesoError> {
+        mut f: F,
+    ) -> Result<(), MesoError>
+    where
+        F: FnMut(EntityId, &CellValue) -> Result<bool, MesoError>,
+    {
+        if start_e > end_e {
+            return Ok(());
+        }
         let start = AevtKey {
             a,
             _pad: 0,
@@ -1640,11 +1752,31 @@ impl AevtSnapshot {
             v_hi: u64::MAX,
             v_lo: u64::MAX,
         };
-        let kvs = self.core.range_scan(start, end)?;
-        let mut out = Vec::with_capacity(kvs.len());
-        for (k, cell) in kvs {
-            out.push((k.e, self.core.decode_value(&cell)?));
-        }
+        self.core.for_each_range(start, end, |k, cell| f(k.e, cell))
+    }
+
+    pub fn for_each_attr<F>(&self, a: AttributeId, f: F) -> Result<(), MesoError>
+    where
+        F: FnMut(EntityId, &CellValue) -> Result<bool, MesoError>,
+    {
+        self.for_each_attr_range(a, 0, u64::MAX, f)
+    }
+
+    pub fn scan_attr(&self, a: AttributeId) -> Result<Vec<(EntityId, Value)>, MesoError> {
+        self.range_scan(a, 0, u64::MAX)
+    }
+
+    pub fn range_scan(
+        &self,
+        a: AttributeId,
+        start_e: EntityId,
+        end_e: EntityId,
+    ) -> Result<Vec<(EntityId, Value)>, MesoError> {
+        let mut out = Vec::new();
+        self.for_each_attr_range(a, start_e, end_e, |e, cell| {
+            out.push((e, self.core.decode_value(cell)?));
+            Ok(true)
+        })?;
         Ok(out)
     }
 }
@@ -1739,14 +1871,14 @@ impl AvetSnapshot {
             e: u64::MAX,
         };
 
-        let kvs = self.core.range_scan(start, end)?;
-        let mut matches = Vec::with_capacity(kvs.len());
-        for (k, cell) in kvs {
-            let decoded = self.core.decode_value(&cell)?;
+        let mut matches = Vec::new();
+        self.core.for_each_range(start, end, |k, cell| {
+            let decoded = self.core.decode_value(cell)?;
             if decoded == *v {
                 matches.push(k.e);
             }
-        }
+            Ok(true)
+        })?;
         Ok(matches)
     }
 
@@ -1771,11 +1903,11 @@ impl AvetSnapshot {
             e: u64::MAX,
         };
 
-        let kvs = self.core.range_scan(start, end)?;
-        let mut out = Vec::with_capacity(kvs.len());
-        for (k, cell) in kvs {
-            out.push((k.e, self.core.decode_value(&cell)?));
-        }
+        let mut out = Vec::new();
+        self.core.for_each_range(start, end, |k, cell| {
+            out.push((k.e, self.core.decode_value(cell)?));
+            Ok(true)
+        })?;
         Ok(out)
     }
 
@@ -1858,8 +1990,12 @@ impl VaetSnapshot {
     ) -> Result<Vec<EntityId>, MesoError> {
         let start = VaetKey::new(target_e, a, 0);
         let end = VaetKey::new(target_e, a, u64::MAX);
-        let kvs = self.core.range_scan(start, end)?;
-        Ok(kvs.into_iter().map(|(k, _)| k.source_e).collect())
+        let mut out = Vec::new();
+        self.core.for_each_range(start, end, |k, _| {
+            out.push(k.source_e);
+            Ok(true)
+        })?;
+        Ok(out)
     }
 
     pub fn get_all_reverse_refs(
@@ -1868,8 +2004,12 @@ impl VaetSnapshot {
     ) -> Result<Vec<(AttributeId, EntityId)>, MesoError> {
         let start = VaetKey::new(target_e, 0, 0);
         let end = VaetKey::new(target_e, u32::MAX, u64::MAX);
-        let kvs = self.core.range_scan(start, end)?;
-        Ok(kvs.into_iter().map(|(k, _)| (k.a, k.source_e)).collect())
+        let mut out = Vec::new();
+        self.core.for_each_range(start, end, |k, _| {
+            out.push((k.a, k.source_e));
+            Ok(true)
+        })?;
+        Ok(out)
     }
 }
 
