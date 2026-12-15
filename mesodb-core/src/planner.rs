@@ -25,6 +25,7 @@ use crate::{
         WhereClause,
     },
     bitmap::hash_value,
+    btree::BTreeRangeCursor,
     db::{OutputFormat, QueryInput, WorldView},
     error::MesoError,
     executor::{
@@ -34,14 +35,14 @@ use crate::{
         values_join_equal, values_pred_equal, values_to_arrow_column,
     },
     page::{
-        CellValue, EavtKey, INLINE_LEN_OVERFLOW, INLINE_SSO_CAP, TAG_BOOL, TAG_BYTES, TAG_DECIMAL,
-        TAG_FLOAT64, TAG_INT64, TAG_KEYWORD, TAG_REF, TAG_STRING, TAG_TIMESTAMP, TAG_UUID,
-        encode_value_sort_key,
+        AevtKey, CellValue, EavtKey, INLINE_LEN_OVERFLOW, INLINE_SSO_CAP, TAG_BOOL, TAG_BYTES,
+        TAG_DECIMAL, TAG_FLOAT64, TAG_INT64, TAG_KEYWORD, TAG_REF, TAG_STRING, TAG_TIMESTAMP,
+        TAG_UUID, encode_value_sort_key,
     },
     schema::{Attribute, Cardinality, SchemaMap, ValueType},
     temporal::{
         self, AggTarget, FastAggKind, HistoryColSpec, HistoryStreamRequest, SCAN_BATCH_SIZE,
-        ScanFilter, UnboxedUngroupedAgg, fast_agg_supported_for_type,
+        ScanFilter, UnboxedAggSlot, UnboxedUngroupedAgg, fast_agg_supported_for_type,
         fast_dedup_supported_for_type,
     },
     types::{
@@ -268,6 +269,11 @@ impl<'a> QueryPlanner<'a> {
             let active_schema = self.resolve_active_schema();
             if let Some(batches) =
                 self.try_aggregate_scan_fast_path(query, &active_schema, deadline)?
+            {
+                return Ok(batches);
+            }
+            if let Some(batches) =
+                self.try_aevt_merge_join_groupby_fast_path(query, &active_schema, deadline)?
             {
                 return Ok(batches);
             }
@@ -1348,6 +1354,456 @@ impl<'a> QueryPlanner<'a> {
         )?;
 
         let batches = self.finalize_unboxed_agg_output(query, &col_names, &agg)?;
+        Ok(Some(batches))
+    }
+
+    // =========================================================================
+    // Sorted `AEVT` Merge-Join Group-By Fast-Path (Phase 6B §4.3)
+    // =========================================================================
+
+    fn try_aevt_merge_join_groupby_fast_path(
+        &self,
+        query: &Query,
+        active_schema: &SchemaMap,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<RecordBatch>>, MesoError> {
+        let clause_len = query.where_clauses.len();
+        if query.find.len() < 2
+            || (clause_len != 2 && clause_len != 3)
+            || !query.order_by.is_empty()
+        {
+            return Ok(None);
+        }
+
+        // Validate `:find` shape and `:return-keys` arity upfront.
+        if matches!(
+            query.find_shape,
+            FindReturnShape::Scalar | FindReturnShape::Collection
+        ) && query.find.len() != 1
+        {
+            return Err(MesoError::InvalidQuery(format!(
+                "{:?} :find shape requires exactly 1 projection element, got {}",
+                query.find_shape,
+                query.find.len()
+            )));
+        }
+        if let Some(ref rk) = query.return_keys {
+            if query.find_shape != FindReturnShape::Relation {
+                return Err(MesoError::InvalidQuery(
+                    ":keys/:strs/:syms can only be used with relation :find shape".into(),
+                ));
+            }
+            if rk.names().len() != query.find.len() {
+                return Err(MesoError::InvalidQuery(format!(
+                    "Return keys count ({}) does not match :find count ({})",
+                    rk.names().len(),
+                    query.find.len()
+                )));
+            }
+        }
+
+        // Extract simple `(e_var, attr, v_var)` Cardinality::One patterns.
+        let mut patterns: Vec<(&str, Arc<Attribute>, &str)> = Vec::with_capacity(clause_len);
+        for clause in &query.where_clauses {
+            let WhereClause::DataPattern {
+                src: None,
+                e: Term::Variable(e_var),
+                a: Term::Keyword(a_kw),
+                v: Term::Variable(v_var),
+                tx: None,
+                op: None,
+            } = clause
+            else {
+                return Ok(None);
+            };
+            if e_var == v_var {
+                return Ok(None);
+            }
+            let a_id = active_schema
+                .get_id(a_kw)
+                .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", a_kw)))?;
+            let attr = active_schema
+                .get_by_id(a_id)
+                .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute id: {}", a_id)))?;
+            if attr.cardinality != Cardinality::One {
+                return Ok(None);
+            }
+            patterns.push((e_var.as_str(), attr, v_var.as_str()));
+        }
+
+        // Identify the single grouping variable and all aggregate specs in `:find`.
+        #[derive(Clone, Copy)]
+        enum FindSlot {
+            Group,
+            Agg(usize),
+        }
+
+        let mut group_var: Option<&str> = None;
+        let mut find_slots: Vec<FindSlot> = Vec::with_capacity(query.find.len());
+        let mut raw_aggs: Vec<(&str, &str, FastAggKind)> = Vec::new();
+        let mut col_names: Vec<String> = Vec::with_capacity(query.find.len());
+
+        for fs in &query.find {
+            match fs {
+                FindSpec::Variable(v) => {
+                    match group_var {
+                        None => group_var = Some(v.as_str()),
+                        Some(prev) if prev == v.as_str() => {}
+                        Some(_) => return Ok(None), // Multi-column group-by falls back
+                    }
+                    find_slots.push(FindSlot::Group);
+                    col_names.push(v.replace('?', ""));
+                }
+                FindSpec::Aggregate {
+                    func,
+                    arg,
+                    param: None,
+                } => {
+                    let kind = AggKind::parse(func, None)?;
+                    let Some(fast_kind) = FastAggKind::from_agg_kind(kind) else {
+                        return Ok(None);
+                    };
+                    let agg_idx = raw_aggs.len();
+                    raw_aggs.push((func.as_str(), arg.as_str(), fast_kind));
+                    find_slots.push(FindSlot::Agg(agg_idx));
+                    col_names.push(format!("{}_{}", func, arg.replace('?', "")));
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        let Some(g_var) = group_var else {
+            return Ok(None);
+        };
+        if raw_aggs.is_empty() {
+            return Ok(None);
+        }
+
+        // Match either:
+        //  (A) 2-Attribute Same-Entity Merge-Join: `[?e :attr_g ?g] [?e :attr_v ?v]`
+        //  (B) 3-Attribute FK Join Merge-Join: `[?u :attr_g ?g] [?o :attr_fk ?u] [?o :attr_v ?v]`
+        enum GroupJoinPlan<'p> {
+            SameEntity {
+                e_var: &'p str,
+                attr_g: Arc<Attribute>,
+                attr_v: Arc<Attribute>,
+                v_var: &'p str,
+            },
+            FkJoin {
+                u_var: &'p str,
+                o_var: &'p str,
+                attr_g: Arc<Attribute>,
+                attr_fk: Arc<Attribute>,
+                attr_v: Arc<Attribute>,
+                v_var: &'p str,
+            },
+        }
+
+        let plan = if patterns.len() == 2 {
+            let (p0, p1) = (&patterns[0], &patterns[1]);
+            if p0.0 != p1.0 {
+                return Ok(None);
+            }
+            let e_var = p0.0;
+            let (attr_g, attr_v, v_var) = if p0.2 == g_var && p1.2 != g_var {
+                (Arc::clone(&p0.1), Arc::clone(&p1.1), p1.2)
+            } else if p1.2 == g_var && p0.2 != g_var {
+                (Arc::clone(&p1.1), Arc::clone(&p0.1), p0.2)
+            } else {
+                return Ok(None);
+            };
+            GroupJoinPlan::SameEntity {
+                e_var,
+                attr_g,
+                attr_v,
+                v_var,
+            }
+        } else {
+            // Find the unique pattern binding `g_var` in value position: `[?u :attr_g ?g]`
+            let Some(g_idx) = patterns.iter().position(|p| p.2 == g_var) else {
+                return Ok(None);
+            };
+            let u_var = patterns[g_idx].0;
+            let attr_g = Arc::clone(&patterns[g_idx].1);
+            let rem: Vec<&(&str, Arc<Attribute>, &str)> = patterns
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| (i != g_idx).then_some(p))
+                .collect();
+            let (r0, r1) = (rem[0], rem[1]);
+            if r0.0 != r1.0 || r0.0 == u_var || r0.0 == g_var {
+                return Ok(None);
+            }
+            let o_var = r0.0;
+            let (attr_fk, attr_v, v_var) = if r0.2 == u_var && r1.2 != u_var && r1.2 != g_var {
+                (Arc::clone(&r0.1), Arc::clone(&r1.1), r1.2)
+            } else if r1.2 == u_var && r0.2 != u_var && r0.2 != g_var {
+                (Arc::clone(&r1.1), Arc::clone(&r0.1), r0.2)
+            } else {
+                return Ok(None);
+            };
+            if attr_fk.value_type != ValueType::Ref {
+                return Ok(None);
+            }
+            GroupJoinPlan::FkJoin {
+                u_var,
+                o_var,
+                attr_g,
+                attr_fk,
+                attr_v,
+                v_var,
+            }
+        };
+
+        let (val_entity_var, attr_v, v_var, fk_parent_var) = match &plan {
+            GroupJoinPlan::SameEntity {
+                e_var,
+                attr_v,
+                v_var,
+                ..
+            } => (*e_var, Arc::clone(attr_v), *v_var, None),
+            GroupJoinPlan::FkJoin {
+                u_var,
+                o_var,
+                attr_v,
+                v_var,
+                ..
+            } => (*o_var, Arc::clone(attr_v), *v_var, Some(*u_var)),
+        };
+
+        // Validate `:with` variables.
+        let mut with_has_entity = false;
+        let mut with_has_v = false;
+        for wv in &query.with_vars {
+            let s = wv.as_str();
+            if s == val_entity_var {
+                with_has_entity = true;
+            } else if s == v_var {
+                with_has_v = true;
+            } else if s == g_var {
+                // Already in group key.
+            } else if fk_parent_var == Some(s) {
+                // `:with ?u` without `?o` requires `(g, u, v)` dedup -> fall back to general path.
+                if !query.with_vars.iter().any(|x| x.as_str() == val_entity_var) {
+                    return Ok(None);
+                }
+            } else {
+                return Err(MesoError::PlanError(format!(
+                    "Unbound variable in :with: {}",
+                    wv
+                )));
+            }
+        }
+
+        // Resolve aggregate target slots & check unboxed support.
+        let mut agg_specs: Vec<(AggTarget, FastAggKind)> = Vec::with_capacity(raw_aggs.len());
+        for &(_, arg, fast_kind) in &raw_aggs {
+            let target = if arg == v_var {
+                AggTarget::Value
+            } else if arg == val_entity_var {
+                AggTarget::Entity
+            } else if arg == g_var || fk_parent_var == Some(arg) {
+                return Ok(None);
+            } else {
+                return Err(MesoError::PlanError(format!(
+                    "Unbound aggregate variable: {}",
+                    arg
+                )));
+            };
+            if !fast_agg_supported_for_type(fast_kind, target, &attr_v.value_type) {
+                return Ok(None);
+            }
+            agg_specs.push((target, fast_kind));
+        }
+
+        // Phase 6B §4.1: Datomic Set-Before-Aggregation Invariant for grouped queries.
+        let entity_in_key =
+            with_has_entity || agg_specs.iter().any(|&(t, _)| t == AggTarget::Entity);
+        let value_in_key = with_has_v || agg_specs.iter().any(|&(t, _)| t == AggTarget::Value);
+        let all_dup_insensitive = agg_specs.iter().all(|&(_, k)| k.is_dup_insensitive());
+
+        let needs_val_dedup =
+            !all_dup_insensitive && !entity_in_key && value_in_key && !attr_v.is_unique();
+        if needs_val_dedup && !fast_dedup_supported_for_type(&attr_v.value_type) {
+            return Ok(None);
+        }
+
+        let mut state = GroupedUnboxedAgg::new(
+            agg_specs,
+            &attr_v.value_type,
+            entity_in_key,
+            value_in_key,
+            attr_v.is_unique(),
+        )?;
+
+        // Execute the linear two-cursor merge-join.
+        match &plan {
+            GroupJoinPlan::SameEntity { attr_g, attr_v, .. } => {
+                let mut cur_g = MergedAevtOneCursor::new(self.view, attr_g.id)?;
+                let mut cur_v = MergedAevtOneCursor::new(self.view, attr_v.id)?;
+                let mut g_next = cur_g.next_live()?;
+                let mut v_next = cur_v.next_live()?;
+                let mut iters = 0usize;
+
+                while let (Some((eg, cg)), Some((ev, cv))) = (g_next, v_next) {
+                    if (iters & 0x3FF) == 0 {
+                        check_deadline(deadline)?;
+                    }
+                    iters = iters.wrapping_add(1);
+
+                    match eg.cmp(&ev) {
+                        Ordering::Less => {
+                            g_next = cur_g.next_live()?;
+                        }
+                        Ordering::Greater => {
+                            v_next = cur_v.next_live()?;
+                        }
+                        Ordering::Equal => {
+                            let gid = state.intern_group(cg, self.view)?;
+                            state.push_row(gid, eg, cv, &attr_v.value_type)?;
+                            g_next = cur_g.next_live()?;
+                            v_next = cur_v.next_live()?;
+                        }
+                    }
+                }
+            }
+            GroupJoinPlan::FkJoin {
+                attr_g,
+                attr_fk,
+                attr_v,
+                ..
+            } => {
+                // Pass 1: Build O(1) `u -> (gid + 1)` lookup table from `AEVT(attr_g) ⊕ RamOverlay`.
+                const DENSE_U_LIMIT: u64 = 2_097_152;
+                let mut u_to_gid_dense: Vec<u32> = Vec::new();
+                let mut u_to_gid_sparse: AHashMap<EntityId, u32> = AHashMap::new();
+
+                let mut cur_g = MergedAevtOneCursor::new(self.view, attr_g.id)?;
+                let mut iters = 0usize;
+                while let Some((u_id, cg)) = cur_g.next_live()? {
+                    if (iters & 0x3FF) == 0 {
+                        check_deadline(deadline)?;
+                    }
+                    iters = iters.wrapping_add(1);
+
+                    let gid = state.intern_group(cg, self.view)?;
+                    let encoded = gid
+                        .checked_add(1)
+                        .ok_or_else(|| MesoError::PlanError("Group ID overflow".into()))?;
+                    if u_id < DENSE_U_LIMIT {
+                        let idx = u_id as usize;
+                        if idx >= u_to_gid_dense.len() {
+                            u_to_gid_dense.resize(idx + 1, 0);
+                        }
+                        u_to_gid_dense[idx] = encoded;
+                    } else {
+                        u_to_gid_sparse.insert(u_id, gid);
+                    }
+                }
+
+                if state.num_groups() > 0 {
+                    // Pass 2: Linear two-cursor merge-join on `o ASC` over `AEVT(attr_fk)` and `AEVT(attr_v)`.
+                    let mut cur_fk = MergedAevtOneCursor::new(self.view, attr_fk.id)?;
+                    let mut cur_v = MergedAevtOneCursor::new(self.view, attr_v.id)?;
+                    let mut fk_next = cur_fk.next_live()?;
+                    let mut v_next = cur_v.next_live()?;
+
+                    while let (Some((eo_fk, c_fk)), Some((eo_v, cv))) = (fk_next, v_next) {
+                        if (iters & 0x3FF) == 0 {
+                            check_deadline(deadline)?;
+                        }
+                        iters = iters.wrapping_add(1);
+
+                        match eo_fk.cmp(&eo_v) {
+                            Ordering::Less => {
+                                fk_next = cur_fk.next_live()?;
+                            }
+                            Ordering::Greater => {
+                                v_next = cur_v.next_live()?;
+                            }
+                            Ordering::Equal => {
+                                if let Some(u_ref) = decode_ref_from_now_cell(c_fk)? {
+                                    let gid_opt = if u_ref < DENSE_U_LIMIT {
+                                        u_to_gid_dense
+                                            .get(u_ref as usize)
+                                            .copied()
+                                            .filter(|&x| x != 0)
+                                            .map(|x| x - 1)
+                                    } else {
+                                        u_to_gid_sparse.get(&u_ref).copied()
+                                    };
+                                    if let Some(gid) = gid_opt {
+                                        state.push_row(gid, eo_fk, cv, &attr_v.value_type)?;
+                                    }
+                                }
+                                fk_next = cur_fk.next_live()?;
+                                v_next = cur_v.next_live()?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Finalize active groups (filtering out any pre-interned groups with 0 matched rows).
+        let mut valid_groups = state.finalize_groups();
+        let offset = query.offset.unwrap_or(0);
+        if offset >= valid_groups.len() || query.limit == Some(0) {
+            return Ok(Some(Vec::new()));
+        }
+        if offset > 0 {
+            valid_groups.drain(0..offset);
+        }
+        if let Some(lim) = query.limit {
+            valid_groups.truncate(lim);
+        }
+        if matches!(
+            query.find_shape,
+            FindReturnShape::Scalar | FindReturnShape::Tuple
+        ) {
+            valid_groups.truncate(1);
+        }
+        if valid_groups.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+
+        let num_out = valid_groups.len();
+        let mut fields = Vec::with_capacity(find_slots.len());
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(find_slots.len());
+
+        for (col_idx, slot) in find_slots.iter().enumerate() {
+            let mut vals = Vec::with_capacity(num_out);
+            match *slot {
+                FindSlot::Group => {
+                    for (gval, _) in &valid_groups {
+                        vals.push(gval.clone());
+                    }
+                }
+                FindSlot::Agg(agg_idx) => {
+                    for (_, aggs) in &valid_groups {
+                        vals.push(aggs[agg_idx].clone());
+                    }
+                    // Coerce mixed Int64/Float64 across groups in `sum` to Float64.
+                    if raw_aggs[agg_idx].2 == FastAggKind::Sum
+                        && vals.iter().any(|v| matches!(v, Value::Float64(_)))
+                        && vals
+                            .iter()
+                            .all(|v| matches!(v, Value::Float64(_) | Value::Int64(_)))
+                    {
+                        for v in &mut vals {
+                            if let Value::Int64(i) = *v {
+                                *v = Value::Float64(canonicalize_f64(i as f64));
+                            }
+                        }
+                    }
+                }
+            }
+            let (field, arr) = values_to_arrow_column(&col_names[col_idx], &vals)?;
+            fields.push(field);
+            arrays.push(arr);
+        }
+
+        let batches = self.finalize_output_batch(query, arrays, fields)?;
         Ok(Some(batches))
     }
 
@@ -6887,5 +7343,1380 @@ fn push_disk_cell_unboxed(
             "Unexpected CellValue (tag={}, len={}) for {:?}",
             cell.type_tag, cell.inline_len, vt
         ))),
+    }
+}
+
+// =============================================================================
+// Sorted `AEVT` + `RamOverlay` Merge Cursor & Inline SSO Group Interner (Phase 6B §4.3)
+// =============================================================================
+
+#[derive(Clone, Copy)]
+enum NowCellRef<'a> {
+    Disk(CellValue),
+    Ram(&'a Value),
+}
+
+struct MergedAevtOneCursor<'a> {
+    disk: BTreeRangeCursor<'a, AevtKey>,
+    disk_peek: Option<(EntityId, CellValue)>,
+    ram: std::iter::Peekable<
+        std::collections::btree_map::Range<'a, (AttributeId, EntityId, u128), Option<Value>>,
+    >,
+}
+
+impl<'a> MergedAevtOneCursor<'a> {
+    fn new(view: &'a WorldView, a: AttributeId) -> Result<Self, MesoError> {
+        let mut disk = view.aevt_index.attr_cursor(a)?;
+        let disk_peek = disk.next_entry()?.map(|(k, c)| (k.e, c));
+        let ram = view
+            .ram_overlay
+            .aevt
+            .range((a, 0, 0)..=(a, u64::MAX, u128::MAX))
+            .peekable();
+        Ok(Self {
+            disk,
+            disk_peek,
+            ram,
+        })
+    }
+
+    #[inline]
+    fn next_live(&mut self) -> Result<Option<(EntityId, NowCellRef<'a>)>, MesoError> {
+        loop {
+            match (self.disk_peek, self.ram.peek().copied()) {
+                (Some((de, dcell)), Some((&(_, re, _), opt_v))) => match de.cmp(&re) {
+                    Ordering::Less => {
+                        self.disk_peek = self.disk.next_entry()?.map(|(k, c)| (k.e, c));
+                        return Ok(Some((de, NowCellRef::Disk(dcell))));
+                    }
+                    Ordering::Equal => {
+                        self.disk_peek = self.disk.next_entry()?.map(|(k, c)| (k.e, c));
+                        self.ram.next();
+                        if let Some(v) = opt_v {
+                            return Ok(Some((re, NowCellRef::Ram(v))));
+                        }
+                    }
+                    Ordering::Greater => {
+                        self.ram.next();
+                        if let Some(v) = opt_v {
+                            return Ok(Some((re, NowCellRef::Ram(v))));
+                        }
+                    }
+                },
+                (Some((de, dcell)), None) => {
+                    self.disk_peek = self.disk.next_entry()?.map(|(k, c)| (k.e, c));
+                    return Ok(Some((de, NowCellRef::Disk(dcell))));
+                }
+                (None, Some((&(_, re, _), opt_v))) => {
+                    self.ram.next();
+                    if let Some(v) = opt_v {
+                        return Ok(Some((re, NowCellRef::Ram(v))));
+                    }
+                }
+                (None, None) => return Ok(None),
+            }
+        }
+    }
+}
+
+#[inline]
+fn decode_ref_from_now_cell(cell_ref: NowCellRef<'_>) -> Result<Option<EntityId>, MesoError> {
+    match cell_ref {
+        NowCellRef::Disk(cell) => {
+            if cell.type_tag == TAG_REF && cell.inline_len == 8 {
+                let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
+                Ok(Some(u64::from_le_bytes(bytes)))
+            } else {
+                Ok(None)
+            }
+        }
+        NowCellRef::Ram(Value::Ref(u)) => Ok(Some(*u)),
+        NowCellRef::Ram(_) => Ok(None),
+    }
+}
+
+#[inline]
+fn encode_inline_disk_key(cell: &CellValue) -> Result<Option<[u8; 24]>, MesoError> {
+    if cell.inline_len == INLINE_LEN_OVERFLOW {
+        return Ok(None);
+    }
+    let len = usize::from(cell.inline_len);
+    if len > INLINE_SSO_CAP {
+        return Err(MesoError::CorruptedData(format!(
+            "CellValue inline_len {} exceeds INLINE_SSO_CAP ({})",
+            len, INLINE_SSO_CAP
+        )));
+    }
+    let mut key = [0u8; 24];
+    key[0] = cell.type_tag;
+    key[1] = cell.inline_len;
+    key[2..2 + len].copy_from_slice(&cell.payload[..len]);
+    Ok(Some(key))
+}
+
+#[inline]
+fn encode_inline_ram_key(val: &Value) -> Option<[u8; 24]> {
+    let mut key = [0u8; 24];
+    match val {
+        Value::Boolean(b) => {
+            key[0] = TAG_BOOL;
+            key[1] = 1;
+            key[2] = u8::from(*b);
+            Some(key)
+        }
+        Value::Int64(i) => {
+            key[0] = TAG_INT64;
+            key[1] = 8;
+            key[2..10].copy_from_slice(&i.to_le_bytes());
+            Some(key)
+        }
+        Value::Float64(f) => {
+            key[0] = TAG_FLOAT64;
+            key[1] = 8;
+            key[2..10].copy_from_slice(&canonicalize_f64(*f).to_le_bytes());
+            Some(key)
+        }
+        Value::Ref(u) => {
+            key[0] = TAG_REF;
+            key[1] = 8;
+            key[2..10].copy_from_slice(&u.to_le_bytes());
+            Some(key)
+        }
+        Value::Timestamp(t) => {
+            key[0] = TAG_TIMESTAMP;
+            key[1] = 8;
+            key[2..10].copy_from_slice(&t.to_le_bytes());
+            Some(key)
+        }
+        Value::Uuid(u) => {
+            key[0] = TAG_UUID;
+            key[1] = 16;
+            key[2..18].copy_from_slice(u);
+            Some(key)
+        }
+        Value::Decimal { mantissa, scale } => {
+            key[0] = TAG_DECIMAL;
+            key[1] = 17;
+            key[2..19].copy_from_slice(&encode_decimal_bytes(*mantissa, *scale));
+            Some(key)
+        }
+        Value::String(s) if s.len() <= INLINE_SSO_CAP => {
+            key[0] = TAG_STRING;
+            key[1] = s.len() as u8;
+            key[2..2 + s.len()].copy_from_slice(s.as_bytes());
+            Some(key)
+        }
+        Value::Keyword(k) if k.len() <= INLINE_SSO_CAP => {
+            key[0] = TAG_KEYWORD;
+            key[1] = k.len() as u8;
+            key[2..2 + k.len()].copy_from_slice(k.as_bytes());
+            Some(key)
+        }
+        Value::Bytes(b) if b.len() <= INLINE_SSO_CAP => {
+            key[0] = TAG_BYTES;
+            key[1] = b.len() as u8;
+            key[2..2 + b.len()].copy_from_slice(b);
+            Some(key)
+        }
+        _ => None,
+    }
+}
+
+enum GroupedPreAggDedup {
+    None,
+    GroupOnly(AHashSet<u32>),
+    GroupI64(AHashSet<(u32, i64)>),
+    GroupU64(AHashSet<(u32, u64)>),
+    GroupF64(AHashSet<(u32, u64)>),
+    GroupBool(AHashSet<(u32, bool)>),
+}
+
+struct GroupedUnboxedAgg {
+    specs: Vec<(AggTarget, FastAggKind)>,
+    template_slots: Vec<UnboxedAggSlot>,
+    inline_groups: AHashMap<[u8; 24], u32>,
+    overflow_groups: AHashMap<Value, u32>,
+    group_values: Vec<Value>,
+    group_slots: Vec<Vec<UnboxedAggSlot>>,
+    group_row_counts: Vec<u64>,
+    dedup: GroupedPreAggDedup,
+    needs_val: bool,
+}
+
+impl GroupedUnboxedAgg {
+    fn new(
+        specs: Vec<(AggTarget, FastAggKind)>,
+        vt: &ValueType,
+        entity_in_key: bool,
+        value_in_key: bool,
+        is_unique: bool,
+    ) -> Result<Self, MesoError> {
+        let mut template_slots = Vec::with_capacity(specs.len());
+        for &(target, kind) in &specs {
+            template_slots.push(UnboxedAggSlot::new(kind, target, vt)?);
+        }
+
+        let all_dup_insensitive = specs.iter().all(|&(_, k)| k.is_dup_insensitive());
+        let dedup = if all_dup_insensitive || entity_in_key || (value_in_key && is_unique) {
+            GroupedPreAggDedup::None
+        } else if !value_in_key {
+            GroupedPreAggDedup::GroupOnly(AHashSet::new())
+        } else {
+            match vt {
+                ValueType::Int64 | ValueType::Timestamp => {
+                    GroupedPreAggDedup::GroupI64(AHashSet::new())
+                }
+                ValueType::Ref => GroupedPreAggDedup::GroupU64(AHashSet::new()),
+                ValueType::Float64 => GroupedPreAggDedup::GroupF64(AHashSet::new()),
+                ValueType::Boolean => GroupedPreAggDedup::GroupBool(AHashSet::new()),
+                _ => {
+                    return Err(MesoError::PlanError(format!(
+                        "Unsupported grouped unboxed dedup type {:?}",
+                        vt
+                    )));
+                }
+            }
+        };
+
+        let dedup_needs_val = !matches!(
+            dedup,
+            GroupedPreAggDedup::None | GroupedPreAggDedup::GroupOnly(_)
+        );
+        let needs_val = dedup_needs_val
+            || specs
+                .iter()
+                .any(|&(target, kind)| target == AggTarget::Value && kind != FastAggKind::Count);
+
+        Ok(Self {
+            specs,
+            template_slots,
+            inline_groups: AHashMap::new(),
+            overflow_groups: AHashMap::new(),
+            group_values: Vec::new(),
+            group_slots: Vec::new(),
+            group_row_counts: Vec::new(),
+            dedup,
+            needs_val,
+        })
+    }
+
+    #[inline]
+    fn num_groups(&self) -> usize {
+        self.group_values.len()
+    }
+
+    fn alloc_group(&mut self, val: Value) -> Result<u32, MesoError> {
+        let gid = u32::try_from(self.group_values.len())
+            .map_err(|_| MesoError::PlanError("Grouped aggregation exceeded u32 groups".into()))?;
+        self.group_values.push(val);
+        self.group_slots.push(self.template_slots.clone());
+        self.group_row_counts.push(0);
+        Ok(gid)
+    }
+
+    #[inline]
+    fn intern_group(
+        &mut self,
+        cell_ref: NowCellRef<'_>,
+        view: &WorldView,
+    ) -> Result<u32, MesoError> {
+        match cell_ref {
+            NowCellRef::Disk(cell) => {
+                if let Some(key) = encode_inline_disk_key(&cell)? {
+                    if let Some(&gid) = self.inline_groups.get(&key) {
+                        return Ok(gid);
+                    }
+                    // Decode `Value` strictly once per unique group ID.
+                    let decoded = view.aevt_index.core.decode_value(&cell)?;
+                    let gid = self.alloc_group(decoded)?;
+                    self.inline_groups.insert(key, gid);
+                    Ok(gid)
+                } else {
+                    let decoded = view.aevt_index.core.decode_value(&cell)?;
+                    if let Some(&gid) = self.overflow_groups.get(&decoded) {
+                        return Ok(gid);
+                    }
+                    let gid = self.alloc_group(decoded.clone())?;
+                    self.overflow_groups.insert(decoded, gid);
+                    Ok(gid)
+                }
+            }
+            NowCellRef::Ram(val) => {
+                if let Some(key) = encode_inline_ram_key(val) {
+                    if let Some(&gid) = self.inline_groups.get(&key) {
+                        return Ok(gid);
+                    }
+                    let gid = self.alloc_group(val.clone())?;
+                    self.inline_groups.insert(key, gid);
+                    Ok(gid)
+                } else {
+                    if let Some(&gid) = self.overflow_groups.get(val) {
+                        return Ok(gid);
+                    }
+                    let gid = self.alloc_group(val.clone())?;
+                    self.overflow_groups.insert(val.clone(), gid);
+                    Ok(gid)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn push_row(
+        &mut self,
+        gid: u32,
+        e: EntityId,
+        val_ref: NowCellRef<'_>,
+        vt: &ValueType,
+    ) -> Result<(), MesoError> {
+        if !self.needs_val {
+            if let GroupedPreAggDedup::GroupOnly(ref mut set) = self.dedup
+                && !set.insert(gid)
+            {
+                return Ok(());
+            }
+            let gi = gid as usize;
+            self.group_row_counts[gi] += 1;
+            let slots = &mut self.group_slots[gi];
+            for (slot, &(target, _)) in slots.iter_mut().zip(self.specs.iter()) {
+                match target {
+                    AggTarget::Entity => slot.push_u64(e),
+                    AggTarget::Value => slot.push_count_only(),
+                }
+            }
+            return Ok(());
+        }
+
+        match val_ref {
+            NowCellRef::Disk(cell) => match (vt, cell.type_tag) {
+                (ValueType::Int64, TAG_INT64) if cell.inline_len == 8 => {
+                    let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
+                    self.push_i64(gid, e, i64::from_le_bytes(bytes));
+                    Ok(())
+                }
+                (ValueType::Timestamp, TAG_TIMESTAMP) if cell.inline_len == 8 => {
+                    let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
+                    self.push_i64(gid, e, i64::from_le_bytes(bytes));
+                    Ok(())
+                }
+                (ValueType::Float64, TAG_FLOAT64) if cell.inline_len == 8 => {
+                    let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
+                    self.push_f64(gid, e, canonicalize_f64(f64::from_le_bytes(bytes)));
+                    Ok(())
+                }
+                (ValueType::Ref, TAG_REF) if cell.inline_len == 8 => {
+                    let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
+                    self.push_u64(gid, e, u64::from_le_bytes(bytes));
+                    Ok(())
+                }
+                (ValueType::Boolean, TAG_BOOL) if cell.inline_len == 1 => {
+                    self.push_bool(gid, e, cell.payload[0] != 0);
+                    Ok(())
+                }
+                _ => Err(MesoError::CorruptedData(format!(
+                    "Unexpected CellValue (tag={}, len={}) for grouped {:?}",
+                    cell.type_tag, cell.inline_len, vt
+                ))),
+            },
+            NowCellRef::Ram(val) => match val {
+                Value::Int64(i) | Value::Timestamp(i) => {
+                    self.push_i64(gid, e, *i);
+                    Ok(())
+                }
+                Value::Float64(f) => {
+                    self.push_f64(gid, e, canonicalize_f64(*f));
+                    Ok(())
+                }
+                Value::Ref(u) => {
+                    self.push_u64(gid, e, *u);
+                    Ok(())
+                }
+                Value::Boolean(b) => {
+                    self.push_bool(gid, e, *b);
+                    Ok(())
+                }
+                other => Err(MesoError::CorruptedData(format!(
+                    "Unexpected RAM Value {:?} for grouped unboxed aggregator",
+                    other
+                ))),
+            },
+        }
+    }
+
+    #[inline]
+    fn push_i64(&mut self, gid: u32, e: EntityId, v: i64) {
+        if let GroupedPreAggDedup::GroupI64(ref mut set) = self.dedup
+            && !set.insert((gid, v))
+        {
+            return;
+        }
+        let gi = gid as usize;
+        self.group_row_counts[gi] += 1;
+        let slots = &mut self.group_slots[gi];
+        for (slot, &(target, _)) in slots.iter_mut().zip(self.specs.iter()) {
+            match target {
+                AggTarget::Entity => slot.push_u64(e),
+                AggTarget::Value => slot.push_i64(v),
+            }
+        }
+    }
+
+    #[inline]
+    fn push_u64(&mut self, gid: u32, e: EntityId, v: u64) {
+        if let GroupedPreAggDedup::GroupU64(ref mut set) = self.dedup
+            && !set.insert((gid, v))
+        {
+            return;
+        }
+        let gi = gid as usize;
+        self.group_row_counts[gi] += 1;
+        let slots = &mut self.group_slots[gi];
+        for (slot, &(target, _)) in slots.iter_mut().zip(self.specs.iter()) {
+            match target {
+                AggTarget::Entity => slot.push_u64(e),
+                AggTarget::Value => slot.push_u64(v),
+            }
+        }
+    }
+
+    #[inline]
+    fn push_f64(&mut self, gid: u32, e: EntityId, v: f64) {
+        if let GroupedPreAggDedup::GroupF64(ref mut set) = self.dedup
+            && !set.insert((gid, canonicalize_f64(v).to_bits()))
+        {
+            return;
+        }
+        let gi = gid as usize;
+        self.group_row_counts[gi] += 1;
+        let slots = &mut self.group_slots[gi];
+        for (slot, &(target, _)) in slots.iter_mut().zip(self.specs.iter()) {
+            match target {
+                AggTarget::Entity => slot.push_u64(e),
+                AggTarget::Value => slot.push_f64(v),
+            }
+        }
+    }
+
+    #[inline]
+    fn push_bool(&mut self, gid: u32, e: EntityId, v: bool) {
+        if let GroupedPreAggDedup::GroupBool(ref mut set) = self.dedup
+            && !set.insert((gid, v))
+        {
+            return;
+        }
+        let gi = gid as usize;
+        self.group_row_counts[gi] += 1;
+        let slots = &mut self.group_slots[gi];
+        for (slot, &(target, _)) in slots.iter_mut().zip(self.specs.iter()) {
+            match target {
+                AggTarget::Entity => slot.push_u64(e),
+                AggTarget::Value => slot.push_bool(v),
+            }
+        }
+    }
+
+    fn finalize_groups(self) -> Vec<(Value, Vec<Value>)> {
+        let mut out = Vec::with_capacity(self.group_values.len());
+        for ((gval, slots), count) in self
+            .group_values
+            .into_iter()
+            .zip(self.group_slots)
+            .zip(self.group_row_counts)
+        {
+            if count == 0 {
+                continue;
+            }
+            let mut finalized = Vec::with_capacity(slots.len());
+            let mut all_present = true;
+            for slot in &slots {
+                if let Some(v) = slot.finalize() {
+                    finalized.push(v);
+                } else {
+                    all_present = false;
+                    break;
+                }
+            }
+            if all_present {
+                out.push((gval, finalized));
+            }
+        }
+        out
+    }
+}
+
+// =============================================================================
+// Phase 6B Verification Gate Unit Tests (Spec §5)
+// =============================================================================
+
+#[cfg(test)]
+mod phase_6b_tests {
+    use super::*;
+    use crate::{
+        config::{Config, WalSyncMode},
+        datom::Datom,
+        db::{MesoDb, QueryOptions},
+        memtable::MemTable,
+        schema::{SchemaMap, ValueType},
+        temporal::{
+            CachedParquetFile, HistoryColSpec, HistoryStreamRequest, ScanFilter,
+            count_history_distinct_u64, scan_temporal_cached, stream_history_columns,
+        },
+        transactor::Fact,
+    };
+    use arrow::array::{BooleanArray, Int64Array, UInt64Array};
+    use parquet::arrow::arrow_writer::ArrowWriter;
+    use std::fs::File;
+    use tempfile::tempdir;
+
+    fn fast_test_config() -> Config {
+        let mut cfg = Config::default();
+        cfg.storage.wal_sync_mode = WalSyncMode::Background;
+        cfg.storage.memtable_max_rows = 1_000_000;
+        cfg
+    }
+
+    // 1. `:with` Set-Semantics Regression Test across Now (RAM & Disk, ungrouped & grouped) and `as_of` (compacted Parquet)
+    #[tokio::test]
+    async fn test_phase6b_with_set_semantics_now_and_as_of() {
+        let dir = tempdir().unwrap();
+        let mut schema = SchemaMap::new();
+        schema.add_attribute(":order/dept", ValueType::String, false);
+        schema.add_attribute(":order/total", ValueType::Int64, false);
+
+        let db = MesoDb::open(dir.path().join("with_sem.db"), schema, fast_test_config()).unwrap();
+
+        // Two distinct orders with identical total = 50 in the same department, split across two flushes for compaction.
+        db.transact_at(
+            vec![
+                Fact {
+                    e: 1,
+                    ident: ":order/dept".into(),
+                    v: Value::String("eng".into()),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: Some(100),
+                },
+                Fact {
+                    e: 1,
+                    ident: ":order/total".into(),
+                    v: Value::Int64(50),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: Some(100),
+                },
+            ],
+            100,
+        )
+        .await
+        .unwrap();
+
+        db.transact_at(
+            vec![
+                Fact {
+                    e: 2,
+                    ident: ":order/dept".into(),
+                    v: Value::String("eng".into()),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: Some(100),
+                },
+                Fact {
+                    e: 2,
+                    ident: ":order/total".into(),
+                    v: Value::Int64(50),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: Some(100),
+                },
+            ],
+            110,
+        )
+        .await
+        .unwrap();
+
+        let q_ungrouped = "[:find (sum ?t) :where [?o :order/total ?t]]";
+        let q_ungrouped_with = "[:find (sum ?t) :with ?o :where [?o :order/total ?t]]";
+        let q_grouped = "[:find ?d (sum ?t) :where [?o :order/dept ?d] [?o :order/total ?t]]";
+        let q_grouped_with =
+            "[:find ?d (sum ?t) :with ?o :where [?o :order/dept ?d] [?o :order/total ?t]]";
+
+        // A. Now mode (RAM overlay)
+        assert_eq!(
+            db.query_native(q_ungrouped).await.unwrap()[0]["sum_t"],
+            Value::Int64(50)
+        );
+        assert_eq!(
+            db.query_native(q_ungrouped_with).await.unwrap()[0]["sum_t"],
+            Value::Int64(100)
+        );
+        assert_eq!(
+            db.query_native(q_grouped).await.unwrap()[0]["sum_t"],
+            Value::Int64(50)
+        );
+        assert_eq!(
+            db.query_native(q_grouped_with).await.unwrap()[0]["sum_t"],
+            Value::Int64(100)
+        );
+
+        // Flush batch 1, add a 3rd entity (later at vt=500) in batch 2, flush + compact -> compacted Parquet
+        db.flush().await.unwrap();
+        db.transact_at(
+            vec![
+                Fact {
+                    e: 3,
+                    ident: ":order/dept".into(),
+                    v: Value::String("eng".into()),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: Some(500),
+                },
+                Fact {
+                    e: 3,
+                    ident: ":order/total".into(),
+                    v: Value::Int64(75),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: Some(500),
+                },
+            ],
+            500,
+        )
+        .await
+        .unwrap();
+        db.flush().await.unwrap();
+        db.compact().await.unwrap();
+        assert_eq!(db.world_view().compacted_meta.len(), 1);
+
+        // B. Now mode (flushed AEVT B+Tree on disk; orders 1,2=50 and order 3=75 -> 125 vs 175)
+        assert_eq!(
+            db.query_native(q_ungrouped).await.unwrap()[0]["sum_t"],
+            Value::Int64(125)
+        );
+        assert_eq!(
+            db.query_native(q_ungrouped_with).await.unwrap()[0]["sum_t"],
+            Value::Int64(175)
+        );
+        assert_eq!(
+            db.query_native(q_grouped).await.unwrap()[0]["sum_t"],
+            Value::Int64(125)
+        );
+        assert_eq!(
+            db.query_native(q_grouped_with).await.unwrap()[0]["sum_t"],
+            Value::Int64(175)
+        );
+
+        // C. 1D `as_of` mode against compacted Parquet at vt=200 (only orders 1 & 2 active, both = 50)
+        let as_of_200 = QueryOptions {
+            as_of: Some(200),
+            ..Default::default()
+        };
+        assert_eq!(
+            db.query_native_with_options(q_ungrouped, as_of_200.clone())
+                .await
+                .unwrap()[0]["sum_t"],
+            Value::Int64(50)
+        );
+        assert_eq!(
+            db.query_native_with_options(q_ungrouped_with, as_of_200.clone())
+                .await
+                .unwrap()[0]["sum_t"],
+            Value::Int64(100)
+        );
+
+        // D. Also verify 1D `as_of` with a live RAM shadow overriding entity 2 at vt=150 to 50 (re-shadow)
+        db.transact_at(
+            vec![Fact {
+                e: 2,
+                ident: ":order/total".into(),
+                v: Value::Int64(50),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(150),
+            }],
+            600,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.query_native_with_options(q_ungrouped, as_of_200.clone())
+                .await
+                .unwrap()[0]["sum_t"],
+            Value::Int64(50)
+        );
+        assert_eq!(
+            db.query_native_with_options(q_ungrouped_with, as_of_200)
+                .await
+                .unwrap()[0]["sum_t"],
+            Value::Int64(100)
+        );
+
+        db.shutdown().await.unwrap();
+    }
+
+    // 2. 2D `as_of_tx` Post-Compaction Regression Test (Spec §5.2)
+    #[tokio::test]
+    async fn test_phase6b_2d_as_of_tx_post_compaction_regression() {
+        let dir = tempdir().unwrap();
+        let mut schema = SchemaMap::new();
+        schema.add_attribute(":emp/salary", ValueType::Int64, false);
+
+        let db = MesoDb::open(dir.path().join("2d_tx.db"), schema, fast_test_config()).unwrap();
+
+        let tx1 = db
+            .transact_at(
+                vec![Fact {
+                    e: 1,
+                    ident: ":emp/salary".into(),
+                    v: Value::Int64(90_000),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: Some(100),
+                }],
+                100,
+            )
+            .await
+            .unwrap();
+        db.flush().await.unwrap();
+
+        let _tx2 = db
+            .transact_at(
+                vec![Fact {
+                    e: 1,
+                    ident: ":emp/salary".into(),
+                    v: Value::Int64(125_000),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: Some(500),
+                }],
+                500,
+            )
+            .await
+            .unwrap();
+        db.flush().await.unwrap();
+        db.compact().await.unwrap();
+
+        assert_eq!(db.world_view().compacted_meta.len(), 1);
+        assert!(db.world_view().volatile_meta.is_empty());
+
+        let q = "[:find (sum ?s) :where [?e :emp/salary ?s]]";
+
+        // 2D `as_of_tx`: at valid_time=600 as known at tx1, salary MUST be 90_000 (not 0 or 125_000).
+        let res_tx1 = db
+            .query_native_with_options(
+                q,
+                QueryOptions {
+                    as_of: Some(600),
+                    as_of_tx: Some(tx1.tx_id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_tx1.len(), 1);
+        assert_eq!(res_tx1[0]["sum_s"], Value::Int64(90_000));
+
+        // 2D `as_of_tx_time`: at valid_time=600 as known at tx_time=100, salary MUST also be 90_000.
+        let res_tt1 = db
+            .query_native_with_options(
+                q,
+                QueryOptions {
+                    as_of: Some(600),
+                    as_of_tx_time: Some(100),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_tt1.len(), 1);
+        assert_eq!(res_tt1[0]["sum_s"], Value::Int64(90_000));
+
+        // 1D `as_of` at vt=600 (latest tx) sees 125_000; at vt=200 sees 90_000.
+        let res_1d_600 = db
+            .query_native_with_options(
+                q,
+                QueryOptions {
+                    as_of: Some(600),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_1d_600[0]["sum_s"], Value::Int64(125_000));
+
+        let res_1d_200 = db
+            .query_native_with_options(
+                q,
+                QueryOptions {
+                    as_of: Some(200),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_1d_200[0]["sum_s"], Value::Int64(90_000));
+
+        db.shutdown().await.unwrap();
+    }
+
+    // 3. Multi-Batch History Streamer Parity across Compacted (modern + legacy boundary synthesis) + Volatile + RAM
+    #[tokio::test]
+    async fn test_phase6b_multi_batch_history_streamer_parity() {
+        let dir = tempdir().unwrap();
+
+        // Part A: Full MesoDb parity across compacted (sidecar) + volatile + RAM
+        let mut schema = SchemaMap::new();
+        let a_val = schema
+            .add_attribute(":metric/val", ValueType::Int64, false)
+            .id;
+        let db = MesoDb::open(dir.path().join("hist.db"), schema, fast_test_config()).unwrap();
+
+        // Batch 1 -> flush
+        db.transact_at(
+            vec![
+                Fact {
+                    e: 1,
+                    ident: ":metric/val".into(),
+                    v: Value::Int64(10),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: Some(100),
+                },
+                Fact {
+                    e: 2,
+                    ident: ":metric/val".into(),
+                    v: Value::Int64(20),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: Some(100),
+                },
+            ],
+            100,
+        )
+        .await
+        .unwrap();
+        db.flush().await.unwrap();
+
+        // Batch 2 -> flush + compact (produces compacted + retraction sidecar)
+        db.transact_at(
+            vec![
+                Fact {
+                    e: 1,
+                    ident: ":metric/val".into(),
+                    v: Value::Int64(15),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: Some(200),
+                },
+                Fact {
+                    e: 2,
+                    ident: ":metric/val".into(),
+                    v: Value::Int64(20),
+                    op: false,
+                    cas_old_v: None,
+                    valid_time: Some(200),
+                },
+            ],
+            200,
+        )
+        .await
+        .unwrap();
+        db.flush().await.unwrap();
+        db.compact().await.unwrap();
+
+        // Batch 3 -> flush (volatile Parquet)
+        db.transact_at(
+            vec![Fact {
+                e: 3,
+                ident: ":metric/val".into(),
+                v: Value::Int64(30),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(300),
+            }],
+            300,
+        )
+        .await
+        .unwrap();
+        db.flush().await.unwrap();
+
+        // Batch 4 -> stays in RAM
+        db.transact_at(
+            vec![Fact {
+                e: 1,
+                ident: ":metric/val".into(),
+                v: Value::Int64(25),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(400),
+            }],
+            400,
+        )
+        .await
+        .unwrap();
+
+        let view = db.world_view();
+        assert_eq!(view.compacted_meta.len(), 1);
+        assert_eq!(view.volatile_meta.len(), 1);
+
+        let general_rows = scan_temporal_cached(
+            &view.compacted_meta,
+            &view.volatile_meta,
+            &view.ram_batches,
+            &AHashSet::new(),
+            &ScanFilter {
+                attr_id: Some(a_val),
+                history: true,
+                ..Default::default()
+            },
+            Some(&ValueType::Int64),
+        )
+        .unwrap();
+        let mut expected_tuples: Vec<(u64, i64, u64, bool)> = general_rows
+            .iter()
+            .map(|r| {
+                let Value::Int64(v) = r.v else {
+                    panic!("expected i64");
+                };
+                (r.e, v, r.t, r.op)
+            })
+            .collect();
+        expected_tuples.sort_unstable();
+        expected_tuples.dedup();
+
+        // Verify via full Datalog query (hits `try_history_stream_fast_path`)
+        let hist_rows = db
+            .history_native("[:find ?e ?v ?tx ?op :where [?e :metric/val ?v ?tx ?op]]")
+            .await
+            .unwrap();
+        let mut actual_tuples: Vec<(u64, i64, u64, bool)> = hist_rows
+            .into_iter()
+            .map(|m| {
+                let Value::Ref(e) = m["e"] else { panic!() };
+                let Value::Int64(v) = m["v"] else { panic!() };
+                let Value::Ref(tx) = m["tx"] else { panic!() };
+                let Value::Boolean(op) = m["op"] else {
+                    panic!()
+                };
+                (e, v, tx, op)
+            })
+            .collect();
+        actual_tuples.sort_unstable();
+        assert_eq!(actual_tuples, expected_tuples);
+
+        // Verify distinct count fast path (`Velocity Sentinel` pattern)
+        let cnt_rows = db
+            .history_native("[:find (count ?e) :where [?e :metric/val ?v _ true]]")
+            .await
+            .unwrap();
+        assert_eq!(cnt_rows[0]["count_e"], Value::Int64(3));
+
+        // Part B: Legacy compacted Parquet (no sidecar) with tiny `batch_size = 2` to force
+        // cross-batch `PendingRetraction` synthesis on closed `[valid_from, valid_to)` intervals.
+        let legacy_path = dir.path().join("legacy-compacted.parquet");
+        {
+            let mut mt = MemTable::new(6);
+            // Entity 1: closed by next row at vf=200 (tx=2) right across batch boundary (row 1 -> row 2)!
+            let mut d1 = Datom::assert(1, a_val, Value::Int64(100), 1, 100, 100);
+            d1.valid_to = 200;
+            mt.append(d1);
+            let mut d2 = Datom::assert(1, a_val, Value::Int64(200), 2, 200, 200);
+            d2.valid_to = 300; // closed at batch boundary (row 1 -> row 2) by explicit retraction (no next row at vf=300)
+            mt.append(d2);
+            // Entity 2: closed by next row at vf=150 (tx=4) across batch boundary (row 2 -> row 3)
+            let mut d3 = Datom::assert(2, a_val, Value::Int64(500), 3, 100, 100);
+            d3.valid_to = 150;
+            mt.append(d3);
+            let d4 = Datom::assert(2, a_val, Value::Int64(600), 4, 150, 150);
+            mt.append(d4);
+            let batch = mt.finish().unwrap();
+
+            let file = File::create(&legacy_path).unwrap();
+            let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let legacy_cached = vec![CachedParquetFile::open(legacy_path).unwrap()];
+        assert!(!legacy_cached[0].has_sidecar);
+
+        let legacy_general = scan_temporal_cached(
+            &legacy_cached,
+            &[],
+            &[],
+            &AHashSet::new(),
+            &ScanFilter {
+                attr_id: Some(a_val),
+                history: true,
+                ..Default::default()
+            },
+            Some(&ValueType::Int64),
+        )
+        .unwrap();
+        let mut legacy_expected: Vec<(u64, i64, u64, bool)> = legacy_general
+            .iter()
+            .map(|r| {
+                let Value::Int64(v) = r.v else { panic!() };
+                (r.e, v, r.t, r.op)
+            })
+            .collect();
+        legacy_expected.sort_unstable();
+        legacy_expected.dedup();
+
+        // Stream with `batch_size = 2` so pending retractions cross Arrow batch boundaries!
+        let req = HistoryStreamRequest {
+            entity_id: None,
+            attr_id: a_val,
+            value_type: &ValueType::Int64,
+            is_many: false,
+            v_lit: None,
+            tx_const: None,
+            op_const: None,
+            as_of_tx: None,
+            as_of_tx_time: None,
+            offset: 0,
+            limit: usize::MAX,
+            deadline: None,
+            batch_size: 2,
+        };
+        let cols = stream_history_columns(
+            &legacy_cached,
+            &[],
+            &[],
+            &req,
+            &[
+                HistoryColSpec::Entity,
+                HistoryColSpec::Value,
+                HistoryColSpec::Tx,
+                HistoryColSpec::Op,
+            ],
+            true,
+        )
+        .unwrap();
+        let e_arr = cols[0].as_any().downcast_ref::<UInt64Array>().unwrap();
+        let v_arr = cols[1].as_any().downcast_ref::<Int64Array>().unwrap();
+        let t_arr = cols[2].as_any().downcast_ref::<UInt64Array>().unwrap();
+        let op_arr = cols[3].as_any().downcast_ref::<BooleanArray>().unwrap();
+
+        let mut legacy_actual: Vec<(u64, i64, u64, bool)> = (0..e_arr.len())
+            .map(|i| {
+                (
+                    e_arr.value(i),
+                    v_arr.value(i),
+                    t_arr.value(i),
+                    op_arr.value(i),
+                )
+            })
+            .collect();
+        legacy_actual.sort_unstable();
+        assert_eq!(legacy_actual, legacy_expected);
+
+        let distinct_e = count_history_distinct_u64(&legacy_cached, &[], &[], &req, false).unwrap();
+        assert_eq!(distinct_e, 2);
+
+        db.shutdown().await.unwrap();
+    }
+
+    // 4. Sorted `AEVT` Merge-Join Group-By Test (SSO strings, Overflow > 22B strings, RamOverlay updates/retractions, & FK Join)
+    #[tokio::test]
+    async fn test_phase6b_aevt_merge_join_group_by_sso_overflow_and_overlay() {
+        let dir = tempdir().unwrap();
+        let mut schema = SchemaMap::new();
+        schema.add_attribute(":emp/dept", ValueType::String, false);
+        schema.add_attribute(":emp/bonus", ValueType::Int64, false);
+        schema.add_attribute(":user/age", ValueType::Int64, false);
+        schema.add_attribute(":order/user", ValueType::Ref, false);
+        schema.add_attribute(":order/amount", ValueType::Float64, false);
+
+        let db = MesoDb::open(dir.path().join("groupby.db"), schema, fast_test_config()).unwrap();
+
+        let sso_22 = "exact_22_byte_sso_dept".to_string();
+        assert_eq!(sso_22.len(), 22);
+        let overflow_dept = "overflow_department_name_strictly_over_22_bytes".to_string();
+        assert!(overflow_dept.len() > 22);
+
+        // Initial data -> flush to disk AEVT B+Tree
+        db.transact(vec![
+            // Entity 1: SSO ("eng"), bonus 100
+            Fact {
+                e: 1,
+                ident: ":emp/dept".into(),
+                v: Value::String("eng".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 1,
+                ident: ":emp/bonus".into(),
+                v: Value::Int64(100),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            // Entity 2: SSO (exact 22B), bonus 200
+            Fact {
+                e: 2,
+                ident: ":emp/dept".into(),
+                v: Value::String(sso_22.clone()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 2,
+                ident: ":emp/bonus".into(),
+                v: Value::Int64(200),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            // Entity 3: Overflow (> 22B), bonus 300
+            Fact {
+                e: 3,
+                ident: ":emp/dept".into(),
+                v: Value::String(overflow_dept.clone()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 3,
+                ident: ":emp/bonus".into(),
+                v: Value::Int64(300),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            // Entity 4: "doomed" group that will be retracted in RamOverlay
+            Fact {
+                e: 4,
+                ident: ":emp/dept".into(),
+                v: Value::String("doomed".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 4,
+                ident: ":emp/bonus".into(),
+                v: Value::Int64(999),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            // FK join data (users 100, 101; orders 200, 201, 202)
+            Fact {
+                e: 100,
+                ident: ":user/age".into(),
+                v: Value::Int64(30),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 101,
+                ident: ":user/age".into(),
+                v: Value::Int64(30),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 200,
+                ident: ":order/user".into(),
+                v: Value::Ref(100),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 200,
+                ident: ":order/amount".into(),
+                v: Value::Float64(25.0),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 201,
+                ident: ":order/user".into(),
+                v: Value::Ref(101),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 201,
+                ident: ":order/amount".into(),
+                v: Value::Float64(25.0),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+        ])
+        .await
+        .unwrap();
+        db.flush().await.unwrap();
+
+        // Live RamOverlay mutations (not flushed):
+        // - Update entity 1 bonus 100 -> 150
+        // - Retract entity 4 bonus ("doomed" group must disappear completely)
+        // - Add entity 5 in overflow_dept with bonus 500 (merges with disk entity 3's overflow key!)
+        // - Add entity 6 in sso_22 with bonus 200 (tests `:with` vs set-dedup on same value!)
+        // - Add order 202 for user 100 with amount 15.0
+        db.transact(vec![
+            Fact {
+                e: 1,
+                ident: ":emp/bonus".into(),
+                v: Value::Int64(150),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 4,
+                ident: ":emp/bonus".into(),
+                v: Value::Int64(999),
+                op: false,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 5,
+                ident: ":emp/dept".into(),
+                v: Value::String(overflow_dept.clone()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 5,
+                ident: ":emp/bonus".into(),
+                v: Value::Int64(500),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 6,
+                ident: ":emp/dept".into(),
+                v: Value::String(sso_22.clone()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 6,
+                ident: ":emp/bonus".into(),
+                v: Value::Int64(200),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 202,
+                ident: ":order/user".into(),
+                v: Value::Ref(100),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 202,
+                ident: ":order/amount".into(),
+                v: Value::Float64(15.0),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+        ])
+        .await
+        .unwrap();
+
+        // A. Grouped sum/count/avg WITH `:with ?e` (preserves duplicate 200 in sso_22)
+        let rows_with = db
+            .query_native(
+                "[:find ?d (sum ?b) (count ?b) (avg ?b)
+                  :with ?e
+                  :where [?e :emp/dept ?d] [?e :emp/bonus ?b]]",
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows_with.len(), 3);
+        let mut by_dept_with: AHashMap<String, (i64, i64, f64)> = AHashMap::new();
+        for r in rows_with {
+            let Value::String(d) = r["d"].clone() else {
+                panic!();
+            };
+            let Value::Int64(s) = r["sum_b"] else {
+                panic!()
+            };
+            let Value::Int64(c) = r["count_b"] else {
+                panic!();
+            };
+            let Value::Float64(a) = r["avg_b"] else {
+                panic!();
+            };
+            by_dept_with.insert(d, (s, c, a));
+        }
+        assert_eq!(by_dept_with["eng"], (150, 1, 150.0));
+        assert_eq!(by_dept_with[&sso_22], (400, 2, 200.0));
+        assert_eq!(by_dept_with[&overflow_dept], (800, 2, 400.0));
+        assert!(!by_dept_with.contains_key("doomed"));
+
+        // B. Grouped sum WITHOUT `:with ?e` (deduplicates identical (sso_22, 200) -> 200, count 1)
+        let rows_dedup = db
+            .query_native(
+                "[:find ?d (sum ?b) (count ?b)
+                  :where [?e :emp/dept ?d] [?e :emp/bonus ?b]]",
+            )
+            .await
+            .unwrap();
+        let mut by_dept_dedup: AHashMap<String, (i64, i64)> = AHashMap::new();
+        for r in rows_dedup {
+            let Value::String(d) = r["d"].clone() else {
+                panic!();
+            };
+            let Value::Int64(s) = r["sum_b"] else {
+                panic!()
+            };
+            let Value::Int64(c) = r["count_b"] else {
+                panic!();
+            };
+            by_dept_dedup.insert(d, (s, c));
+        }
+        assert_eq!(by_dept_dedup["eng"], (150, 1));
+        assert_eq!(by_dept_dedup[&sso_22], (200, 1));
+        assert_eq!(by_dept_dedup[&overflow_dept], (800, 2));
+
+        // C. 3-Attribute FK Join Group-By (matches `query.rs` Benchmark #2)
+        // Orders for age 30: 25.0, 25.0, 15.0 -> without `:with ?o`: 40.0; with `:with ?o`: 65.0
+        let fk_dedup = db
+            .query_native(
+                "[:find ?age (sum ?amount)
+                  :where [?u :user/age ?age]
+                         [?o :order/user ?u]
+                         [?o :order/amount ?amount]]",
+            )
+            .await
+            .unwrap();
+        assert_eq!(fk_dedup.len(), 1);
+        assert_eq!(fk_dedup[0]["age"], Value::Int64(30));
+        assert_eq!(fk_dedup[0]["sum_amount"], Value::Float64(40.0));
+
+        let fk_with = db
+            .query_native(
+                "[:find ?age (sum ?amount)
+                  :with ?o
+                  :where [?u :user/age ?age]
+                         [?o :order/user ?u]
+                         [?o :order/amount ?amount]]",
+            )
+            .await
+            .unwrap();
+        assert_eq!(fk_with.len(), 1);
+        assert_eq!(fk_with[0]["age"], Value::Int64(30));
+        assert_eq!(fk_with[0]["sum_amount"], Value::Float64(65.0));
+
+        db.shutdown().await.unwrap();
     }
 }

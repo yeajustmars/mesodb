@@ -1694,6 +1694,24 @@ impl AevtIndex {
 }
 
 impl AevtSnapshot {
+    pub fn attr_cursor(&self, a: AttributeId) -> Result<BTreeRangeCursor<'_, AevtKey>, MesoError> {
+        let start = AevtKey {
+            a,
+            _pad: 0,
+            e: 0,
+            v_hi: 0,
+            v_lo: 0,
+        };
+        let end = AevtKey {
+            a,
+            _pad: 0,
+            e: u64::MAX,
+            v_hi: u64::MAX,
+            v_lo: u64::MAX,
+        };
+        self.core.range_cursor(start, end)
+    }
+
     pub fn get_one(&self, a: AttributeId, e: EntityId) -> Result<Option<Value>, MesoError> {
         if let Some(cell) = self.core.get_kv(AevtKey::one(a, e))? {
             Ok(Some(self.core.decode_value(&cell)?))
@@ -2017,3 +2035,175 @@ pub type NowIndex = EavtIndex;
 pub type NowIndexSnapshot = EavtSnapshot;
 pub type AvtIndex = AvetIndex;
 pub type AvtIndexSnapshot = AvetSnapshot;
+
+pub struct BTreeRangeCursor<'a, K: BTreeKey> {
+    pager: &'a ReadPager,
+    end_key: K,
+    stack: [(u32, usize); MAX_TREE_DEPTH],
+    stack_len: usize,
+    leaf_page_id: u32,
+    leaf_idx: usize,
+    finished: bool,
+}
+
+impl<'a, K: BTreeKey> BTreeRangeCursor<'a, K> {
+    fn new(
+        pager: &'a ReadPager,
+        root_page_id: u32,
+        start_key: K,
+        end_key: K,
+    ) -> Result<Self, MesoError> {
+        if start_key > end_key {
+            return Ok(Self {
+                pager,
+                end_key,
+                stack: [(0, 0); MAX_TREE_DEPTH],
+                stack_len: 0,
+                leaf_page_id: 0,
+                leaf_idx: 0,
+                finished: true,
+            });
+        }
+
+        let mut stack = [(0u32, 0usize); MAX_TREE_DEPTH];
+        let mut stack_len = 0usize;
+        let mut current_page_id = root_page_id;
+        let mut depth = 0usize;
+
+        loop {
+            if depth >= MAX_TREE_DEPTH {
+                return Err(MesoError::CorruptedData(format!(
+                    "BTreeRangeCursor descent exceeded MAX_TREE_DEPTH ({})",
+                    MAX_TREE_DEPTH
+                )));
+            }
+
+            let node = pager.get_node::<K>(current_page_id)?;
+            let num_cells = usize::from(node.header.num_cells);
+            if num_cells == 0 {
+                return Ok(Self {
+                    pager,
+                    end_key,
+                    stack,
+                    stack_len: 0,
+                    leaf_page_id: 0,
+                    leaf_idx: 0,
+                    finished: true,
+                });
+            }
+
+            if node.header.is_leaf == 1 {
+                let leaf_idx = node.keys[..num_cells].partition_point(|k| *k < start_key);
+                return Ok(Self {
+                    pager,
+                    end_key,
+                    stack,
+                    stack_len,
+                    leaf_page_id: current_page_id,
+                    leaf_idx,
+                    finished: false,
+                });
+            }
+
+            let child_idx = node.keys[..num_cells]
+                .partition_point(|k| *k <= start_key)
+                .saturating_sub(1);
+
+            stack[stack_len] = (current_page_id, child_idx);
+            stack_len += 1;
+            current_page_id = node.values[child_idx].child_page_id()?;
+            depth += 1;
+        }
+    }
+
+    pub fn next_entry(&mut self) -> Result<Option<(K, CellValue)>, MesoError> {
+        while !self.finished {
+            let node = self.pager.get_node::<K>(self.leaf_page_id)?;
+            if node.header.is_leaf != 1 {
+                return Err(MesoError::CorruptedData(format!(
+                    "Non-leaf page {} encountered during BTreeRangeCursor traversal",
+                    self.leaf_page_id
+                )));
+            }
+            let num_cells = usize::from(node.header.num_cells);
+
+            while self.leaf_idx < num_cells {
+                let idx = self.leaf_idx;
+                self.leaf_idx += 1;
+                let key = node.keys[idx];
+                if key > self.end_key {
+                    self.finished = true;
+                    return Ok(None);
+                }
+                let cell = node.values[idx];
+                if cell.type_tag != TAG_TOMBSTONE {
+                    return Ok(Some((key, cell)));
+                }
+            }
+
+            let mut advanced = false;
+            while self.stack_len > 0 {
+                self.stack_len -= 1;
+                let (parent_id, child_idx) = self.stack[self.stack_len];
+                let parent = self.pager.get_node::<K>(parent_id)?;
+                let p_cells = usize::from(parent.header.num_cells);
+                let next_idx = child_idx + 1;
+
+                if next_idx < p_cells {
+                    if parent.keys[next_idx] > self.end_key {
+                        self.finished = true;
+                        return Ok(None);
+                    }
+
+                    self.stack[self.stack_len] = (parent_id, next_idx);
+                    self.stack_len += 1;
+                    let mut next_page_id = parent.values[next_idx].child_page_id()?;
+
+                    loop {
+                        if self.stack_len >= MAX_TREE_DEPTH {
+                            return Err(MesoError::CorruptedData(format!(
+                                "BTreeRangeCursor descent exceeded MAX_TREE_DEPTH ({})",
+                                MAX_TREE_DEPTH
+                            )));
+                        }
+                        let sub_node = self.pager.get_node::<K>(next_page_id)?;
+                        if sub_node.header.is_leaf == 1 {
+                            break;
+                        }
+                        let sub_cells = usize::from(sub_node.header.num_cells);
+                        if sub_cells == 0 {
+                            return Err(MesoError::CorruptedData(format!(
+                                "Empty internal node {} encountered during BTreeRangeCursor",
+                                next_page_id
+                            )));
+                        }
+                        self.stack[self.stack_len] = (next_page_id, 0);
+                        self.stack_len += 1;
+                        next_page_id = sub_node.values[0].child_page_id()?;
+                    }
+
+                    self.leaf_page_id = next_page_id;
+                    self.leaf_idx = 0;
+                    advanced = true;
+                    break;
+                }
+            }
+
+            if !advanced {
+                self.finished = true;
+            }
+        }
+
+        Ok(None)
+    }
+}
+
+impl<K: BTreeKey> BTreeSnapshot<K> {
+    pub fn range_cursor(
+        &self,
+        start_key: K,
+        end_key: K,
+    ) -> Result<BTreeRangeCursor<'_, K>, MesoError> {
+        BTreeRangeCursor::new(&self.pager, self.root_page_id, start_key, end_key)
+    }
+}

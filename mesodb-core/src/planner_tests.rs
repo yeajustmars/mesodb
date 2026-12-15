@@ -4,12 +4,23 @@ use super::*;
 use crate::{
     bitmap::BitmapStore,
     btree::{AevtIndex, AvetIndex, EavtIndex, VaetIndex},
+    config::{Config, WalSyncMode},
+    datom::Datom,
+    db::{MesoDb, QueryOptions},
     formatter,
+    memtable::MemTable,
     overlay::RamOverlay,
     parser,
     schema::SchemaTimeline,
+    schema::{SchemaMap, ValueType},
+    temporal::{
+        CachedParquetFile, HistoryColSpec, HistoryStreamRequest, ScanFilter,
+        count_history_distinct_u64, scan_temporal_cached, stream_history_columns,
+    },
+    transactor::Fact,
 };
-use arrow::array::{Array, Int64Array, StringArray};
+
+use arrow::array::{Array, BooleanArray, Int64Array, StringArray, UInt64Array};
 use std::{collections::BTreeSet, path::PathBuf};
 use tempfile::tempdir;
 
@@ -17,6 +28,8 @@ struct TestFixture {
     _dir: tempfile::TempDir,
     view: WorldView,
 }
+use parquet::arrow::arrow_writer::ArrowWriter;
+use std::fs::File;
 
 fn build_fixture<F>(setup: F) -> TestFixture
 where
@@ -1124,4 +1137,856 @@ fn test_5_bitmap_fast_paths_flushed_and_live_ram_overwrites_and_retractions() {
             .execute_sync(&bad_keys),
         Err(MesoError::InvalidQuery(_))
     ));
+}
+
+fn fast_test_config() -> Config {
+    let mut cfg = Config::default();
+    cfg.storage.wal_sync_mode = WalSyncMode::Background;
+    cfg.storage.memtable_max_rows = 1_000_000;
+    cfg
+}
+
+// 1. `:with` Set-Semantics Regression Test across Now (RAM & Disk, ungrouped & grouped) and `as_of` (compacted Parquet)
+#[tokio::test]
+async fn test_phase6b_with_set_semantics_now_and_as_of() {
+    let dir = tempdir().unwrap();
+    let mut schema = SchemaMap::new();
+    schema.add_attribute(":order/dept", ValueType::String, false);
+    schema.add_attribute(":order/total", ValueType::Int64, false);
+
+    let db = MesoDb::open(dir.path().join("with_sem.db"), schema, fast_test_config()).unwrap();
+
+    // Two distinct orders with identical total = 50 in the same department, split across two flushes for compaction.
+    db.transact_at(
+        vec![
+            Fact {
+                e: 1,
+                ident: ":order/dept".into(),
+                v: Value::String("eng".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(100),
+            },
+            Fact {
+                e: 1,
+                ident: ":order/total".into(),
+                v: Value::Int64(50),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(100),
+            },
+        ],
+        100,
+    )
+    .await
+    .unwrap();
+
+    db.transact_at(
+        vec![
+            Fact {
+                e: 2,
+                ident: ":order/dept".into(),
+                v: Value::String("eng".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(100),
+            },
+            Fact {
+                e: 2,
+                ident: ":order/total".into(),
+                v: Value::Int64(50),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(100),
+            },
+        ],
+        110,
+    )
+    .await
+    .unwrap();
+
+    let q_ungrouped = "[:find (sum ?t) :where [?o :order/total ?t]]";
+    let q_ungrouped_with = "[:find (sum ?t) :with ?o :where [?o :order/total ?t]]";
+    let q_grouped = "[:find ?d (sum ?t) :where [?o :order/dept ?d] [?o :order/total ?t]]";
+    let q_grouped_with =
+        "[:find ?d (sum ?t) :with ?o :where [?o :order/dept ?d] [?o :order/total ?t]]";
+
+    // A. Now mode (RAM overlay)
+    assert_eq!(
+        db.query_native(q_ungrouped).await.unwrap()[0]["sum_t"],
+        Value::Int64(50)
+    );
+    assert_eq!(
+        db.query_native(q_ungrouped_with).await.unwrap()[0]["sum_t"],
+        Value::Int64(100)
+    );
+    assert_eq!(
+        db.query_native(q_grouped).await.unwrap()[0]["sum_t"],
+        Value::Int64(50)
+    );
+    assert_eq!(
+        db.query_native(q_grouped_with).await.unwrap()[0]["sum_t"],
+        Value::Int64(100)
+    );
+
+    // Flush batch 1, add a 3rd entity (later at vt=500) in batch 2, flush + compact -> compacted Parquet
+    db.flush().await.unwrap();
+    db.transact_at(
+        vec![
+            Fact {
+                e: 3,
+                ident: ":order/dept".into(),
+                v: Value::String("eng".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(500),
+            },
+            Fact {
+                e: 3,
+                ident: ":order/total".into(),
+                v: Value::Int64(75),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(500),
+            },
+        ],
+        500,
+    )
+    .await
+    .unwrap();
+    db.flush().await.unwrap();
+    db.compact().await.unwrap();
+    assert_eq!(db.world_view().compacted_meta.len(), 1);
+
+    // B. Now mode (flushed AEVT B+Tree on disk; orders 1,2=50 and order 3=75 -> 125 vs 175)
+    assert_eq!(
+        db.query_native(q_ungrouped).await.unwrap()[0]["sum_t"],
+        Value::Int64(125)
+    );
+    assert_eq!(
+        db.query_native(q_ungrouped_with).await.unwrap()[0]["sum_t"],
+        Value::Int64(175)
+    );
+    assert_eq!(
+        db.query_native(q_grouped).await.unwrap()[0]["sum_t"],
+        Value::Int64(125)
+    );
+    assert_eq!(
+        db.query_native(q_grouped_with).await.unwrap()[0]["sum_t"],
+        Value::Int64(175)
+    );
+
+    // C. 1D `as_of` mode against compacted Parquet at vt=200 (only orders 1 & 2 active, both = 50)
+    let as_of_200 = QueryOptions {
+        as_of: Some(200),
+        ..Default::default()
+    };
+    assert_eq!(
+        db.query_native_with_options(q_ungrouped, as_of_200.clone())
+            .await
+            .unwrap()[0]["sum_t"],
+        Value::Int64(50)
+    );
+    assert_eq!(
+        db.query_native_with_options(q_ungrouped_with, as_of_200.clone())
+            .await
+            .unwrap()[0]["sum_t"],
+        Value::Int64(100)
+    );
+
+    // D. Also verify 1D `as_of` with a live RAM shadow overriding entity 2 at vt=150 to 50 (re-shadow)
+    db.transact_at(
+        vec![Fact {
+            e: 2,
+            ident: ":order/total".into(),
+            v: Value::Int64(50),
+            op: true,
+            cas_old_v: None,
+            valid_time: Some(150),
+        }],
+        600,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.query_native_with_options(q_ungrouped, as_of_200.clone())
+            .await
+            .unwrap()[0]["sum_t"],
+        Value::Int64(50)
+    );
+    assert_eq!(
+        db.query_native_with_options(q_ungrouped_with, as_of_200)
+            .await
+            .unwrap()[0]["sum_t"],
+        Value::Int64(100)
+    );
+
+    db.shutdown().await.unwrap();
+}
+
+// 2. 2D `as_of_tx` Post-Compaction Regression Test (Spec §5.2)
+#[tokio::test]
+async fn test_phase6b_2d_as_of_tx_post_compaction_regression() {
+    let dir = tempdir().unwrap();
+    let mut schema = SchemaMap::new();
+    schema.add_attribute(":emp/salary", ValueType::Int64, false);
+
+    let db = MesoDb::open(dir.path().join("2d_tx.db"), schema, fast_test_config()).unwrap();
+
+    let tx1 = db
+        .transact_at(
+            vec![Fact {
+                e: 1,
+                ident: ":emp/salary".into(),
+                v: Value::Int64(90_000),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(100),
+            }],
+            100,
+        )
+        .await
+        .unwrap();
+    db.flush().await.unwrap();
+
+    let _tx2 = db
+        .transact_at(
+            vec![Fact {
+                e: 1,
+                ident: ":emp/salary".into(),
+                v: Value::Int64(125_000),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(500),
+            }],
+            500,
+        )
+        .await
+        .unwrap();
+    db.flush().await.unwrap();
+    db.compact().await.unwrap();
+
+    assert_eq!(db.world_view().compacted_meta.len(), 1);
+    assert!(db.world_view().volatile_meta.is_empty());
+
+    let q = "[:find (sum ?s) :where [?e :emp/salary ?s]]";
+
+    // 2D `as_of_tx`: at valid_time=600 as known at tx1, salary MUST be 90_000 (not 0 or 125_000).
+    let res_tx1 = db
+        .query_native_with_options(
+            q,
+            QueryOptions {
+                as_of: Some(600),
+                as_of_tx: Some(tx1.tx_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_tx1.len(), 1);
+    assert_eq!(res_tx1[0]["sum_s"], Value::Int64(90_000));
+
+    // 2D `as_of_tx_time`: at valid_time=600 as known at tx_time=100, salary MUST also be 90_000.
+    let res_tt1 = db
+        .query_native_with_options(
+            q,
+            QueryOptions {
+                as_of: Some(600),
+                as_of_tx_time: Some(100),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_tt1.len(), 1);
+    assert_eq!(res_tt1[0]["sum_s"], Value::Int64(90_000));
+
+    // 1D `as_of` at vt=600 (latest tx) sees 125_000; at vt=200 sees 90_000.
+    let res_1d_600 = db
+        .query_native_with_options(
+            q,
+            QueryOptions {
+                as_of: Some(600),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_1d_600[0]["sum_s"], Value::Int64(125_000));
+
+    let res_1d_200 = db
+        .query_native_with_options(
+            q,
+            QueryOptions {
+                as_of: Some(200),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_1d_200[0]["sum_s"], Value::Int64(90_000));
+
+    db.shutdown().await.unwrap();
+}
+
+// 3. Multi-Batch History Streamer Parity across Compacted (modern + legacy boundary synthesis) + Volatile + RAM
+#[tokio::test]
+async fn test_phase6b_multi_batch_history_streamer_parity() {
+    let dir = tempdir().unwrap();
+
+    // Part A: Full MesoDb parity across compacted (sidecar) + volatile + RAM
+    let mut schema = SchemaMap::new();
+    let a_val = schema
+        .add_attribute(":metric/val", ValueType::Int64, false)
+        .id;
+    let db = MesoDb::open(dir.path().join("hist.db"), schema, fast_test_config()).unwrap();
+
+    // Batch 1 -> flush
+    db.transact_at(
+        vec![
+            Fact {
+                e: 1,
+                ident: ":metric/val".into(),
+                v: Value::Int64(10),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(100),
+            },
+            Fact {
+                e: 2,
+                ident: ":metric/val".into(),
+                v: Value::Int64(20),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(100),
+            },
+        ],
+        100,
+    )
+    .await
+    .unwrap();
+    db.flush().await.unwrap();
+
+    // Batch 2 -> flush + compact (produces compacted + retraction sidecar)
+    db.transact_at(
+        vec![
+            Fact {
+                e: 1,
+                ident: ":metric/val".into(),
+                v: Value::Int64(15),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(200),
+            },
+            Fact {
+                e: 2,
+                ident: ":metric/val".into(),
+                v: Value::Int64(20),
+                op: false,
+                cas_old_v: None,
+                valid_time: Some(200),
+            },
+        ],
+        200,
+    )
+    .await
+    .unwrap();
+    db.flush().await.unwrap();
+    db.compact().await.unwrap();
+
+    // Batch 3 -> flush (volatile Parquet)
+    db.transact_at(
+        vec![Fact {
+            e: 3,
+            ident: ":metric/val".into(),
+            v: Value::Int64(30),
+            op: true,
+            cas_old_v: None,
+            valid_time: Some(300),
+        }],
+        300,
+    )
+    .await
+    .unwrap();
+    db.flush().await.unwrap();
+
+    // Batch 4 -> stays in RAM
+    db.transact_at(
+        vec![Fact {
+            e: 1,
+            ident: ":metric/val".into(),
+            v: Value::Int64(25),
+            op: true,
+            cas_old_v: None,
+            valid_time: Some(400),
+        }],
+        400,
+    )
+    .await
+    .unwrap();
+
+    let view = db.world_view();
+    assert_eq!(view.compacted_meta.len(), 1);
+    assert_eq!(view.volatile_meta.len(), 1);
+
+    let general_rows = scan_temporal_cached(
+        &view.compacted_meta,
+        &view.volatile_meta,
+        &view.ram_batches,
+        &AHashSet::new(),
+        &ScanFilter {
+            attr_id: Some(a_val),
+            history: true,
+            ..Default::default()
+        },
+        Some(&ValueType::Int64),
+    )
+    .unwrap();
+    let mut expected_tuples: Vec<(u64, i64, u64, bool)> = general_rows
+        .iter()
+        .map(|r| {
+            let Value::Int64(v) = r.v else {
+                panic!("expected i64");
+            };
+            (r.e, v, r.t, r.op)
+        })
+        .collect();
+    expected_tuples.sort_unstable();
+    expected_tuples.dedup();
+
+    // Verify via full Datalog query (hits `try_history_stream_fast_path`)
+    let hist_rows = db
+        .history_native("[:find ?e ?v ?tx ?op :where [?e :metric/val ?v ?tx ?op]]")
+        .await
+        .unwrap();
+    let mut actual_tuples: Vec<(u64, i64, u64, bool)> = hist_rows
+        .into_iter()
+        .map(|m| {
+            let Value::Ref(e) = m["e"] else { panic!() };
+            let Value::Int64(v) = m["v"] else { panic!() };
+            let Value::Ref(tx) = m["tx"] else { panic!() };
+            let Value::Boolean(op) = m["op"] else {
+                panic!()
+            };
+            (e, v, tx, op)
+        })
+        .collect();
+    actual_tuples.sort_unstable();
+    assert_eq!(actual_tuples, expected_tuples);
+
+    // Verify distinct count fast path (`Velocity Sentinel` pattern)
+    let cnt_rows = db
+        .history_native("[:find (count ?e) :where [?e :metric/val ?v _ true]]")
+        .await
+        .unwrap();
+    assert_eq!(cnt_rows[0]["count_e"], Value::Int64(3));
+
+    // Part B: Legacy compacted Parquet (no sidecar) with tiny `batch_size = 2` to force
+    // cross-batch `PendingRetraction` synthesis on closed `[valid_from, valid_to)` intervals.
+    let legacy_path = dir.path().join("legacy-compacted.parquet");
+    {
+        let mut mt = MemTable::new(6);
+        // Entity 1: closed by next row at vf=200 (tx=2) right across batch boundary (row 1 -> row 2)!
+        let mut d1 = Datom::assert(1, a_val, Value::Int64(100), 1, 100, 100);
+        d1.valid_to = 200;
+        mt.append(d1);
+        let mut d2 = Datom::assert(1, a_val, Value::Int64(200), 2, 200, 200);
+        d2.valid_to = 300; // closed at batch boundary (row 1 -> row 2) by explicit retraction (no next row at vf=300)
+        mt.append(d2);
+        // Entity 2: closed by next row at vf=150 (tx=4) across batch boundary (row 2 -> row 3)
+        let mut d3 = Datom::assert(2, a_val, Value::Int64(500), 3, 100, 100);
+        d3.valid_to = 150;
+        mt.append(d3);
+        let d4 = Datom::assert(2, a_val, Value::Int64(600), 4, 150, 150);
+        mt.append(d4);
+        let batch = mt.finish().unwrap();
+
+        let file = File::create(&legacy_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+    let legacy_cached = vec![CachedParquetFile::open(legacy_path).unwrap()];
+    assert!(!legacy_cached[0].has_sidecar);
+
+    let legacy_general = scan_temporal_cached(
+        &legacy_cached,
+        &[],
+        &[],
+        &AHashSet::new(),
+        &ScanFilter {
+            attr_id: Some(a_val),
+            history: true,
+            ..Default::default()
+        },
+        Some(&ValueType::Int64),
+    )
+    .unwrap();
+    let mut legacy_expected: Vec<(u64, i64, u64, bool)> = legacy_general
+        .iter()
+        .map(|r| {
+            let Value::Int64(v) = r.v else { panic!() };
+            (r.e, v, r.t, r.op)
+        })
+        .collect();
+    legacy_expected.sort_unstable();
+    legacy_expected.dedup();
+
+    // Stream with `batch_size = 2` so pending retractions cross Arrow batch boundaries!
+    let req = HistoryStreamRequest {
+        entity_id: None,
+        attr_id: a_val,
+        value_type: &ValueType::Int64,
+        is_many: false,
+        v_lit: None,
+        tx_const: None,
+        op_const: None,
+        as_of_tx: None,
+        as_of_tx_time: None,
+        offset: 0,
+        limit: usize::MAX,
+        deadline: None,
+        batch_size: 2,
+    };
+    let cols = stream_history_columns(
+        &legacy_cached,
+        &[],
+        &[],
+        &req,
+        &[
+            HistoryColSpec::Entity,
+            HistoryColSpec::Value,
+            HistoryColSpec::Tx,
+            HistoryColSpec::Op,
+        ],
+        true,
+    )
+    .unwrap();
+    let e_arr = cols[0].as_any().downcast_ref::<UInt64Array>().unwrap();
+    let v_arr = cols[1].as_any().downcast_ref::<Int64Array>().unwrap();
+    let t_arr = cols[2].as_any().downcast_ref::<UInt64Array>().unwrap();
+    let op_arr = cols[3].as_any().downcast_ref::<BooleanArray>().unwrap();
+
+    let mut legacy_actual: Vec<(u64, i64, u64, bool)> = (0..e_arr.len())
+        .map(|i| {
+            (
+                e_arr.value(i),
+                v_arr.value(i),
+                t_arr.value(i),
+                op_arr.value(i),
+            )
+        })
+        .collect();
+    legacy_actual.sort_unstable();
+    assert_eq!(legacy_actual, legacy_expected);
+
+    let distinct_e = count_history_distinct_u64(&legacy_cached, &[], &[], &req, false).unwrap();
+    assert_eq!(distinct_e, 2);
+
+    db.shutdown().await.unwrap();
+}
+
+// 4. Sorted `AEVT` Merge-Join Group-By Test (SSO strings, Overflow > 22B strings, RamOverlay updates/retractions, & FK Join)
+#[tokio::test]
+async fn test_phase6b_aevt_merge_join_group_by_sso_overflow_and_overlay() {
+    let dir = tempdir().unwrap();
+    let mut schema = SchemaMap::new();
+    schema.add_attribute(":emp/dept", ValueType::String, false);
+    schema.add_attribute(":emp/bonus", ValueType::Int64, false);
+    schema.add_attribute(":user/age", ValueType::Int64, false);
+    schema.add_attribute(":order/user", ValueType::Ref, false);
+    schema.add_attribute(":order/amount", ValueType::Float64, false);
+
+    let db = MesoDb::open(dir.path().join("groupby.db"), schema, fast_test_config()).unwrap();
+
+    let sso_22 = "exact_22_byte_sso_dept".to_string();
+    assert_eq!(sso_22.len(), 22);
+    let overflow_dept = "overflow_department_name_strictly_over_22_bytes".to_string();
+    assert!(overflow_dept.len() > 22);
+
+    // Initial data -> flush to disk AEVT B+Tree
+    db.transact(vec![
+        // Entity 1: SSO ("eng"), bonus 100
+        Fact {
+            e: 1,
+            ident: ":emp/dept".into(),
+            v: Value::String("eng".into()),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: 1,
+            ident: ":emp/bonus".into(),
+            v: Value::Int64(100),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        // Entity 2: SSO (exact 22B), bonus 200
+        Fact {
+            e: 2,
+            ident: ":emp/dept".into(),
+            v: Value::String(sso_22.clone()),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: 2,
+            ident: ":emp/bonus".into(),
+            v: Value::Int64(200),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        // Entity 3: Overflow (> 22B), bonus 300
+        Fact {
+            e: 3,
+            ident: ":emp/dept".into(),
+            v: Value::String(overflow_dept.clone()),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: 3,
+            ident: ":emp/bonus".into(),
+            v: Value::Int64(300),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        // Entity 4: "doomed" group that will be retracted in RamOverlay
+        Fact {
+            e: 4,
+            ident: ":emp/dept".into(),
+            v: Value::String("doomed".into()),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: 4,
+            ident: ":emp/bonus".into(),
+            v: Value::Int64(999),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        // FK join data (users 100, 101; orders 200, 201, 202)
+        Fact {
+            e: 100,
+            ident: ":user/age".into(),
+            v: Value::Int64(30),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: 101,
+            ident: ":user/age".into(),
+            v: Value::Int64(30),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: 200,
+            ident: ":order/user".into(),
+            v: Value::Ref(100),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: 200,
+            ident: ":order/amount".into(),
+            v: Value::Float64(25.0),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: 201,
+            ident: ":order/user".into(),
+            v: Value::Ref(101),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: 201,
+            ident: ":order/amount".into(),
+            v: Value::Float64(25.0),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+    ])
+    .await
+    .unwrap();
+    db.flush().await.unwrap();
+
+    // Live RamOverlay mutations (not flushed):
+    // - Update entity 1 bonus 100 -> 150
+    // - Retract entity 4 bonus ("doomed" group must disappear completely)
+    // - Add entity 5 in overflow_dept with bonus 500 (merges with disk entity 3's overflow key!)
+    // - Add entity 6 in sso_22 with bonus 200 (tests `:with` vs set-dedup on same value!)
+    // - Add order 202 for user 100 with amount 15.0
+    db.transact(vec![
+        Fact {
+            e: 1,
+            ident: ":emp/bonus".into(),
+            v: Value::Int64(150),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: 4,
+            ident: ":emp/bonus".into(),
+            v: Value::Int64(999),
+            op: false,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: 5,
+            ident: ":emp/dept".into(),
+            v: Value::String(overflow_dept.clone()),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: 5,
+            ident: ":emp/bonus".into(),
+            v: Value::Int64(500),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: 6,
+            ident: ":emp/dept".into(),
+            v: Value::String(sso_22.clone()),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: 6,
+            ident: ":emp/bonus".into(),
+            v: Value::Int64(200),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: 202,
+            ident: ":order/user".into(),
+            v: Value::Ref(100),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: 202,
+            ident: ":order/amount".into(),
+            v: Value::Float64(15.0),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+    ])
+    .await
+    .unwrap();
+
+    // A. Grouped sum/count/avg WITH `:with ?e` (preserves duplicate 200 in sso_22)
+    let rows_with = db
+        .query_native(
+            "[:find ?d (sum ?b) (count ?b) (avg ?b)
+                  :with ?e
+                  :where [?e :emp/dept ?d] [?e :emp/bonus ?b]]",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows_with.len(), 3);
+    let mut by_dept_with: AHashMap<String, (i64, i64, f64)> = AHashMap::new();
+    for r in rows_with {
+        let Value::String(d) = r["d"].clone() else {
+            panic!();
+        };
+        let Value::Int64(s) = r["sum_b"] else {
+            panic!()
+        };
+        let Value::Int64(c) = r["count_b"] else {
+            panic!();
+        };
+        let Value::Float64(a) = r["avg_b"] else {
+            panic!();
+        };
+        by_dept_with.insert(d, (s, c, a));
+    }
+    assert_eq!(by_dept_with["eng"], (150, 1, 150.0));
+    assert_eq!(by_dept_with[&sso_22], (400, 2, 200.0));
+    assert_eq!(by_dept_with[&overflow_dept], (800, 2, 400.0));
+    assert!(!by_dept_with.contains_key("doomed"));
+
+    // B. Grouped sum WITHOUT `:with ?e` (deduplicates identical (sso_22, 200) -> 200, count 1)
+    let rows_dedup = db
+        .query_native(
+            "[:find ?d (sum ?b) (count ?b)
+                  :where [?e :emp/dept ?d] [?e :emp/bonus ?b]]",
+        )
+        .await
+        .unwrap();
+    let mut by_dept_dedup: AHashMap<String, (i64, i64)> = AHashMap::new();
+    for r in rows_dedup {
+        let Value::String(d) = r["d"].clone() else {
+            panic!();
+        };
+        let Value::Int64(s) = r["sum_b"] else {
+            panic!()
+        };
+        let Value::Int64(c) = r["count_b"] else {
+            panic!();
+        };
+        by_dept_dedup.insert(d, (s, c));
+    }
+    assert_eq!(by_dept_dedup["eng"], (150, 1));
+    assert_eq!(by_dept_dedup[&sso_22], (200, 1));
+    assert_eq!(by_dept_dedup[&overflow_dept], (800, 2));
+
+    // C. 3-Attribute FK Join Group-By (matches `query.rs` Benchmark #2)
+    // Orders for age 30: 25.0, 25.0, 15.0 -> without `:with ?o`: 40.0; with `:with ?o`: 65.0
+    let fk_dedup = db
+        .query_native(
+            "[:find ?age (sum ?amount)
+                  :where [?u :user/age ?age]
+                         [?o :order/user ?u]
+                         [?o :order/amount ?amount]]",
+        )
+        .await
+        .unwrap();
+    assert_eq!(fk_dedup.len(), 1);
+    assert_eq!(fk_dedup[0]["age"], Value::Int64(30));
+    assert_eq!(fk_dedup[0]["sum_amount"], Value::Float64(40.0));
+
+    let fk_with = db
+        .query_native(
+            "[:find ?age (sum ?amount)
+                  :with ?o
+                  :where [?u :user/age ?age]
+                         [?o :order/user ?u]
+                         [?o :order/amount ?amount]]",
+        )
+        .await
+        .unwrap();
+    assert_eq!(fk_with.len(), 1);
+    assert_eq!(fk_with[0]["age"], Value::Int64(30));
+    assert_eq!(fk_with[0]["sum_amount"], Value::Float64(65.0));
+
+    db.shutdown().await.unwrap();
 }
