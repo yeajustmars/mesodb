@@ -3094,3 +3094,935 @@ pub(crate) fn count_history_distinct_u64(
     )?;
     Ok(sink.len())
 }
+
+// =============================================================================
+// `:with`-Compliant Unboxed Aggregations & 1D `as_of` Parquet Engine (Phase 6B §4.1, §4.2)
+// =============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FastAggKind {
+    Count,
+    CountDistinct,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+impl FastAggKind {
+    #[inline]
+    pub(crate) fn from_agg_kind(kind: crate::executor::AggKind) -> Option<Self> {
+        match kind {
+            crate::executor::AggKind::Count => Some(Self::Count),
+            crate::executor::AggKind::CountDistinct => Some(Self::CountDistinct),
+            crate::executor::AggKind::Sum => Some(Self::Sum),
+            crate::executor::AggKind::Min => Some(Self::Min),
+            crate::executor::AggKind::Max => Some(Self::Max),
+            crate::executor::AggKind::Avg => Some(Self::Avg),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_dup_insensitive(self) -> bool {
+        matches!(self, Self::Min | Self::Max | Self::CountDistinct)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AggTarget {
+    Entity,
+    Value,
+}
+
+#[inline]
+pub(crate) fn fast_agg_supported_for_type(
+    kind: FastAggKind,
+    target: AggTarget,
+    vt: &ValueType,
+) -> bool {
+    match (target, kind) {
+        (_, FastAggKind::Count) => true,
+        (AggTarget::Entity, _) => true,
+        (AggTarget::Value, FastAggKind::Sum | FastAggKind::Avg) => {
+            matches!(vt, ValueType::Int64 | ValueType::Float64 | ValueType::Ref)
+        }
+        (AggTarget::Value, FastAggKind::CountDistinct | FastAggKind::Min | FastAggKind::Max) => {
+            matches!(
+                vt,
+                ValueType::Boolean
+                    | ValueType::Int64
+                    | ValueType::Float64
+                    | ValueType::Ref
+                    | ValueType::Timestamp
+            )
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn fast_dedup_supported_for_type(vt: &ValueType) -> bool {
+    matches!(
+        vt,
+        ValueType::Boolean
+            | ValueType::Int64
+            | ValueType::Float64
+            | ValueType::Ref
+            | ValueType::Timestamp
+    )
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum UnboxedAggSlot {
+    Count(i64),
+    CountDistinctI64(AHashSet<i64>),
+    CountDistinctU64(AHashSet<u64>),
+    CountDistinctF64(AHashSet<u64>),
+    CountDistinctBool(u8),
+    SumInt {
+        has_any: bool,
+        int_acc: i64,
+        float_acc: Option<f64>,
+    },
+    SumFloat {
+        has_any: bool,
+        acc: f64,
+    },
+    MinI64(Option<i64>),
+    MinU64(Option<u64>),
+    MinF64(Option<f64>),
+    MinTs(Option<i64>),
+    MinBool(Option<bool>),
+    MaxI64(Option<i64>),
+    MaxU64(Option<u64>),
+    MaxF64(Option<f64>),
+    MaxTs(Option<i64>),
+    MaxBool(Option<bool>),
+    Avg {
+        sum: f64,
+        count: u64,
+    },
+}
+
+impl UnboxedAggSlot {
+    pub(crate) fn new(kind: FastAggKind, target: AggTarget, vt: &ValueType) -> Result<Self> {
+        let effective_vt = match target {
+            AggTarget::Entity => &ValueType::Ref,
+            AggTarget::Value => vt,
+        };
+        match (kind, effective_vt) {
+            (FastAggKind::Count, _) => Ok(Self::Count(0)),
+            (FastAggKind::CountDistinct, ValueType::Int64 | ValueType::Timestamp) => {
+                Ok(Self::CountDistinctI64(AHashSet::new()))
+            }
+            (FastAggKind::CountDistinct, ValueType::Ref) => {
+                Ok(Self::CountDistinctU64(AHashSet::new()))
+            }
+            (FastAggKind::CountDistinct, ValueType::Float64) => {
+                Ok(Self::CountDistinctF64(AHashSet::new()))
+            }
+            (FastAggKind::CountDistinct, ValueType::Boolean) => Ok(Self::CountDistinctBool(0)),
+            (FastAggKind::Sum, ValueType::Int64 | ValueType::Ref) => Ok(Self::SumInt {
+                has_any: false,
+                int_acc: 0,
+                float_acc: None,
+            }),
+            (FastAggKind::Sum, ValueType::Float64) => Ok(Self::SumFloat {
+                has_any: false,
+                acc: 0.0,
+            }),
+            (FastAggKind::Min, ValueType::Int64) => Ok(Self::MinI64(None)),
+            (FastAggKind::Min, ValueType::Ref) => Ok(Self::MinU64(None)),
+            (FastAggKind::Min, ValueType::Float64) => Ok(Self::MinF64(None)),
+            (FastAggKind::Min, ValueType::Timestamp) => Ok(Self::MinTs(None)),
+            (FastAggKind::Min, ValueType::Boolean) => Ok(Self::MinBool(None)),
+            (FastAggKind::Max, ValueType::Int64) => Ok(Self::MaxI64(None)),
+            (FastAggKind::Max, ValueType::Ref) => Ok(Self::MaxU64(None)),
+            (FastAggKind::Max, ValueType::Float64) => Ok(Self::MaxF64(None)),
+            (FastAggKind::Max, ValueType::Timestamp) => Ok(Self::MaxTs(None)),
+            (FastAggKind::Max, ValueType::Boolean) => Ok(Self::MaxBool(None)),
+            (FastAggKind::Avg, ValueType::Int64 | ValueType::Float64 | ValueType::Ref) => {
+                Ok(Self::Avg { sum: 0.0, count: 0 })
+            }
+            _ => Err(MesoError::PlanError(format!(
+                "Unsupported unboxed aggregate {:?} for {:?}",
+                kind, effective_vt
+            ))),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_count_only(&mut self) {
+        if let Self::Count(n) = self {
+            *n += 1;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_i64(&mut self, v: i64) {
+        match self {
+            Self::Count(n) => *n += 1,
+            Self::CountDistinctI64(set) => {
+                set.insert(v);
+            }
+            Self::SumInt {
+                has_any,
+                int_acc,
+                float_acc,
+            } => {
+                *has_any = true;
+                if let Some(f) = float_acc {
+                    *f += v as f64;
+                } else if let Some(s) = int_acc.checked_add(v) {
+                    *int_acc = s;
+                } else {
+                    *float_acc = Some((*int_acc as f64) + (v as f64));
+                }
+            }
+            Self::SumFloat { has_any, acc } => {
+                *has_any = true;
+                *acc += v as f64;
+            }
+            Self::MinI64(cur) | Self::MinTs(cur) => {
+                *cur = Some(cur.map_or(v, |c| c.min(v)));
+            }
+            Self::MaxI64(cur) | Self::MaxTs(cur) => {
+                *cur = Some(cur.map_or(v, |c| c.max(v)));
+            }
+            Self::Avg { sum, count } => {
+                *sum += v as f64;
+                *count += 1;
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_u64(&mut self, v: u64) {
+        match self {
+            Self::Count(n) => *n += 1,
+            Self::CountDistinctU64(set) => {
+                set.insert(v);
+            }
+            Self::SumInt {
+                has_any,
+                int_acc,
+                float_acc,
+            } => {
+                *has_any = true;
+                if let Some(f) = float_acc {
+                    *f += v as f64;
+                } else if let Ok(vi) = i64::try_from(v)
+                    && let Some(s) = int_acc.checked_add(vi)
+                {
+                    *int_acc = s;
+                } else {
+                    *float_acc = Some((*int_acc as f64) + (v as f64));
+                }
+            }
+            Self::SumFloat { has_any, acc } => {
+                *has_any = true;
+                *acc += v as f64;
+            }
+            Self::MinU64(cur) => {
+                *cur = Some(cur.map_or(v, |c| c.min(v)));
+            }
+            Self::MaxU64(cur) => {
+                *cur = Some(cur.map_or(v, |c| c.max(v)));
+            }
+            Self::Avg { sum, count } => {
+                *sum += v as f64;
+                *count += 1;
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_f64(&mut self, v: f64) {
+        match self {
+            Self::Count(n) => *n += 1,
+            Self::CountDistinctF64(set) => {
+                set.insert(canonicalize_f64(v).to_bits());
+            }
+            Self::SumFloat { has_any, acc } => {
+                *has_any = true;
+                *acc += v;
+            }
+            Self::MinF64(cur) if !v.is_nan() => {
+                *cur = Some(cur.map_or(v, |c| if v < c { v } else { c }));
+            }
+            Self::MaxF64(cur) if !v.is_nan() => {
+                *cur = Some(cur.map_or(v, |c| if v > c { v } else { c }));
+            }
+            Self::Avg { sum, count } if v.is_finite() => {
+                *sum += v;
+                *count += 1;
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_bool(&mut self, v: bool) {
+        match self {
+            Self::Count(n) => *n += 1,
+            Self::CountDistinctBool(mask) => {
+                *mask |= 1u8 << u8::from(v);
+            }
+            Self::MinBool(cur) => {
+                *cur = Some(cur.map_or(v, |c| c.min(v)));
+            }
+            Self::MaxBool(cur) => {
+                *cur = Some(cur.map_or(v, |c| c.max(v)));
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn finalize(&self) -> Option<Value> {
+        match self {
+            Self::Count(n) => Some(Value::Int64(*n)),
+            Self::CountDistinctI64(set) => Some(Value::Int64(set.len() as i64)),
+            Self::CountDistinctU64(set) => Some(Value::Int64(set.len() as i64)),
+            Self::CountDistinctF64(set) => Some(Value::Int64(set.len() as i64)),
+            Self::CountDistinctBool(mask) => Some(Value::Int64(i64::from(mask.count_ones()))),
+            Self::SumInt {
+                has_any,
+                int_acc,
+                float_acc,
+            } => {
+                if !*has_any {
+                    None
+                } else if let Some(f) = float_acc {
+                    Some(Value::Float64(canonicalize_f64(*f)))
+                } else {
+                    Some(Value::Int64(*int_acc))
+                }
+            }
+            Self::SumFloat { has_any, acc } => {
+                (*has_any).then(|| Value::Float64(canonicalize_f64(*acc)))
+            }
+            Self::MinI64(opt) | Self::MaxI64(opt) => opt.map(Value::Int64),
+            Self::MinU64(opt) | Self::MaxU64(opt) => opt.map(Value::Ref),
+            Self::MinF64(opt) | Self::MaxF64(opt) => {
+                opt.map(|f| Value::Float64(canonicalize_f64(f)))
+            }
+            Self::MinTs(opt) | Self::MaxTs(opt) => opt.map(Value::Timestamp),
+            Self::MinBool(opt) | Self::MaxBool(opt) => opt.map(Value::Boolean),
+            Self::Avg { sum, count } => {
+                (*count > 0).then(|| Value::Float64(canonicalize_f64(*sum / (*count as f64))))
+            }
+        }
+    }
+}
+
+enum PreAggDedup {
+    None,
+    EntityU64(AHashSet<u64>),
+    ValI64(AHashSet<i64>),
+    ValU64(AHashSet<u64>),
+    ValF64(AHashSet<u64>),
+    ValBool(u8),
+}
+
+pub(crate) struct UnboxedUngroupedAgg {
+    specs: Vec<(AggTarget, FastAggKind)>,
+    slots: Vec<UnboxedAggSlot>,
+    dedup: PreAggDedup,
+    needs_val: bool,
+    row_count: usize,
+}
+
+impl UnboxedUngroupedAgg {
+    pub(crate) fn new(
+        specs: Vec<(AggTarget, FastAggKind)>,
+        vt: &ValueType,
+        is_single_cardinality: bool,
+        is_unique: bool,
+        with_has_e: bool,
+        with_has_v: bool,
+    ) -> Result<Self> {
+        let mut slots = Vec::with_capacity(specs.len());
+        for &(target, kind) in &specs {
+            slots.push(UnboxedAggSlot::new(kind, target, vt)?);
+        }
+
+        let entity_in_key = with_has_e || specs.iter().any(|&(t, _)| t == AggTarget::Entity);
+        let value_in_key = with_has_v || specs.iter().any(|&(t, _)| t == AggTarget::Value);
+        let all_dup_insensitive = specs.iter().all(|&(_, k)| k.is_dup_insensitive());
+
+        // Phase 6B §4.1: Datomic Set-Before-Aggregation Invariant
+        let entity_preserved = is_single_cardinality && entity_in_key;
+        let dedup = if all_dup_insensitive || entity_preserved || (entity_in_key && value_in_key) {
+            PreAggDedup::None
+        } else if entity_in_key {
+            // Cardinality::Many with only `?e` in pre-agg key (e.g. `[:find (count ?e) :where [?e :many/tag ?v]]`)
+            PreAggDedup::EntityU64(AHashSet::new())
+        } else if is_unique {
+            PreAggDedup::None
+        } else {
+            match vt {
+                ValueType::Int64 | ValueType::Timestamp => PreAggDedup::ValI64(AHashSet::new()),
+                ValueType::Ref => PreAggDedup::ValU64(AHashSet::new()),
+                ValueType::Float64 => PreAggDedup::ValF64(AHashSet::new()),
+                ValueType::Boolean => PreAggDedup::ValBool(0),
+                _ => {
+                    return Err(MesoError::PlanError(format!(
+                        "Unsupported unboxed dedup type {:?}",
+                        vt
+                    )));
+                }
+            }
+        };
+
+        let dedup_needs_val = matches!(
+            dedup,
+            PreAggDedup::ValI64(_)
+                | PreAggDedup::ValU64(_)
+                | PreAggDedup::ValF64(_)
+                | PreAggDedup::ValBool(_)
+        );
+        let needs_val = dedup_needs_val
+            || specs
+                .iter()
+                .any(|&(target, kind)| target == AggTarget::Value && kind != FastAggKind::Count);
+
+        Ok(Self {
+            specs,
+            slots,
+            dedup,
+            needs_val,
+            row_count: 0,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn needs_value(&self) -> bool {
+        self.needs_val
+    }
+
+    #[inline]
+    pub(crate) fn push_entity_only(&mut self, e: EntityId) {
+        if let PreAggDedup::EntityU64(ref mut set) = self.dedup
+            && !set.insert(e)
+        {
+            return;
+        }
+        self.row_count += 1;
+        for (slot, &(target, _)) in self.slots.iter_mut().zip(self.specs.iter()) {
+            match target {
+                AggTarget::Entity => slot.push_u64(e),
+                AggTarget::Value => slot.push_count_only(),
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_i64(&mut self, e: EntityId, v: i64) {
+        match &mut self.dedup {
+            PreAggDedup::None => {}
+            PreAggDedup::EntityU64(set) => {
+                if !set.insert(e) {
+                    return;
+                }
+            }
+            PreAggDedup::ValI64(set) => {
+                if !set.insert(v) {
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.row_count += 1;
+        for (slot, &(target, _)) in self.slots.iter_mut().zip(self.specs.iter()) {
+            match target {
+                AggTarget::Entity => slot.push_u64(e),
+                AggTarget::Value => slot.push_i64(v),
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_u64(&mut self, e: EntityId, v: u64) {
+        match &mut self.dedup {
+            PreAggDedup::None => {}
+            PreAggDedup::EntityU64(set) => {
+                if !set.insert(e) {
+                    return;
+                }
+            }
+            PreAggDedup::ValU64(set) => {
+                if !set.insert(v) {
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.row_count += 1;
+        for (slot, &(target, _)) in self.slots.iter_mut().zip(self.specs.iter()) {
+            match target {
+                AggTarget::Entity => slot.push_u64(e),
+                AggTarget::Value => slot.push_u64(v),
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_f64(&mut self, e: EntityId, v: f64) {
+        match &mut self.dedup {
+            PreAggDedup::None => {}
+            PreAggDedup::EntityU64(set) => {
+                if !set.insert(e) {
+                    return;
+                }
+            }
+            PreAggDedup::ValF64(set) => {
+                if !set.insert(canonicalize_f64(v).to_bits()) {
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.row_count += 1;
+        for (slot, &(target, _)) in self.slots.iter_mut().zip(self.specs.iter()) {
+            match target {
+                AggTarget::Entity => slot.push_u64(e),
+                AggTarget::Value => slot.push_f64(v),
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_bool(&mut self, e: EntityId, v: bool) {
+        match &mut self.dedup {
+            PreAggDedup::None => {}
+            PreAggDedup::EntityU64(set) => {
+                if !set.insert(e) {
+                    return;
+                }
+            }
+            PreAggDedup::ValBool(mask) => {
+                let bit = 1u8 << u8::from(v);
+                if (*mask & bit) != 0 {
+                    return;
+                }
+                *mask |= bit;
+            }
+            _ => {}
+        }
+        self.row_count += 1;
+        for (slot, &(target, _)) in self.slots.iter_mut().zip(self.specs.iter()) {
+            match target {
+                AggTarget::Entity => slot.push_u64(e),
+                AggTarget::Value => slot.push_bool(v),
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_value(&mut self, e: EntityId, val: &Value) -> Result<()> {
+        if !self.needs_val {
+            self.push_entity_only(e);
+            return Ok(());
+        }
+        match val {
+            Value::Boolean(b) => self.push_bool(e, *b),
+            Value::Int64(i) | Value::Timestamp(i) => self.push_i64(e, *i),
+            Value::Ref(u) => self.push_u64(e, *u),
+            Value::Float64(f) => self.push_f64(e, *f),
+            other => {
+                return Err(MesoError::CorruptedData(format!(
+                    "Unexpected Value {:?} for unboxed primitive aggregator",
+                    other
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finalize_values(&self) -> Option<Vec<Value>> {
+        if self.row_count == 0 {
+            let all_counts = self
+                .specs
+                .iter()
+                .all(|&(_, k)| matches!(k, FastAggKind::Count | FastAggKind::CountDistinct));
+            if !all_counts {
+                return None;
+            }
+        }
+        let mut out = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            out.push(slot.finalize()?);
+        }
+        Some(out)
+    }
+}
+
+fn collect_volatile_entities_for_attr(
+    volatile_meta: &[CachedParquetFile],
+    ram_batches: &[(u64, RecordBatch)],
+    target_a: AttributeId,
+    vt: TimestampMicros,
+    deadline: Option<Instant>,
+) -> Result<RoaringTreemap> {
+    let mut entities = RoaringTreemap::new();
+
+    if !volatile_meta.is_empty() {
+        let mut cols = vec![COL_E, COL_A, COL_VALID_FROM];
+        cols.sort_unstable();
+        cols.dedup();
+        let local_e = resolve_local_col(&cols, COL_E)?;
+        let local_a = resolve_local_col(&cols, COL_A)?;
+        let local_vf = resolve_local_col(&cols, COL_VALID_FROM)?;
+
+        let rg_filter = ScanFilter {
+            attr_id: Some(target_a),
+            valid_at: Some(vt),
+            ..Default::default()
+        };
+
+        for cached in volatile_meta {
+            let Some(reader) = open_cached_reader(cached, &rg_filter, Some(&cols))? else {
+                continue;
+            };
+            for batch_res in reader {
+                let batch = batch_res?;
+                let n = batch.num_rows();
+                if n == 0 {
+                    continue;
+                }
+                let e_arr: &UInt64Array = downcast_local_col(&batch, local_e, "e")?;
+                let a_arr: &UInt32Array = downcast_local_col(&batch, local_a, "a")?;
+                let vf_arr: &TimestampMicrosecondArray =
+                    downcast_local_col(&batch, local_vf, "valid_from")?;
+                let e_s = e_arr.values();
+                let a_s = a_arr.values();
+                let vf_s = vf_arr.values();
+
+                for i in 0..n {
+                    if (i & 0x3FF) == 0 {
+                        check_deadline(deadline)?;
+                    }
+                    if a_s[i] == target_a && vf_s[i] <= vt {
+                        entities.insert(e_s[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    for (_batch_id, batch) in ram_batches {
+        let n = batch.num_rows();
+        if n == 0 {
+            continue;
+        }
+        let e_arr: &UInt64Array = downcast_local_col(batch, COL_E, "e")?;
+        let a_arr: &UInt32Array = downcast_local_col(batch, COL_A, "a")?;
+        let vf_arr: &TimestampMicrosecondArray =
+            downcast_local_col(batch, COL_VALID_FROM, "valid_from")?;
+        let e_s = e_arr.values();
+        let a_s = a_arr.values();
+        let vf_s = vf_arr.values();
+
+        for i in 0..n {
+            if (i & 0x3FF) == 0 {
+                check_deadline(deadline)?;
+            }
+            if a_s[i] == target_a && vf_s[i] <= vt {
+                entities.insert(e_s[i]);
+            }
+        }
+    }
+
+    Ok(entities)
+}
+
+/// Vectorized 1D Point-in-Time Parquet Aggregation (Phase 6B §4.2).
+///
+/// MUST ONLY be called when `as_of.is_some() && as_of_tx.is_none() && as_of_tx_time.is_none()
+/// && !history && compacted_meta.len() <= 1 && vt < i64::MAX`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn aggregate_as_of_1d(
+    compacted_meta: &[CachedParquetFile],
+    volatile_meta: &[CachedParquetFile],
+    ram_batches: &[(u64, RecordBatch)],
+    target_a: AttributeId,
+    value_type: &ValueType,
+    is_many: bool,
+    vt: TimestampMicros,
+    agg: &mut UnboxedUngroupedAgg,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    debug_assert!(compacted_meta.len() <= 1);
+    debug_assert!(vt < i64::MAX);
+
+    // 1. Build RoaringTreemap of entities touched in volatile_meta + ram_batches for target_a at vf <= vt.
+    let volatile_entities =
+        collect_volatile_entities_for_attr(volatile_meta, ram_batches, target_a, vt, deadline)?;
+    let has_volatile = !volatile_entities.is_empty();
+
+    // 2. Stream compacted_meta with ProjectionMask (never using 17-col COL_* constants on projected batches).
+    if let Some(cached) = compacted_meta.first() {
+        let need_value = agg.needs_value();
+        let val_root = need_value.then(|| value_type_to_col(value_type));
+
+        let mut needed_cols = vec![COL_E, COL_A, COL_OP, COL_VALID_FROM, COL_VALID_TO];
+        if let Some(vc) = val_root {
+            needed_cols.push(vc);
+        }
+        needed_cols.sort_unstable();
+        needed_cols.dedup();
+
+        let local_e = resolve_local_col(&needed_cols, COL_E)?;
+        let local_a = resolve_local_col(&needed_cols, COL_A)?;
+        let local_op = resolve_local_col(&needed_cols, COL_OP)?;
+        let local_vf = resolve_local_col(&needed_cols, COL_VALID_FROM)?;
+        let local_vto = resolve_local_col(&needed_cols, COL_VALID_TO)?;
+        let local_v = match val_root {
+            Some(vc) => Some(resolve_local_col(&needed_cols, vc)?),
+            None => None,
+        };
+
+        let rg_filter = ScanFilter {
+            attr_id: Some(target_a),
+            valid_at: Some(vt),
+            ..Default::default()
+        };
+
+        if let Some(reader) = open_cached_reader(cached, &rg_filter, Some(&needed_cols))? {
+            for batch_res in reader {
+                let batch = batch_res?;
+                let n = batch.num_rows();
+                if n == 0 {
+                    continue;
+                }
+
+                let e_arr: &UInt64Array = downcast_local_col(&batch, local_e, "e")?;
+                let a_arr: &UInt32Array = downcast_local_col(&batch, local_a, "a")?;
+                let op_arr: &BooleanArray = downcast_local_col(&batch, local_op, "op")?;
+                let vf_arr: &TimestampMicrosecondArray =
+                    downcast_local_col(&batch, local_vf, "valid_from")?;
+                let vto_arr: &TimestampMicrosecondArray =
+                    downcast_local_col(&batch, local_vto, "valid_to")?;
+
+                if e_arr.null_count() != 0
+                    || a_arr.null_count() != 0
+                    || op_arr.null_count() != 0
+                    || vf_arr.null_count() != 0
+                    || vto_arr.null_count() != 0
+                {
+                    return Err(MesoError::CorruptedData(
+                        "Unexpected null in non-nullable system column".into(),
+                    ));
+                }
+
+                let e_s = e_arr.values();
+                let a_s = a_arr.values();
+                let vf_s = vf_arr.values();
+                let vto_s = vto_arr.values();
+
+                match local_v {
+                    None => {
+                        for i in 0..n {
+                            if (i & 0x3FF) == 0 {
+                                check_deadline(deadline)?;
+                            }
+                            if a_s[i] == target_a
+                                && op_arr.value(i)
+                                && vf_s[i] <= vt
+                                && vt < vto_s[i]
+                                && (!has_volatile || !volatile_entities.contains(e_s[i]))
+                            {
+                                agg.push_entity_only(e_s[i]);
+                            }
+                        }
+                    }
+                    Some(lv) => match value_type {
+                        ValueType::Int64 => {
+                            let v_arr: &Int64Array = downcast_local_col(&batch, lv, "v_int")?;
+                            let v_s = v_arr.values();
+                            for i in 0..n {
+                                if (i & 0x3FF) == 0 {
+                                    check_deadline(deadline)?;
+                                }
+                                if a_s[i] == target_a
+                                    && op_arr.value(i)
+                                    && vf_s[i] <= vt
+                                    && vt < vto_s[i]
+                                    && (!has_volatile || !volatile_entities.contains(e_s[i]))
+                                {
+                                    if v_arr.is_null(i) {
+                                        return Err(MesoError::CorruptedData(format!(
+                                            "Null v_int value at row {}",
+                                            i
+                                        )));
+                                    }
+                                    agg.push_i64(e_s[i], v_s[i]);
+                                }
+                            }
+                        }
+                        ValueType::Float64 => {
+                            let v_arr: &Float64Array = downcast_local_col(&batch, lv, "v_float")?;
+                            let v_s = v_arr.values();
+                            for i in 0..n {
+                                if (i & 0x3FF) == 0 {
+                                    check_deadline(deadline)?;
+                                }
+                                if a_s[i] == target_a
+                                    && op_arr.value(i)
+                                    && vf_s[i] <= vt
+                                    && vt < vto_s[i]
+                                    && (!has_volatile || !volatile_entities.contains(e_s[i]))
+                                {
+                                    if v_arr.is_null(i) {
+                                        return Err(MesoError::CorruptedData(format!(
+                                            "Null v_float value at row {}",
+                                            i
+                                        )));
+                                    }
+                                    agg.push_f64(e_s[i], canonicalize_f64(v_s[i]));
+                                }
+                            }
+                        }
+                        ValueType::Ref => {
+                            let v_arr: &UInt64Array = downcast_local_col(&batch, lv, "v_ref")?;
+                            let v_s = v_arr.values();
+                            for i in 0..n {
+                                if (i & 0x3FF) == 0 {
+                                    check_deadline(deadline)?;
+                                }
+                                if a_s[i] == target_a
+                                    && op_arr.value(i)
+                                    && vf_s[i] <= vt
+                                    && vt < vto_s[i]
+                                    && (!has_volatile || !volatile_entities.contains(e_s[i]))
+                                {
+                                    if v_arr.is_null(i) {
+                                        return Err(MesoError::CorruptedData(format!(
+                                            "Null v_ref value at row {}",
+                                            i
+                                        )));
+                                    }
+                                    agg.push_u64(e_s[i], v_s[i]);
+                                }
+                            }
+                        }
+                        ValueType::Timestamp => {
+                            let v_arr: &TimestampMicrosecondArray =
+                                downcast_local_col(&batch, lv, "v_time")?;
+                            let v_s = v_arr.values();
+                            for i in 0..n {
+                                if (i & 0x3FF) == 0 {
+                                    check_deadline(deadline)?;
+                                }
+                                if a_s[i] == target_a
+                                    && op_arr.value(i)
+                                    && vf_s[i] <= vt
+                                    && vt < vto_s[i]
+                                    && (!has_volatile || !volatile_entities.contains(e_s[i]))
+                                {
+                                    if v_arr.is_null(i) {
+                                        return Err(MesoError::CorruptedData(format!(
+                                            "Null v_time value at row {}",
+                                            i
+                                        )));
+                                    }
+                                    agg.push_i64(e_s[i], v_s[i]);
+                                }
+                            }
+                        }
+                        ValueType::Boolean => {
+                            let v_arr: &BooleanArray = downcast_local_col(&batch, lv, "v_bool")?;
+                            for i in 0..n {
+                                if (i & 0x3FF) == 0 {
+                                    check_deadline(deadline)?;
+                                }
+                                if a_s[i] == target_a
+                                    && op_arr.value(i)
+                                    && vf_s[i] <= vt
+                                    && vt < vto_s[i]
+                                    && (!has_volatile || !volatile_entities.contains(e_s[i]))
+                                {
+                                    if v_arr.is_null(i) {
+                                        return Err(MesoError::CorruptedData(format!(
+                                            "Null v_bool value at row {}",
+                                            i
+                                        )));
+                                    }
+                                    agg.push_bool(e_s[i], v_arr.value(i));
+                                }
+                            }
+                        }
+                        other => {
+                            return Err(MesoError::PlanError(format!(
+                                "Unsupported projected value type {:?} in aggregate_as_of_1d",
+                                other
+                            )));
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    // 3. Fold exact resolved active timelines for entities shadowed by volatile_meta / ram_batches.
+    if has_volatile {
+        let mut many_attrs = AHashSet::new();
+        if is_many {
+            many_attrs.insert(target_a);
+        }
+
+        if volatile_entities.len() <= 64 {
+            for eid in volatile_entities.iter() {
+                check_deadline(deadline)?;
+                let filter = ScanFilter {
+                    entity_id: Some(eid),
+                    attr_id: Some(target_a),
+                    valid_at: Some(vt),
+                    ..Default::default()
+                };
+                let rows = scan_temporal_cached(
+                    compacted_meta,
+                    volatile_meta,
+                    ram_batches,
+                    &many_attrs,
+                    &filter,
+                    Some(value_type),
+                )?;
+                for row in rows {
+                    if row.op {
+                        agg.push_value(row.e, &row.v)?;
+                    }
+                }
+            }
+        } else {
+            let min_e = volatile_entities.min().unwrap();
+            let max_e = volatile_entities.max().unwrap();
+            let filter = ScanFilter {
+                entity_range: Some((min_e, max_e)),
+                attr_id: Some(target_a),
+                valid_at: Some(vt),
+                ..Default::default()
+            };
+            let rows = scan_temporal_cached(
+                compacted_meta,
+                volatile_meta,
+                ram_batches,
+                &many_attrs,
+                &filter,
+                Some(value_type),
+            )?;
+            for (idx, row) in rows.into_iter().enumerate() {
+                if (idx & 0x3FF) == 0 {
+                    check_deadline(deadline)?;
+                }
+                if row.op && volatile_entities.contains(row.e) {
+                    agg.push_value(row.e, &row.v)?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}

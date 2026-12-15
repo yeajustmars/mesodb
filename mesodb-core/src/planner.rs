@@ -28,10 +28,10 @@ use crate::{
     db::{OutputFormat, QueryInput, WorldView},
     error::MesoError,
     executor::{
-        AggAccumulator, AggKind, ProjectedOutput, Relation, VarId, VarInterner,
-        anti_join_with_deadline, check_deadline, compare_values_pred, eval_function_clause,
-        hash_join_with_deadline, project_query_rows, rows_to_record_batches, union_relations_dedup,
-        value_as_entity_id, values_join_equal, values_pred_equal, values_to_arrow_column,
+        AggKind, ProjectedOutput, Relation, VarId, VarInterner, anti_join_with_deadline,
+        check_deadline, compare_values_pred, eval_function_clause, hash_join_with_deadline,
+        project_query_rows, rows_to_record_batches, union_relations_dedup, value_as_entity_id,
+        values_join_equal, values_pred_equal, values_to_arrow_column,
     },
     page::{
         CellValue, EavtKey, INLINE_LEN_OVERFLOW, INLINE_SSO_CAP, TAG_BOOL, TAG_BYTES, TAG_DECIMAL,
@@ -39,7 +39,11 @@ use crate::{
         encode_value_sort_key,
     },
     schema::{Attribute, Cardinality, SchemaMap, ValueType},
-    temporal::{self, HistoryColSpec, HistoryStreamRequest, SCAN_BATCH_SIZE, ScanFilter},
+    temporal::{
+        self, AggTarget, FastAggKind, HistoryColSpec, HistoryStreamRequest, SCAN_BATCH_SIZE,
+        ScanFilter, UnboxedUngroupedAgg, fast_agg_supported_for_type,
+        fast_dedup_supported_for_type,
+    },
     types::{
         AttributeId, EntityId, Value, canonicalize_f64, decode_decimal_bytes, encode_decimal_bytes,
     },
@@ -214,6 +218,8 @@ pub struct QueryPlanner<'a> {
     pub inputs: &'a [QueryInput],
 }
 
+type PreparedSinglePatternAgg = (Arc<Attribute>, Vec<String>, UnboxedUngroupedAgg);
+
 impl<'a> QueryPlanner<'a> {
     pub fn new(
         view: &'a WorldView,
@@ -260,10 +266,31 @@ impl<'a> QueryPlanner<'a> {
             && !query_uses_tx_or_op(query, None);
         if use_now_fast {
             let active_schema = self.resolve_active_schema();
-            if let Some(batches) = self.try_aggregate_scan_fast_path(query, &active_schema)? {
+            if let Some(batches) =
+                self.try_aggregate_scan_fast_path(query, &active_schema, deadline)?
+            {
                 return Ok(batches);
             }
             if let Some(batches) = self.try_bitmap_fast_path(query, &active_schema, deadline)? {
+                return Ok(batches);
+            }
+        }
+
+        // Vectorized 1D Point-in-Time Parquet Aggregation (Phase 6B §4.2)
+        // Strictly requires `as_of.is_some() && as_of_tx.is_none() && as_of_tx_time.is_none() && !history`
+        if !self.history
+            && self.as_of.is_some()
+            && self.as_of_tx.is_none()
+            && self.as_of_tx_time.is_none()
+            && query.in_vars.is_none()
+            && self.inputs.is_empty()
+            && self.ruleset.is_none()
+            && !query_uses_tx_or_op(query, None)
+        {
+            let active_schema = self.resolve_active_schema();
+            if let Some(batches) =
+                self.try_as_of_aggregate_fast_path(query, &active_schema, deadline)?
+            {
                 return Ok(batches);
             }
         }
@@ -1015,20 +1042,14 @@ impl<'a> QueryPlanner<'a> {
     // Register-Level Aggregate Scan Fast-Path (Zero Relation Materialization)
     // =========================================================================
 
-    fn try_aggregate_scan_fast_path(
+    fn prepare_single_pattern_unboxed_agg(
         &self,
         query: &Query,
         active_schema: &SchemaMap,
-    ) -> Result<Option<Vec<RecordBatch>>, MesoError> {
+    ) -> Result<Option<PreparedSinglePatternAgg>, MesoError> {
         if query.find.is_empty()
             || query.where_clauses.len() != 1
-            || query.find_shape != FindReturnShape::Relation
-            || query.return_keys.is_some()
-            || !query.with_vars.is_empty()
             || !query.order_by.is_empty()
-            || query.limit.is_some()
-            || query.offset.is_some()
-            || query.timeout_ms.is_some()
             || !query
                 .find
                 .iter()
@@ -1037,11 +1058,37 @@ impl<'a> QueryPlanner<'a> {
             return Ok(None);
         }
 
+        if matches!(
+            query.find_shape,
+            FindReturnShape::Scalar | FindReturnShape::Collection
+        ) && query.find.len() != 1
+        {
+            return Err(MesoError::InvalidQuery(format!(
+                "{:?} :find shape requires exactly 1 projection element, got {}",
+                query.find_shape,
+                query.find.len()
+            )));
+        }
+        if let Some(ref rk) = query.return_keys {
+            if query.find_shape != FindReturnShape::Relation {
+                return Err(MesoError::InvalidQuery(
+                    ":keys/:strs/:syms can only be used with relation :find shape".into(),
+                ));
+            }
+            if rk.names().len() != query.find.len() {
+                return Err(MesoError::InvalidQuery(format!(
+                    "Return keys count ({}) does not match :find count ({})",
+                    rk.names().len(),
+                    query.find.len()
+                )));
+            }
+        }
+
         let WhereClause::DataPattern {
             src: None,
             e: Term::Variable(e_var),
             a: Term::Keyword(a_kw),
-            v: Term::Variable(v_var),
+            v: v_term,
             tx: None,
             op: None,
         } = &query.where_clauses[0]
@@ -1049,62 +1096,131 @@ impl<'a> QueryPlanner<'a> {
             return Ok(None);
         };
 
-        if e_var == v_var {
-            return Ok(None);
-        }
+        let v_var: Option<&str> = match v_term {
+            Term::Variable(v) => {
+                if v == e_var {
+                    return Ok(None);
+                }
+                Some(v.as_str())
+            }
+            Term::Blank => None,
+            _ => return Ok(None),
+        };
 
         let a_id = active_schema
             .get_id(a_kw)
             .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", a_kw)))?;
-        let is_card_one = active_schema
+        let attr = active_schema
             .get_by_id(a_id)
-            .is_some_and(|attr| attr.cardinality == Cardinality::One);
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute id: {}", a_id)))?;
 
-        #[derive(Clone, Copy)]
-        enum SourceSlot {
-            Entity,
-            Value,
-        }
-
-        let mut specs: Vec<(String, AggKind, SourceSlot)> = Vec::with_capacity(query.find.len());
-        let mut needs_val = false;
-        let mut safe_without_dedup = true;
-        for fs in &query.find {
-            if let FindSpec::Aggregate {
-                func,
-                arg: var,
-                param: None,
-            } = fs
-            {
-                let kind = AggKind::parse(func, None)?;
-                let slot = if var == e_var {
-                    SourceSlot::Entity
-                } else if var == v_var {
-                    needs_val = true;
-                    SourceSlot::Value
-                } else {
-                    return Err(MesoError::PlanError(format!(
-                        "Unbound aggregate variable: {}",
-                        var
-                    )));
-                };
-                // Only bypass pre-aggregation set dedup for duplicate-insensitive aggregates
-                // or Cardinality::One entity-slot aggregates where `e` is already unique.
-                let dup_insensitive = matches!(
-                    kind,
-                    AggKind::Min | AggKind::Max | AggKind::CountDistinct | AggKind::Distinct
-                );
-                if !dup_insensitive && !(matches!(slot, SourceSlot::Entity) && is_card_one) {
-                    safe_without_dedup = false;
-                }
-                specs.push((format!("{}_{}", func, var.replace('?', "")), kind, slot));
+        // Validate `:with` variables upfront.
+        let mut with_has_e = false;
+        let mut with_has_v = false;
+        for wv in &query.with_vars {
+            if wv.as_str() == e_var.as_str() {
+                with_has_e = true;
+            } else if v_var == Some(wv.as_str()) {
+                with_has_v = true;
+            } else {
+                return Err(MesoError::PlanError(format!(
+                    "Unbound variable in :with: {}",
+                    wv
+                )));
             }
         }
 
-        if !safe_without_dedup {
+        let mut specs = Vec::with_capacity(query.find.len());
+        let mut col_names = Vec::with_capacity(query.find.len());
+        for fs in &query.find {
+            let FindSpec::Aggregate {
+                func,
+                arg,
+                param: None,
+            } = fs
+            else {
+                unreachable!();
+            };
+            let agg_kind = AggKind::parse(func, None)?;
+            let target = if arg.as_str() == e_var.as_str() {
+                AggTarget::Entity
+            } else if v_var == Some(arg.as_str()) {
+                AggTarget::Value
+            } else {
+                return Err(MesoError::PlanError(format!(
+                    "Unbound aggregate variable: {}",
+                    arg
+                )));
+            };
+            let Some(fast_kind) = FastAggKind::from_agg_kind(agg_kind) else {
+                return Ok(None);
+            };
+            if !fast_agg_supported_for_type(fast_kind, target, &attr.value_type) {
+                return Ok(None);
+            }
+            specs.push((target, fast_kind));
+            col_names.push(format!("{}_{}", func, arg.replace('?', "")));
+        }
+
+        let is_card_one = attr.cardinality == Cardinality::One;
+        let entity_in_key = with_has_e || specs.iter().any(|&(t, _)| t == AggTarget::Entity);
+        let all_dup_insensitive = specs.iter().all(|&(_, k)| k.is_dup_insensitive());
+        let needs_val_dedup = !all_dup_insensitive && !entity_in_key && !attr.is_unique();
+        if needs_val_dedup && !fast_dedup_supported_for_type(&attr.value_type) {
             return Ok(None);
         }
 
+        let agg = UnboxedUngroupedAgg::new(
+            specs,
+            &attr.value_type,
+            is_card_one,
+            attr.is_unique(),
+            with_has_e,
+            with_has_v,
+        )?;
+        Ok(Some((attr, col_names, agg)))
+    }
+
+    fn finalize_unboxed_agg_output(
+        &self,
+        query: &Query,
+        col_names: &[String],
+        agg: &UnboxedUngroupedAgg,
+    ) -> Result<Vec<RecordBatch>, MesoError> {
+        if query.offset.unwrap_or(0) > 0 || query.limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let Some(final_vals) = agg.finalize_values() else {
+            return Ok(Vec::new());
+        };
+        let mut fields = Vec::with_capacity(col_names.len());
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(col_names.len());
+        for (col_name, val) in col_names.iter().zip(final_vals) {
+            let (field, arr) = values_to_arrow_column(col_name, &[val])?;
+            fields.push(field);
+            arrays.push(arr);
+        }
+        self.finalize_output_batch(query, arrays, fields)
+    }
+
+    fn try_aggregate_scan_fast_path(
+        &self,
+        query: &Query,
+        active_schema: &SchemaMap,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<RecordBatch>>, MesoError> {
+        let Some((attr, col_names, mut agg)) =
+            self.prepare_single_pattern_unboxed_agg(query, active_schema)?
+        else {
+            return Ok(None);
+        };
+
+        if query.offset.unwrap_or(0) > 0 || query.limit == Some(0) {
+            return Ok(Some(Vec::new()));
+        }
+
+        let a_id = attr.id;
+        let is_card_one = attr.cardinality == Cardinality::One;
         let has_ram_for_attr = self
             .view
             .ram_overlay
@@ -1113,67 +1229,125 @@ impl<'a> QueryPlanner<'a> {
             .next()
             .is_some();
 
-        let mut accs: Vec<AggAccumulator> = specs
-            .iter()
-            .map(|(_, k, _)| AggAccumulator::new(*k))
-            .collect();
-        let row_count: usize;
+        let mut iter_count = 0usize;
 
-        if !has_ram_for_attr && !needs_val {
-            // Zero-allocation streaming visitor scan on AEVT
-            let mut count = 0usize;
-            if specs.len() == 1 && specs[0].1 == AggKind::Count {
-                self.view.aevt_index.for_each_attr(a_id, |_, _| {
-                    count += 1;
-                    Ok(true)
-                })?;
-                accs[0] = AggAccumulator::Count(count as i64);
-            } else {
-                self.view.aevt_index.for_each_attr(a_id, |e_id, _| {
-                    count += 1;
-                    let e_val = Value::Ref(e_id);
-                    for acc in &mut accs {
-                        acc.update(&e_val);
-                    }
-                    Ok(true)
-                })?;
-            }
-            row_count = count;
-        } else {
-            let pairs = now_scan_aevt_range(self.view, active_schema, a_id, 0, u64::MAX)?;
-            row_count = pairs.len();
-            for (e_id, val) in pairs {
-                let e_val = Value::Ref(e_id);
-                for (acc, &(_, _, slot)) in accs.iter_mut().zip(specs.iter()) {
-                    match slot {
-                        SourceSlot::Entity => acc.update(&e_val),
-                        SourceSlot::Value => acc.update(&val),
+        if is_card_one && has_ram_for_attr {
+            // Single-pass two-cursor streaming merge across `aevt_index` (disk) and
+            // `ram_overlay.aevt` (RAM): zero intermediate `BTreeMap` or `Vec` allocations.
+            let mut ram_iter = self
+                .view
+                .ram_overlay
+                .aevt
+                .range((a_id, 0, 0)..=(a_id, u64::MAX, u128::MAX))
+                .peekable();
+
+            self.view.aevt_index.for_each_attr(a_id, |disk_e, cell| {
+                if (iter_count & 0x3FF) == 0 {
+                    check_deadline(deadline)?;
+                }
+                iter_count = iter_count.wrapping_add(1);
+
+                while let Some(&(&(_, ram_e, _), opt_v)) = ram_iter.peek() {
+                    if ram_e < disk_e {
+                        ram_iter.next();
+                        if let Some(val) = opt_v {
+                            agg.push_value(ram_e, val)?;
+                        }
+                    } else {
+                        break;
                     }
                 }
+
+                if let Some(&(&(_, ram_e, _), opt_v)) = ram_iter.peek()
+                    && ram_e == disk_e
+                {
+                    ram_iter.next();
+                    if let Some(val) = opt_v {
+                        agg.push_value(ram_e, val)?;
+                    }
+                    return Ok(true);
+                }
+
+                push_disk_cell_unboxed(&mut agg, disk_e, cell, &attr.value_type)?;
+                Ok(true)
+            })?;
+
+            for (&(_, ram_e, _), opt_v) in ram_iter {
+                if (iter_count & 0x3FF) == 0 {
+                    check_deadline(deadline)?;
+                }
+                iter_count = iter_count.wrapping_add(1);
+                if let Some(val) = opt_v {
+                    agg.push_value(ram_e, val)?;
+                }
+            }
+        } else if !has_ram_for_attr {
+            // Zero-allocation streaming visitor scan directly over `aevt_index` leaves.
+            self.view.aevt_index.for_each_attr(a_id, |disk_e, cell| {
+                if (iter_count & 0x3FF) == 0 {
+                    check_deadline(deadline)?;
+                }
+                iter_count = iter_count.wrapping_add(1);
+                push_disk_cell_unboxed(&mut agg, disk_e, cell, &attr.value_type)?;
+                Ok(true)
+            })?;
+        } else {
+            // Cardinality::Many with active RAM overlay mutations
+            let pairs = now_scan_aevt_range(self.view, active_schema, a_id, 0, u64::MAX)?;
+            for (e_id, val) in pairs {
+                if (iter_count & 0x3FF) == 0 {
+                    check_deadline(deadline)?;
+                }
+                iter_count = iter_count.wrapping_add(1);
+                agg.push_value(e_id, &val)?;
             }
         }
 
-        if row_count == 0 {
-            let all_counts = specs
-                .iter()
-                .all(|(_, k, _)| matches!(k, AggKind::Count | AggKind::CountDistinct));
-            if !all_counts {
-                return Ok(Some(Vec::new()));
-            }
+        let batches = self.finalize_unboxed_agg_output(query, &col_names, &agg)?;
+        Ok(Some(batches))
+    }
+
+    fn try_as_of_aggregate_fast_path(
+        &self,
+        query: &Query,
+        active_schema: &SchemaMap,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<RecordBatch>>, MesoError> {
+        // CRITICAL (Phase 6B §4.2): Never use stateless `[valid_from, valid_to)` when
+        // 2D transaction cutoffs (`as_of_tx` / `as_of_tx_time`) are active or in history mode.
+        if self.history || self.as_of_tx.is_some() || self.as_of_tx_time.is_some() {
+            return Ok(None);
+        }
+        let Some(vt) = self.as_of else {
+            return Ok(None);
+        };
+        if vt == i64::MAX || self.view.compacted_meta.len() > 1 {
+            return Ok(None);
         }
 
-        let mut fields = Vec::with_capacity(specs.len());
-        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(specs.len());
-        for ((col_name, _, _), acc) in specs.iter().zip(accs.iter()) {
-            let Some(final_val) = acc.finalize() else {
-                return Ok(Some(Vec::new()));
-            };
-            let (field, arr) = values_to_arrow_column(col_name, &[final_val])?;
-            fields.push(field);
-            arrays.push(arr);
+        let Some((attr, col_names, mut agg)) =
+            self.prepare_single_pattern_unboxed_agg(query, active_schema)?
+        else {
+            return Ok(None);
+        };
+
+        if query.offset.unwrap_or(0) > 0 || query.limit == Some(0) {
+            return Ok(Some(Vec::new()));
         }
 
-        let batches = self.finalize_output_batch(query, arrays, fields)?;
+        temporal::aggregate_as_of_1d(
+            &self.view.compacted_meta,
+            &self.view.volatile_meta,
+            &self.view.ram_batches,
+            attr.id,
+            &attr.value_type,
+            attr.cardinality == Cardinality::Many,
+            vt,
+            &mut agg,
+            deadline,
+        )?;
+
+        let batches = self.finalize_unboxed_agg_output(query, &col_names, &agg)?;
         Ok(Some(batches))
     }
 
@@ -6670,5 +6844,48 @@ impl TypedColBuilder {
             TypedColBuilder::Decimal(mut b) => Arc::new(b.finish()),
             TypedColBuilder::Bytes(mut b) => Arc::new(b.finish()),
         }
+    }
+}
+
+#[inline]
+fn push_disk_cell_unboxed(
+    agg: &mut UnboxedUngroupedAgg,
+    e: EntityId,
+    cell: &CellValue,
+    vt: &ValueType,
+) -> Result<(), MesoError> {
+    if !agg.needs_value() {
+        agg.push_entity_only(e);
+        return Ok(());
+    }
+    match (vt, cell.type_tag) {
+        (ValueType::Boolean, TAG_BOOL) if cell.inline_len == 1 => {
+            agg.push_bool(e, cell.payload[0] != 0);
+            Ok(())
+        }
+        (ValueType::Int64, TAG_INT64) if cell.inline_len == 8 => {
+            let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
+            agg.push_i64(e, i64::from_le_bytes(bytes));
+            Ok(())
+        }
+        (ValueType::Float64, TAG_FLOAT64) if cell.inline_len == 8 => {
+            let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
+            agg.push_f64(e, canonicalize_f64(f64::from_le_bytes(bytes)));
+            Ok(())
+        }
+        (ValueType::Ref, TAG_REF) if cell.inline_len == 8 => {
+            let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
+            agg.push_u64(e, u64::from_le_bytes(bytes));
+            Ok(())
+        }
+        (ValueType::Timestamp, TAG_TIMESTAMP) if cell.inline_len == 8 => {
+            let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
+            agg.push_i64(e, i64::from_le_bytes(bytes));
+            Ok(())
+        }
+        _ => Err(MesoError::CorruptedData(format!(
+            "Unexpected CellValue (tag={}, len={}) for {:?}",
+            cell.type_tag, cell.inline_len, vt
+        ))),
     }
 }
