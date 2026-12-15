@@ -39,7 +39,7 @@ use crate::{
         encode_value_sort_key,
     },
     schema::{Attribute, Cardinality, SchemaMap, ValueType},
-    temporal::{self, ScanFilter},
+    temporal::{self, HistoryColSpec, HistoryStreamRequest, SCAN_BATCH_SIZE, ScanFilter},
     types::{
         AttributeId, EntityId, Value, canonicalize_f64, decode_decimal_bytes, encode_decimal_bytes,
     },
@@ -264,6 +264,20 @@ impl<'a> QueryPlanner<'a> {
                 return Ok(batches);
             }
             if let Some(batches) = self.try_bitmap_fast_path(query, &active_schema, deadline)? {
+                return Ok(batches);
+            }
+        }
+
+        // Direct Columnar History Audit Streamer (Phase 6B §3)
+        if self.history
+            && query.in_vars.is_none()
+            && self.inputs.is_empty()
+            && self.ruleset.is_none()
+        {
+            let active_schema = self.resolve_active_schema();
+            if let Some(batches) =
+                self.try_history_stream_fast_path(query, &active_schema, deadline)?
+            {
                 return Ok(batches);
             }
         }
@@ -1161,6 +1175,329 @@ impl<'a> QueryPlanner<'a> {
 
         let batches = self.finalize_output_batch(query, arrays, fields)?;
         Ok(Some(batches))
+    }
+
+    // =========================================================================
+    // Direct Columnar History Audit Streamer Fast-Path (Phase 6B §3)
+    // =========================================================================
+
+    fn try_history_stream_fast_path(
+        &self,
+        query: &Query,
+        active_schema: &SchemaMap,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<RecordBatch>>, MesoError> {
+        if query.find.is_empty() || query.where_clauses.len() != 1 || !query.order_by.is_empty() {
+            return Ok(None);
+        }
+
+        // Validate `:find` shape and `:return-keys` arity upfront before opening any readers.
+        if matches!(
+            query.find_shape,
+            FindReturnShape::Scalar | FindReturnShape::Collection
+        ) && query.find.len() != 1
+        {
+            return Err(MesoError::InvalidQuery(format!(
+                "{:?} :find shape requires exactly 1 projection element, got {}",
+                query.find_shape,
+                query.find.len()
+            )));
+        }
+        if let Some(ref rk) = query.return_keys {
+            if query.find_shape != FindReturnShape::Relation {
+                return Err(MesoError::InvalidQuery(
+                    ":keys/:strs/:syms can only be used with relation :find shape".into(),
+                ));
+            }
+            if rk.names().len() != query.find.len() {
+                return Err(MesoError::InvalidQuery(format!(
+                    "Return keys count ({}) does not match :find count ({})",
+                    rk.names().len(),
+                    query.find.len()
+                )));
+            }
+        }
+
+        let WhereClause::DataPattern {
+            src: None,
+            e: e_term,
+            a: Term::Keyword(a_kw),
+            v: v_term,
+            tx: tx_term,
+            op: op_term,
+        } = &query.where_clauses[0]
+        else {
+            return Ok(None);
+        };
+
+        let a_id = active_schema
+            .get_id(a_kw)
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", a_kw)))?;
+        let attr = active_schema
+            .get_by_id(a_id)
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute id: {}", a_id)))?;
+
+        let mut impossible_predicate = false;
+
+        let (e_const, e_var): (Option<EntityId>, Option<&str>) = match e_term {
+            Term::Integer(id) => {
+                if *id < 0 {
+                    impossible_predicate = true;
+                    (None, None)
+                } else {
+                    (Some(*id as u64), None)
+                }
+            }
+            Term::Variable(v) => (None, Some(v.as_str())),
+            Term::Blank => (None, None),
+            _ => return Ok(None),
+        };
+
+        let (v_lit, v_var): (Option<Value>, Option<&str>) = match v_term {
+            Term::Variable(v) => (None, Some(v.as_str())),
+            Term::Blank => (None, None),
+            lit if is_literal_term(lit) => {
+                if let Some(coerced) = coerce_literal_for_attr(lit, &attr.value_type) {
+                    (Some(coerced), None)
+                } else {
+                    impossible_predicate = true;
+                    (None, None)
+                }
+            }
+            _ => return Ok(None),
+        };
+
+        let (tx_const, tx_var): (Option<u64>, Option<&str>) = match tx_term {
+            None | Some(Term::Blank) => (None, None),
+            Some(Term::Variable(v)) => (None, Some(v.as_str())),
+            Some(Term::Integer(id)) => {
+                if *id < 0 {
+                    impossible_predicate = true;
+                    (None, None)
+                } else {
+                    (Some(*id as u64), None)
+                }
+            }
+            _ => return Ok(None),
+        };
+
+        let (op_const, op_var): (Option<bool>, Option<&str>) = match op_term {
+            None | Some(Term::Blank) => (None, None),
+            Some(Term::Variable(v)) => (None, Some(v.as_str())),
+            Some(Term::Boolean(b)) => (Some(*b), None),
+            _ => return Ok(None),
+        };
+
+        // Bail out to general path if any variable is repeated across pattern slots.
+        let slot_vars = [e_var, v_var, tx_var, op_var];
+        for i in 0..slot_vars.len() {
+            if let Some(vi) = slot_vars[i] {
+                for vj in slot_vars.iter().skip(i + 1).flatten() {
+                    if vi == *vj {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        let is_pattern_var = |name: &str| {
+            e_var == Some(name)
+                || v_var == Some(name)
+                || tx_var == Some(name)
+                || op_var == Some(name)
+        };
+
+        // Validate `:with` variables upfront.
+        for wv in &query.with_vars {
+            if !is_pattern_var(wv.as_str()) {
+                return Err(MesoError::PlanError(format!(
+                    "Unbound variable in :with: {}",
+                    wv
+                )));
+            }
+        }
+
+        let offset = query.offset.unwrap_or(0);
+        let eff_limit = match (query.limit, query.find_shape) {
+            (Some(l), FindReturnShape::Scalar | FindReturnShape::Tuple) => l.min(1),
+            (Some(l), _) => l,
+            (None, FindReturnShape::Scalar | FindReturnShape::Tuple) => 1,
+            (None, _) => usize::MAX,
+        };
+
+        let req = HistoryStreamRequest {
+            entity_id: e_const,
+            attr_id: attr.id,
+            value_type: &attr.value_type,
+            is_many: attr.cardinality == Cardinality::Many,
+            v_lit: v_lit.as_ref(),
+            tx_const,
+            op_const,
+            as_of_tx: self.as_of_tx,
+            as_of_tx_time: self.as_of_tx_time,
+            offset,
+            limit: eff_limit,
+            deadline,
+            batch_size: SCAN_BATCH_SIZE,
+        };
+
+        // --- Sub-Case A: Single Ungrouped `count`/`count-distinct` on `?e` or `?tx` ---
+        if query.find.len() == 1
+            && query.with_vars.is_empty()
+            && let FindSpec::Aggregate {
+                func,
+                arg,
+                param: None,
+            } = &query.find[0]
+        {
+            let kind = AggKind::parse(func, None)?;
+            if !is_pattern_var(arg.as_str()) {
+                return Err(MesoError::PlanError(format!(
+                    "Unbound aggregate variable: {}",
+                    arg
+                )));
+            }
+            if !matches!(kind, AggKind::Count | AggKind::CountDistinct) {
+                return Ok(None);
+            }
+            let count_tx = if e_var == Some(arg.as_str()) {
+                false
+            } else if tx_var == Some(arg.as_str()) {
+                true
+            } else {
+                return Ok(None);
+            };
+
+            let default_fields = vec![Field::new(
+                format!("{}_{}", func, arg.replace('?', "")),
+                DataType::Int64,
+                true,
+            )];
+
+            if offset > 0 || query.limit == Some(0) {
+                let empty_col: ArrayRef = Arc::new(Int64Array::from(Vec::<i64>::new()));
+                return Ok(Some(self.finalize_output_batch(
+                    query,
+                    vec![empty_col],
+                    default_fields,
+                )?));
+            }
+
+            let count = if impossible_predicate {
+                0
+            } else {
+                temporal::count_history_distinct_u64(
+                    &self.view.compacted_meta,
+                    &self.view.volatile_meta,
+                    &self.view.ram_batches,
+                    &req,
+                    count_tx,
+                )?
+            };
+
+            let col: ArrayRef = Arc::new(Int64Array::from(vec![count as i64]));
+            return Ok(Some(self.finalize_output_batch(
+                query,
+                vec![col],
+                default_fields,
+            )?));
+        }
+
+        // --- Sub-Case B: Direct Columnar History Projection Streamer ---
+        if !query
+            .find
+            .iter()
+            .all(|fs| matches!(fs, FindSpec::Variable(_)))
+        {
+            return Ok(None);
+        }
+
+        let mut proj_cols = Vec::with_capacity(query.find.len());
+        let mut default_fields = Vec::with_capacity(query.find.len());
+        let mut find_has_e = false;
+        let mut find_has_v = false;
+        let mut find_has_tx = false;
+        let mut find_has_op = false;
+
+        for fs in &query.find {
+            let FindSpec::Variable(vname) = fs else {
+                unreachable!();
+            };
+            let s = vname.as_str();
+            if e_var == Some(s) {
+                find_has_e = true;
+                proj_cols.push(HistoryColSpec::Entity);
+                default_fields.push(Field::new(vname.replace('?', ""), DataType::UInt64, true));
+            } else if v_var == Some(s) {
+                find_has_v = true;
+                proj_cols.push(HistoryColSpec::Value);
+                default_fields.push(Field::new(
+                    vname.replace('?', ""),
+                    value_type_to_arrow_datatype(&attr.value_type),
+                    true,
+                ));
+            } else if tx_var == Some(s) {
+                find_has_tx = true;
+                proj_cols.push(HistoryColSpec::Tx);
+                default_fields.push(Field::new(vname.replace('?', ""), DataType::UInt64, true));
+            } else if op_var == Some(s) {
+                find_has_op = true;
+                proj_cols.push(HistoryColSpec::Op);
+                default_fields.push(Field::new(vname.replace('?', ""), DataType::Boolean, true));
+            } else {
+                return Err(MesoError::PlanError(format!(
+                    "Unbound variable in find: {}",
+                    vname
+                )));
+            }
+        }
+
+        let with_has = |var_opt: Option<&str>| {
+            var_opt.is_some_and(|v| query.with_vars.iter().any(|w| w.as_str() == v))
+        };
+        let e_covered = e_const.is_some() || find_has_e || with_has(e_var);
+        let tx_covered = tx_const.is_some() || find_has_tx || with_has(tx_var);
+        let op_covered = op_const.is_some() || find_has_op || with_has(op_var);
+
+        if !(e_covered && tx_covered && op_covered) {
+            return Ok(None);
+        }
+
+        let need_v_for_dedup = v_lit.is_none() && (find_has_v || with_has(v_var));
+
+        let columns = if impossible_predicate || eff_limit == 0 {
+            let empty_req = HistoryStreamRequest { limit: 0, ..req };
+            temporal::stream_history_columns(
+                &self.view.compacted_meta,
+                &self.view.volatile_meta,
+                &self.view.ram_batches,
+                &empty_req,
+                &proj_cols,
+                need_v_for_dedup,
+            )?
+        } else {
+            if !temporal::history_sources_tx_disjoint(
+                &self.view.compacted_meta,
+                &self.view.volatile_meta,
+                &self.view.ram_batches,
+            ) {
+                return Ok(None);
+            }
+            temporal::stream_history_columns(
+                &self.view.compacted_meta,
+                &self.view.volatile_meta,
+                &self.view.ram_batches,
+                &req,
+                &proj_cols,
+                need_v_for_dedup,
+            )?
+        };
+
+        Ok(Some(self.finalize_output_batch(
+            query,
+            columns,
+            default_fields,
+        )?))
     }
 
     // =========================================================================

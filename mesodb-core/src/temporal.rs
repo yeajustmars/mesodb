@@ -3,8 +3,10 @@
 use ahash::{AHashMap, AHashSet};
 use arrow::{
     array::{
-        Array, BinaryArray, BooleanArray, FixedSizeBinaryArray, Float64Array, Int64Array,
-        StringArray, TimestampMicrosecondArray, UInt32Array, UInt64Array,
+        Array, ArrayRef, BinaryArray, BinaryBuilder, BooleanArray, BooleanBuilder,
+        FixedSizeBinaryArray, FixedSizeBinaryBuilder, Float64Array, Float64Builder, Int64Array,
+        Int64Builder, StringArray, StringBuilder, TimestampMicrosecondArray,
+        TimestampMicrosecondBuilder, UInt32Array, UInt64Array, UInt64Builder,
     },
     record_batch::RecordBatch,
 };
@@ -21,10 +23,12 @@ use parquet::{
         statistics::Statistics,
     },
 };
-use std::{fs::File, path::PathBuf, sync::Arc};
+use roaring::RoaringTreemap;
+use std::{fs::File, path::PathBuf, sync::Arc, time::Instant};
 
 use crate::{
     error::MesoError,
+    executor::check_deadline,
     memtable::{
         COL_A, COL_E, COL_OP, COL_T, COL_TX_TIME, COL_V_BOOL, COL_V_BYTES, COL_V_DEC, COL_V_FLOAT,
         COL_V_INT, COL_V_KW, COL_V_REF, COL_V_STR, COL_V_TIME, COL_V_UUID, COL_VALID_FROM,
@@ -37,7 +41,7 @@ use crate::{
     },
     types::{
         AttributeId, EntityId, Result, TimestampMicros, TxId, Value, canonicalize_f64,
-        decode_decimal_bytes,
+        decode_decimal_bytes, encode_decimal_bytes,
     },
 };
 
@@ -372,6 +376,15 @@ pub(crate) fn open_cached_reader(
     rg_filter: &ScanFilter,
     needed_cols: Option<&[usize]>,
 ) -> Result<Option<ParquetRecordBatchReader>> {
+    open_cached_reader_with_batch_size(cached, rg_filter, needed_cols, SCAN_BATCH_SIZE)
+}
+
+pub(crate) fn open_cached_reader_with_batch_size(
+    cached: &CachedParquetFile,
+    rg_filter: &ScanFilter,
+    needed_cols: Option<&[usize]>,
+    batch_size: usize,
+) -> Result<Option<ParquetRecordBatchReader>> {
     if !cached.may_match(rg_filter) {
         return Ok(None);
     }
@@ -396,7 +409,7 @@ pub(crate) fn open_cached_reader(
 
     let reader = builder
         .with_row_groups(row_groups)
-        .with_batch_size(SCAN_BATCH_SIZE)
+        .with_batch_size(batch_size.max(1))
         .build()?;
     Ok(Some(reader))
 }
@@ -595,7 +608,7 @@ impl<'a> ProjectedValueCol<'a> {
                     )));
                 }
                 let (mantissa, scale) = decode_decimal_bytes(arr.value(idx))?;
-                Ok(Value::Decimal { mantissa, scale })
+                Ok(Value::decimal(mantissa, scale))
             }
             Self::Bytes(arr) => {
                 if arr.is_null(idx) {
@@ -606,6 +619,104 @@ impl<'a> ProjectedValueCol<'a> {
                 }
                 Ok(Value::Bytes(arr.value(idx).to_vec()))
             }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matches_value(&self, idx: usize, expected: &Value) -> Result<bool> {
+        match (self, expected) {
+            (Self::Bool(arr), Value::Boolean(b)) => {
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_bool value at row {}",
+                        idx
+                    )));
+                }
+                Ok(arr.value(idx) == *b)
+            }
+            (Self::Int64(arr), Value::Int64(i)) => {
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_int value at row {}",
+                        idx
+                    )));
+                }
+                Ok(arr.value(idx) == *i)
+            }
+            (Self::Float64(arr), Value::Float64(f)) => {
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_float value at row {}",
+                        idx
+                    )));
+                }
+                Ok(canonicalize_f64(arr.value(idx)).to_bits() == canonicalize_f64(*f).to_bits())
+            }
+            (Self::String(arr), Value::String(s)) => {
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_str value at row {}",
+                        idx
+                    )));
+                }
+                Ok(arr.value(idx) == s.as_str())
+            }
+            (Self::Ref(arr), Value::Ref(r)) => {
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_ref value at row {}",
+                        idx
+                    )));
+                }
+                Ok(arr.value(idx) == *r)
+            }
+            (Self::Timestamp(arr), Value::Timestamp(t)) => {
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_time value at row {}",
+                        idx
+                    )));
+                }
+                Ok(arr.value(idx) == *t)
+            }
+            (Self::Uuid(arr), Value::Uuid(u)) => {
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_uuid value at row {}",
+                        idx
+                    )));
+                }
+                Ok(arr.value(idx) == u.as_slice())
+            }
+            (Self::Keyword(arr), Value::Keyword(k)) => {
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_kw value at row {}",
+                        idx
+                    )));
+                }
+                Ok(arr.value(idx) == k.as_str())
+            }
+            (Self::Decimal(arr), Value::Decimal { .. }) => {
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_dec value at row {}",
+                        idx
+                    )));
+                }
+                let (m, s) = decode_decimal_bytes(arr.value(idx))?;
+                Ok(Value::decimal(m, s) == *expected)
+            }
+            (Self::Bytes(arr), Value::Bytes(b)) => {
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_bytes value at row {}",
+                        idx
+                    )));
+                }
+                Ok(arr.value(idx) == b.as_slice())
+            }
+            _ => Ok(false),
         }
     }
 }
@@ -1389,4 +1500,1597 @@ pub(crate) fn within_tx_cutoffs(t: TxId, tx_time: TimestampMicros, filter: &Scan
         return false;
     }
     true
+}
+
+// =============================================================================
+// Direct Columnar History Audit Streamer (Phase 6B §3)
+// =============================================================================
+
+const DENSE_BITSET_LIMIT: u64 = 4_194_304; // 4M bits = 512 KiB max (125 KiB at 1M rows)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryColSpec {
+    Entity,
+    Value,
+    Tx,
+    Op,
+}
+
+pub(crate) struct HistoryStreamRequest<'a> {
+    pub entity_id: Option<EntityId>,
+    pub attr_id: AttributeId,
+    pub value_type: &'a ValueType,
+    pub is_many: bool,
+    pub v_lit: Option<&'a Value>,
+    pub tx_const: Option<TxId>,
+    pub op_const: Option<bool>,
+    pub as_of_tx: Option<TxId>,
+    pub as_of_tx_time: Option<TimestampMicros>,
+    pub offset: usize,
+    pub limit: usize,
+    pub deadline: Option<Instant>,
+    pub batch_size: usize,
+}
+
+fn rg_e_monotonic(cached: &CachedParquetFile) -> bool {
+    let mut prev_max_e: Option<EntityId> = None;
+    for rg in cached.reader_meta.metadata().row_groups() {
+        if rg.num_rows() <= 0 {
+            continue;
+        }
+        let Some(col_e) = rg.columns().get(COL_E) else {
+            return false;
+        };
+        let Some(Statistics::Int64(stats)) = col_e.statistics() else {
+            return false;
+        };
+        let (Some(&min_i), Some(&max_i)) = (stats.min_opt(), stats.max_opt()) else {
+            return false;
+        };
+        let min_e = min_i as u64;
+        let max_e = max_i as u64;
+        if min_e > max_e {
+            return false;
+        }
+        if let Some(prev_max) = prev_max_e
+            && min_e < prev_max
+        {
+            return false;
+        }
+        prev_max_e = Some(max_e);
+    }
+    true
+}
+
+/// Verifies that transaction-ID ranges across all non-empty sources (compacted file+sidecar
+/// pairs, volatile files, and RAM batches) are pairwise disjoint and that Parquet row groups
+/// are entity-monotonic (`max_e[k] <= min_e[k+1]`).
+pub(crate) fn history_sources_tx_disjoint(
+    compacted_meta: &[CachedParquetFile],
+    volatile_meta: &[CachedParquetFile],
+    ram_batches: &[(u64, RecordBatch)],
+) -> bool {
+    let mut ranges: Vec<(TxId, TxId)> =
+        Vec::with_capacity(compacted_meta.len() + volatile_meta.len() + ram_batches.len());
+
+    for cached in compacted_meta {
+        if !rg_e_monotonic(cached) {
+            return false;
+        }
+        if let Some(ref sc) = cached.sidecar
+            && !rg_e_monotonic(sc)
+        {
+            return false;
+        }
+
+        let main_non_empty = cached.total_rows > 0;
+        let sc_non_empty = cached.sidecar.as_ref().is_some_and(|sc| sc.total_rows > 0);
+        if !main_non_empty && !sc_non_empty {
+            continue;
+        }
+
+        let mut lo = u64::MAX;
+        let mut hi = 0u64;
+        if main_non_empty {
+            let (Some(mn), Some(mx)) = (cached.min_t, cached.max_t) else {
+                return false;
+            };
+            lo = lo.min(mn);
+            hi = hi.max(mx);
+        }
+        if let Some(ref sc) = cached.sidecar
+            && sc.total_rows > 0
+        {
+            let (Some(mn), Some(mx)) = (sc.min_t, sc.max_t) else {
+                return false;
+            };
+            lo = lo.min(mn);
+            hi = hi.max(mx);
+        }
+        ranges.push((lo, hi));
+    }
+
+    for cached in volatile_meta {
+        if cached.total_rows == 0 {
+            continue;
+        }
+        if !rg_e_monotonic(cached) {
+            return false;
+        }
+        let (Some(mn), Some(mx)) = (cached.min_t, cached.max_t) else {
+            return false;
+        };
+        ranges.push((mn, mx));
+    }
+
+    for (_batch_id, batch) in ram_batches {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let Some(t_arr) = batch
+            .columns()
+            .get(COL_T)
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+        else {
+            return false;
+        };
+        if t_arr.null_count() != 0 {
+            return false;
+        }
+        let t_s = t_arr.values();
+        let mut lo = u64::MAX;
+        let mut hi = 0u64;
+        for &t in t_s {
+            lo = lo.min(t);
+            hi = hi.max(t);
+        }
+        ranges.push((lo, hi));
+    }
+
+    if ranges.len() <= 1 {
+        return true;
+    }
+    ranges.sort_unstable_by_key(|&(lo, _)| lo);
+    ranges.windows(2).all(|w| w[0].1 < w[1].0)
+}
+
+/// Zero-allocation per-entity deduplicator for `(e ASC)` sorted Parquet streams.
+/// Never allocates or decodes `Value` when an entity has a single event; handles multi-event
+/// entities (e.g., `RetractRange` or same-tx multi-interval writes) with exact set semantics.
+struct SortedEntityDedup {
+    need_v: bool,
+    last_e: Option<EntityId>,
+    last_t: TxId,
+    last_op: bool,
+    last_v_batch_idx: Option<usize>,
+    last_v_owned: Option<Value>,
+    extra_seen: Vec<(TxId, bool, Option<Value>)>,
+}
+
+impl SortedEntityDedup {
+    fn new(need_v: bool) -> Self {
+        Self {
+            need_v,
+            last_e: None,
+            last_t: 0,
+            last_op: false,
+            last_v_batch_idx: None,
+            last_v_owned: None,
+            extra_seen: Vec::new(),
+        }
+    }
+
+    fn set_boundary_row(
+        &mut self,
+        e: EntityId,
+        t: TxId,
+        op: bool,
+        val_col: Option<&ProjectedValueCol<'_>>,
+        idx: usize,
+    ) -> Result<()> {
+        self.last_e = Some(e);
+        self.last_t = t;
+        self.last_op = op;
+        self.last_v_batch_idx = None;
+        self.last_v_owned = if self.need_v {
+            match val_col {
+                Some(vc) => Some(vc.decode(idx)?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        self.extra_seen.clear();
+        Ok(())
+    }
+
+    fn finish_batch(&mut self, val_col: Option<&ProjectedValueCol<'_>>) -> Result<()> {
+        if self.need_v
+            && self.last_v_owned.is_none()
+            && let (Some(prev_idx), Some(vc)) = (self.last_v_batch_idx.take(), val_col)
+        {
+            self.last_v_owned = Some(vc.decode(prev_idx)?);
+        }
+        self.last_v_batch_idx = None;
+        Ok(())
+    }
+
+    #[inline]
+    fn check_or_insert_col(
+        &mut self,
+        e: EntityId,
+        t: TxId,
+        op: bool,
+        val_col: Option<&ProjectedValueCol<'_>>,
+        idx: usize,
+    ) -> Result<bool> {
+        if self.last_e != Some(e) {
+            self.last_e = Some(e);
+            self.last_t = t;
+            self.last_op = op;
+            self.last_v_batch_idx = self.need_v.then_some(idx);
+            self.last_v_owned = None;
+            self.extra_seen.clear();
+            return Ok(true);
+        }
+
+        if t == self.last_t && op == self.last_op {
+            if !self.need_v {
+                return Ok(false);
+            }
+            if self.last_v_owned.is_none()
+                && let (Some(prev_idx), Some(vc)) = (self.last_v_batch_idx.take(), val_col)
+            {
+                self.last_v_owned = Some(vc.decode(prev_idx)?);
+            }
+            if let (Some(prev_v), Some(vc)) = (self.last_v_owned.as_ref(), val_col)
+                && vc.matches_value(idx, prev_v)?
+            {
+                return Ok(false);
+            }
+        }
+
+        for (et, eop, ev_opt) in &self.extra_seen {
+            if *et == t && *eop == op {
+                if !self.need_v {
+                    return Ok(false);
+                }
+                if let (Some(ev), Some(vc)) = (ev_opt.as_ref(), val_col)
+                    && vc.matches_value(idx, ev)?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+
+        let owned_v = if self.need_v {
+            match val_col {
+                Some(vc) => Some(vc.decode(idx)?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        self.extra_seen.push((t, op, owned_v));
+        Ok(true)
+    }
+
+    fn check_or_insert_pending(
+        &mut self,
+        e: EntityId,
+        t: TxId,
+        op: bool,
+        val: Option<&Value>,
+        val_col: Option<&ProjectedValueCol<'_>>,
+    ) -> Result<bool> {
+        if self.last_e != Some(e) {
+            self.last_e = Some(e);
+            self.last_t = t;
+            self.last_op = op;
+            self.last_v_batch_idx = None;
+            self.last_v_owned = if self.need_v { val.cloned() } else { None };
+            self.extra_seen.clear();
+            return Ok(true);
+        }
+
+        if t == self.last_t && op == self.last_op {
+            if !self.need_v {
+                return Ok(false);
+            }
+            if self.last_v_owned.is_none()
+                && let (Some(prev_idx), Some(vc)) = (self.last_v_batch_idx.take(), val_col)
+            {
+                self.last_v_owned = Some(vc.decode(prev_idx)?);
+            }
+            if self.last_v_owned.as_ref() == val {
+                return Ok(false);
+            }
+        }
+
+        for (et, eop, ev_opt) in &self.extra_seen {
+            if *et == t && *eop == op {
+                if !self.need_v {
+                    return Ok(false);
+                }
+                if ev_opt.as_ref() == val {
+                    return Ok(false);
+                }
+            }
+        }
+
+        self.extra_seen
+            .push((t, op, if self.need_v { val.cloned() } else { None }));
+        Ok(true)
+    }
+}
+
+enum BatchDedup<'a> {
+    None,
+    Sorted(&'a mut SortedEntityDedup),
+    RamBatch { need_v: bool },
+}
+
+enum HistoryOutBuilder {
+    Entity(UInt64Builder),
+    Tx(UInt64Builder),
+    Op(BooleanBuilder),
+    ValBool(BooleanBuilder),
+    ValInt64(Int64Builder),
+    ValFloat64(Float64Builder),
+    ValUtf8(StringBuilder),
+    ValRef(UInt64Builder),
+    ValTimestamp(TimestampMicrosecondBuilder),
+    ValUuid(FixedSizeBinaryBuilder),
+    ValDecimal(FixedSizeBinaryBuilder),
+    ValBytes(BinaryBuilder),
+}
+
+impl HistoryOutBuilder {
+    fn new(spec: HistoryColSpec, vt: &ValueType, cap: usize) -> Self {
+        match spec {
+            HistoryColSpec::Entity => Self::Entity(UInt64Builder::with_capacity(cap)),
+            HistoryColSpec::Tx => Self::Tx(UInt64Builder::with_capacity(cap)),
+            HistoryColSpec::Op => Self::Op(BooleanBuilder::with_capacity(cap)),
+            HistoryColSpec::Value => match vt {
+                ValueType::Boolean => Self::ValBool(BooleanBuilder::with_capacity(cap)),
+                ValueType::Int64 => Self::ValInt64(Int64Builder::with_capacity(cap)),
+                ValueType::Float64 => Self::ValFloat64(Float64Builder::with_capacity(cap)),
+                ValueType::String | ValueType::Keyword => {
+                    Self::ValUtf8(StringBuilder::with_capacity(cap, cap * 16))
+                }
+                ValueType::Ref => Self::ValRef(UInt64Builder::with_capacity(cap)),
+                ValueType::Timestamp => {
+                    Self::ValTimestamp(TimestampMicrosecondBuilder::with_capacity(cap))
+                }
+                ValueType::Uuid => Self::ValUuid(FixedSizeBinaryBuilder::with_capacity(cap, 16)),
+                ValueType::Decimal => {
+                    Self::ValDecimal(FixedSizeBinaryBuilder::with_capacity(cap, 17))
+                }
+                ValueType::Bytes => Self::ValBytes(BinaryBuilder::with_capacity(cap, cap * 16)),
+            },
+        }
+    }
+
+    #[inline]
+    fn append_from_col(
+        &mut self,
+        e: EntityId,
+        val_col: Option<&ProjectedValueCol<'_>>,
+        idx: usize,
+        t: TxId,
+        op: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Entity(b) => b.append_value(e),
+            Self::Tx(b) => b.append_value(t),
+            Self::Op(b) => b.append_value(op),
+            Self::ValBool(b) => {
+                let Some(ProjectedValueCol::Bool(arr)) = val_col else {
+                    return Err(MesoError::CorruptedData(
+                        "Missing projected v_bool column".into(),
+                    ));
+                };
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_bool value at row {}",
+                        idx
+                    )));
+                }
+                b.append_value(arr.value(idx));
+            }
+            Self::ValInt64(b) => {
+                let Some(ProjectedValueCol::Int64(arr)) = val_col else {
+                    return Err(MesoError::CorruptedData(
+                        "Missing projected v_int column".into(),
+                    ));
+                };
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_int value at row {}",
+                        idx
+                    )));
+                }
+                b.append_value(arr.value(idx));
+            }
+            Self::ValFloat64(b) => {
+                let Some(ProjectedValueCol::Float64(arr)) = val_col else {
+                    return Err(MesoError::CorruptedData(
+                        "Missing projected v_float column".into(),
+                    ));
+                };
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_float value at row {}",
+                        idx
+                    )));
+                }
+                b.append_value(canonicalize_f64(arr.value(idx)));
+            }
+            Self::ValUtf8(b) => {
+                let Some(ProjectedValueCol::String(arr) | ProjectedValueCol::Keyword(arr)) =
+                    val_col
+                else {
+                    return Err(MesoError::CorruptedData(
+                        "Missing projected v_str/v_kw column".into(),
+                    ));
+                };
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_str/v_kw value at row {}",
+                        idx
+                    )));
+                }
+                b.append_value(arr.value(idx));
+            }
+            Self::ValRef(b) => {
+                let Some(ProjectedValueCol::Ref(arr)) = val_col else {
+                    return Err(MesoError::CorruptedData(
+                        "Missing projected v_ref column".into(),
+                    ));
+                };
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_ref value at row {}",
+                        idx
+                    )));
+                }
+                b.append_value(arr.value(idx));
+            }
+            Self::ValTimestamp(b) => {
+                let Some(ProjectedValueCol::Timestamp(arr)) = val_col else {
+                    return Err(MesoError::CorruptedData(
+                        "Missing projected v_time column".into(),
+                    ));
+                };
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_time value at row {}",
+                        idx
+                    )));
+                }
+                b.append_value(arr.value(idx));
+            }
+            Self::ValUuid(b) => {
+                let Some(ProjectedValueCol::Uuid(arr)) = val_col else {
+                    return Err(MesoError::CorruptedData(
+                        "Missing projected v_uuid column".into(),
+                    ));
+                };
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_uuid value at row {}",
+                        idx
+                    )));
+                }
+                b.append_value(arr.value(idx)).map_err(MesoError::Arrow)?;
+            }
+            Self::ValDecimal(b) => {
+                let Some(ProjectedValueCol::Decimal(arr)) = val_col else {
+                    return Err(MesoError::CorruptedData(
+                        "Missing projected v_dec column".into(),
+                    ));
+                };
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_dec value at row {}",
+                        idx
+                    )));
+                }
+                let _ = decode_decimal_bytes(arr.value(idx))?;
+                b.append_value(arr.value(idx)).map_err(MesoError::Arrow)?;
+            }
+            Self::ValBytes(b) => {
+                let Some(ProjectedValueCol::Bytes(arr)) = val_col else {
+                    return Err(MesoError::CorruptedData(
+                        "Missing projected v_bytes column".into(),
+                    ));
+                };
+                if arr.is_null(idx) {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Null v_bytes value at row {}",
+                        idx
+                    )));
+                }
+                b.append_value(arr.value(idx));
+            }
+        }
+        Ok(())
+    }
+
+    fn append_from_value(
+        &mut self,
+        e: EntityId,
+        val: Option<&Value>,
+        t: TxId,
+        op: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Entity(b) => b.append_value(e),
+            Self::Tx(b) => b.append_value(t),
+            Self::Op(b) => b.append_value(op),
+            Self::ValBool(b) => {
+                let Some(Value::Boolean(v)) = val else {
+                    return Err(MesoError::CorruptedData(
+                        "Expected Boolean pending value".into(),
+                    ));
+                };
+                b.append_value(*v);
+            }
+            Self::ValInt64(b) => {
+                let Some(Value::Int64(v)) = val else {
+                    return Err(MesoError::CorruptedData(
+                        "Expected Int64 pending value".into(),
+                    ));
+                };
+                b.append_value(*v);
+            }
+            Self::ValFloat64(b) => {
+                let Some(Value::Float64(v)) = val else {
+                    return Err(MesoError::CorruptedData(
+                        "Expected Float64 pending value".into(),
+                    ));
+                };
+                b.append_value(canonicalize_f64(*v));
+            }
+            Self::ValUtf8(b) => {
+                let Some(Value::String(s) | Value::Keyword(s)) = val else {
+                    return Err(MesoError::CorruptedData(
+                        "Expected String/Keyword pending value".into(),
+                    ));
+                };
+                b.append_value(s.as_str());
+            }
+            Self::ValRef(b) => {
+                let Some(Value::Ref(r)) = val else {
+                    return Err(MesoError::CorruptedData(
+                        "Expected Ref pending value".into(),
+                    ));
+                };
+                b.append_value(*r);
+            }
+            Self::ValTimestamp(b) => {
+                let Some(Value::Timestamp(ts)) = val else {
+                    return Err(MesoError::CorruptedData(
+                        "Expected Timestamp pending value".into(),
+                    ));
+                };
+                b.append_value(*ts);
+            }
+            Self::ValUuid(b) => {
+                let Some(Value::Uuid(u)) = val else {
+                    return Err(MesoError::CorruptedData(
+                        "Expected Uuid pending value".into(),
+                    ));
+                };
+                b.append_value(u).map_err(MesoError::Arrow)?;
+            }
+            Self::ValDecimal(b) => {
+                let Some(Value::Decimal { mantissa, scale }) = val else {
+                    return Err(MesoError::CorruptedData(
+                        "Expected Decimal pending value".into(),
+                    ));
+                };
+                let encoded = encode_decimal_bytes(*mantissa, *scale);
+                b.append_value(encoded).map_err(MesoError::Arrow)?;
+            }
+            Self::ValBytes(b) => {
+                let Some(Value::Bytes(bytes)) = val else {
+                    return Err(MesoError::CorruptedData(
+                        "Expected Bytes pending value".into(),
+                    ));
+                };
+                b.append_value(bytes.as_slice());
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> ArrayRef {
+        match self {
+            Self::Entity(mut b) => Arc::new(b.finish()),
+            Self::Tx(mut b) => Arc::new(b.finish()),
+            Self::Op(mut b) => Arc::new(b.finish()),
+            Self::ValBool(mut b) => Arc::new(b.finish()),
+            Self::ValInt64(mut b) => Arc::new(b.finish()),
+            Self::ValFloat64(mut b) => Arc::new(b.finish()),
+            Self::ValUtf8(mut b) => Arc::new(b.finish()),
+            Self::ValRef(mut b) => Arc::new(b.finish()),
+            Self::ValTimestamp(mut b) => Arc::new(b.finish()),
+            Self::ValUuid(mut b) => Arc::new(b.finish()),
+            Self::ValDecimal(mut b) => Arc::new(b.finish()),
+            Self::ValBytes(mut b) => Arc::new(b.finish()),
+        }
+    }
+}
+
+trait HistoryRowSink {
+    fn emit_from_col(
+        &mut self,
+        e: EntityId,
+        val_col: Option<&ProjectedValueCol<'_>>,
+        idx: usize,
+        t: TxId,
+        op: bool,
+    ) -> Result<bool>;
+
+    fn emit_pending(&mut self, e: EntityId, val: Option<&Value>, t: TxId, op: bool)
+    -> Result<bool>;
+}
+
+struct ColumnarHistorySink {
+    builders: Vec<HistoryOutBuilder>,
+    offset: usize,
+    limit: usize,
+    matched_seen: usize,
+    emitted: usize,
+}
+
+impl ColumnarHistorySink {
+    fn new(proj_cols: &[HistoryColSpec], vt: &ValueType, offset: usize, limit: usize) -> Self {
+        let cap = limit.min(65_536);
+        let builders = proj_cols
+            .iter()
+            .map(|&spec| HistoryOutBuilder::new(spec, vt, cap))
+            .collect();
+        Self {
+            builders,
+            offset,
+            limit,
+            matched_seen: 0,
+            emitted: 0,
+        }
+    }
+
+    fn finish(self) -> Vec<ArrayRef> {
+        self.builders
+            .into_iter()
+            .map(HistoryOutBuilder::finish)
+            .collect()
+    }
+}
+
+impl HistoryRowSink for ColumnarHistorySink {
+    #[inline]
+    fn emit_from_col(
+        &mut self,
+        e: EntityId,
+        val_col: Option<&ProjectedValueCol<'_>>,
+        idx: usize,
+        t: TxId,
+        op: bool,
+    ) -> Result<bool> {
+        if self.emitted >= self.limit {
+            return Ok(false);
+        }
+        if self.matched_seen < self.offset {
+            self.matched_seen += 1;
+            return Ok(true);
+        }
+        for builder in &mut self.builders {
+            builder.append_from_col(e, val_col, idx, t, op)?;
+        }
+        self.matched_seen += 1;
+        self.emitted += 1;
+        Ok(self.emitted < self.limit)
+    }
+
+    fn emit_pending(
+        &mut self,
+        e: EntityId,
+        val: Option<&Value>,
+        t: TxId,
+        op: bool,
+    ) -> Result<bool> {
+        if self.emitted >= self.limit {
+            return Ok(false);
+        }
+        if self.matched_seen < self.offset {
+            self.matched_seen += 1;
+            return Ok(true);
+        }
+        for builder in &mut self.builders {
+            builder.append_from_value(e, val, t, op)?;
+        }
+        self.matched_seen += 1;
+        self.emitted += 1;
+        Ok(self.emitted < self.limit)
+    }
+}
+
+struct DistinctU64HistorySink {
+    count_tx: bool,
+    dense_words: Vec<u64>,
+    sparse_seen: Option<RoaringTreemap>,
+}
+
+impl DistinctU64HistorySink {
+    fn new(count_tx: bool) -> Self {
+        Self {
+            count_tx,
+            dense_words: Vec::new(),
+            sparse_seen: None,
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, val: u64) {
+        if val < DENSE_BITSET_LIMIT {
+            let word_idx = (val >> 6) as usize;
+            if word_idx >= self.dense_words.len() {
+                self.dense_words.resize(word_idx + 1, 0);
+            }
+            self.dense_words[word_idx] |= 1u64 << (val & 63);
+        } else {
+            self.sparse_seen
+                .get_or_insert_with(RoaringTreemap::new)
+                .insert(val);
+        }
+    }
+
+    fn len(&self) -> u64 {
+        let dense_count: u64 = self
+            .dense_words
+            .iter()
+            .map(|w| u64::from(w.count_ones()))
+            .sum();
+        dense_count.saturating_add(self.sparse_seen.as_ref().map_or(0, RoaringTreemap::len))
+    }
+}
+
+impl HistoryRowSink for DistinctU64HistorySink {
+    #[inline]
+    fn emit_from_col(
+        &mut self,
+        e: EntityId,
+        _val_col: Option<&ProjectedValueCol<'_>>,
+        _idx: usize,
+        t: TxId,
+        _op: bool,
+    ) -> Result<bool> {
+        self.record(if self.count_tx { t } else { e });
+        Ok(true)
+    }
+
+    #[inline]
+    fn emit_pending(
+        &mut self,
+        e: EntityId,
+        _val: Option<&Value>,
+        t: TxId,
+        _op: bool,
+    ) -> Result<bool> {
+        self.record(if self.count_tx { t } else { e });
+        Ok(true)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HistoryBatchIndices {
+    local_e: usize,
+    local_a: usize,
+    local_v: Option<usize>,
+    local_t: Option<usize>,
+    local_tx_time: Option<usize>,
+    local_op: Option<usize>,
+    local_vf: Option<usize>,
+    local_vto: Option<usize>,
+}
+
+impl HistoryBatchIndices {
+    fn build_projected(
+        val_root: Option<usize>,
+        need_t: bool,
+        need_tx_time: bool,
+        need_op: bool,
+        need_valid_bounds: bool,
+    ) -> Result<(Vec<usize>, Self)> {
+        let mut cols = vec![COL_E, COL_A];
+        if let Some(vc) = val_root {
+            cols.push(vc);
+        }
+        if need_t {
+            cols.push(COL_T);
+        }
+        if need_tx_time {
+            cols.push(COL_TX_TIME);
+        }
+        if need_op {
+            cols.push(COL_OP);
+        }
+        if need_valid_bounds {
+            cols.push(COL_VALID_FROM);
+            cols.push(COL_VALID_TO);
+        }
+        cols.sort_unstable();
+        cols.dedup();
+
+        let indices = Self {
+            local_e: resolve_local_col(&cols, COL_E)?,
+            local_a: resolve_local_col(&cols, COL_A)?,
+            local_v: match val_root {
+                Some(vc) => Some(resolve_local_col(&cols, vc)?),
+                None => None,
+            },
+            local_t: if need_t {
+                Some(resolve_local_col(&cols, COL_T)?)
+            } else {
+                None
+            },
+            local_tx_time: if need_tx_time {
+                Some(resolve_local_col(&cols, COL_TX_TIME)?)
+            } else {
+                None
+            },
+            local_op: if need_op {
+                Some(resolve_local_col(&cols, COL_OP)?)
+            } else {
+                None
+            },
+            local_vf: if need_valid_bounds {
+                Some(resolve_local_col(&cols, COL_VALID_FROM)?)
+            } else {
+                None
+            },
+            local_vto: if need_valid_bounds {
+                Some(resolve_local_col(&cols, COL_VALID_TO)?)
+            } else {
+                None
+            },
+        };
+        Ok((cols, indices))
+    }
+
+    fn from_full_batch(
+        val_root: Option<usize>,
+        need_t: bool,
+        need_tx_time: bool,
+        need_op: bool,
+        need_valid_bounds: bool,
+    ) -> Self {
+        Self {
+            local_e: COL_E,
+            local_a: COL_A,
+            local_v: val_root,
+            local_t: need_t.then_some(COL_T),
+            local_tx_time: need_tx_time.then_some(COL_TX_TIME),
+            local_op: need_op.then_some(COL_OP),
+            local_vf: need_valid_bounds.then_some(COL_VALID_FROM),
+            local_vto: need_valid_bounds.then_some(COL_VALID_TO),
+        }
+    }
+}
+
+struct PendingRetraction {
+    e: EntityId,
+    a: AttributeId,
+    v: Option<Value>,
+    t: TxId,
+    tx_time: TimestampMicros,
+    valid_to: TimestampMicros,
+}
+
+#[inline]
+fn passes_tx_filters(t: TxId, tx_time: TimestampMicros, req: &HistoryStreamRequest<'_>) -> bool {
+    if let Some(tc) = req.tx_const
+        && t != tc
+    {
+        return false;
+    }
+    if let Some(max_t) = req.as_of_tx
+        && t > max_t
+    {
+        return false;
+    }
+    if let Some(max_tt) = req.as_of_tx_time
+        && tx_time > max_tt
+    {
+        return false;
+    }
+    true
+}
+
+fn stream_direct_history_batch<S: HistoryRowSink>(
+    batch: &RecordBatch,
+    indices: &HistoryBatchIndices,
+    req: &HistoryStreamRequest<'_>,
+    mut dedup_mode: BatchDedup<'_>,
+    sink: &mut S,
+) -> Result<bool> {
+    let n = batch.num_rows();
+    if n == 0 {
+        return Ok(true);
+    }
+
+    let e_arr: &UInt64Array = downcast_local_col(batch, indices.local_e, "e")?;
+    let a_arr: &UInt32Array = downcast_local_col(batch, indices.local_a, "a")?;
+    let op_arr: Option<&BooleanArray> = match indices.local_op {
+        Some(idx) => Some(downcast_local_col(batch, idx, "op")?),
+        None => None,
+    };
+    let t_arr: Option<&UInt64Array> = match indices.local_t {
+        Some(idx) => Some(downcast_local_col(batch, idx, "t")?),
+        None => None,
+    };
+    let tx_time_arr: Option<&TimestampMicrosecondArray> = match indices.local_tx_time {
+        Some(idx) => Some(downcast_local_col(batch, idx, "tx_time")?),
+        None => None,
+    };
+
+    if e_arr.null_count() != 0
+        || a_arr.null_count() != 0
+        || op_arr.is_some_and(|arr| arr.null_count() != 0)
+        || t_arr.is_some_and(|arr| arr.null_count() != 0)
+        || tx_time_arr.is_some_and(|arr| arr.null_count() != 0)
+    {
+        return Err(MesoError::CorruptedData(
+            "Unexpected null in non-nullable system column".into(),
+        ));
+    }
+
+    let val_col = match indices.local_v {
+        Some(idx) => Some(ProjectedValueCol::from_batch(batch, idx, req.value_type)?),
+        None => None,
+    };
+
+    let e_s = e_arr.values();
+    let a_s = a_arr.values();
+    let t_s = t_arr.map(UInt64Array::values);
+    let tx_time_s = tx_time_arr.map(TimestampMicrosecondArray::values);
+
+    let target_e = req.entity_id;
+    let target_a = req.attr_id;
+    let op_const = req.op_const;
+    let tx_const = req.tx_const;
+    let as_of_tx = req.as_of_tx;
+    let as_of_tx_time = req.as_of_tx_time;
+    let v_lit = req.v_lit;
+    let deadline = req.deadline;
+
+    // Fast branch: zero per-row dedup when globally deduplicating in sink OR when all `e` in
+    // this batch are strictly ascending (and strictly above any prior batch's last entity).
+    let (bypass_per_row_dedup, update_sorted_boundary) = match &dedup_mode {
+        BatchDedup::None => (true, false),
+        BatchDedup::Sorted(d) => {
+            let strictly_new =
+                e_s.windows(2).all(|w| w[0] < w[1]) && d.last_e.is_none_or(|le| e_s[0] > le);
+            (strictly_new, strictly_new)
+        }
+        BatchDedup::RamBatch { .. } => (e_s.windows(2).all(|w| w[0] < w[1]), false),
+    };
+
+    if bypass_per_row_dedup {
+        let mut last_matched: Option<(EntityId, TxId, bool, usize)> = None;
+        for i in 0..n {
+            if (i & 0x3FF) == 0 {
+                check_deadline(deadline)?;
+            }
+            if a_s[i] != target_a {
+                continue;
+            }
+            let e = e_s[i];
+            if let Some(te) = target_e
+                && e != te
+            {
+                continue;
+            }
+            let op = op_arr.is_none_or(|arr| arr.value(i));
+            if let Some(oc) = op_const
+                && op != oc
+            {
+                continue;
+            }
+            let t = t_s.map_or(0, |s| s[i]);
+            if let Some(tc) = tx_const
+                && t != tc
+            {
+                continue;
+            }
+            if let Some(mt) = as_of_tx
+                && t > mt
+            {
+                continue;
+            }
+            if let Some(mtt) = as_of_tx_time
+                && let Some(tts) = tx_time_s
+                && tts[i] > mtt
+            {
+                continue;
+            }
+            if let Some(lit) = v_lit
+                && let Some(ref vc) = val_col
+                && !vc.matches_value(i, lit)?
+            {
+                continue;
+            }
+            if update_sorted_boundary {
+                last_matched = Some((e, t, op, i));
+            }
+            if !sink.emit_from_col(e, val_col.as_ref(), i, t, op)? {
+                return Ok(false);
+            }
+        }
+        if update_sorted_boundary
+            && let BatchDedup::Sorted(d) = dedup_mode
+            && let Some((e, t, op, idx)) = last_matched
+        {
+            d.set_boundary_row(e, t, op, val_col.as_ref(), idx)?;
+        }
+        return Ok(true);
+    }
+
+    match &mut dedup_mode {
+        BatchDedup::Sorted(dedup) => {
+            for i in 0..n {
+                if (i & 0x3FF) == 0 {
+                    check_deadline(deadline)?;
+                }
+                if a_s[i] != target_a {
+                    continue;
+                }
+                let e = e_s[i];
+                if let Some(te) = target_e
+                    && e != te
+                {
+                    continue;
+                }
+                let op = op_arr.is_none_or(|arr| arr.value(i));
+                if let Some(oc) = op_const
+                    && op != oc
+                {
+                    continue;
+                }
+                let t = t_s.map_or(0, |s| s[i]);
+                if let Some(tc) = tx_const
+                    && t != tc
+                {
+                    continue;
+                }
+                if let Some(mt) = as_of_tx
+                    && t > mt
+                {
+                    continue;
+                }
+                if let Some(mtt) = as_of_tx_time
+                    && let Some(tts) = tx_time_s
+                    && tts[i] > mtt
+                {
+                    continue;
+                }
+                if let Some(lit) = v_lit
+                    && let Some(ref vc) = val_col
+                    && !vc.matches_value(i, lit)?
+                {
+                    continue;
+                }
+                if !dedup.check_or_insert_col(e, t, op, val_col.as_ref(), i)? {
+                    continue;
+                }
+                if !sink.emit_from_col(e, val_col.as_ref(), i, t, op)? {
+                    return Ok(false);
+                }
+            }
+            dedup.finish_batch(val_col.as_ref())?;
+        }
+        BatchDedup::RamBatch { need_v } => {
+            let need_v = *need_v;
+            let mut seen: AHashSet<(EntityId, TxId, bool, Option<Value>)> = AHashSet::new();
+            for i in 0..n {
+                if (i & 0x3FF) == 0 {
+                    check_deadline(deadline)?;
+                }
+                if a_s[i] != target_a {
+                    continue;
+                }
+                let e = e_s[i];
+                if let Some(te) = target_e
+                    && e != te
+                {
+                    continue;
+                }
+                let op = op_arr.is_none_or(|arr| arr.value(i));
+                if let Some(oc) = op_const
+                    && op != oc
+                {
+                    continue;
+                }
+                let t = t_s.map_or(0, |s| s[i]);
+                if let Some(tc) = tx_const
+                    && t != tc
+                {
+                    continue;
+                }
+                if let Some(mt) = as_of_tx
+                    && t > mt
+                {
+                    continue;
+                }
+                if let Some(mtt) = as_of_tx_time
+                    && let Some(tts) = tx_time_s
+                    && tts[i] > mtt
+                {
+                    continue;
+                }
+                if let Some(lit) = v_lit
+                    && let Some(ref vc) = val_col
+                    && !vc.matches_value(i, lit)?
+                {
+                    continue;
+                }
+                let v_key = if need_v {
+                    match &val_col {
+                        Some(vc) => Some(vc.decode(i)?),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                if !seen.insert((e, t, op, v_key)) {
+                    continue;
+                }
+                if !sink.emit_from_col(e, val_col.as_ref(), i, t, op)? {
+                    return Ok(false);
+                }
+            }
+        }
+        BatchDedup::None => unreachable!(),
+    }
+
+    Ok(true)
+}
+
+fn flush_pending_retraction<S: HistoryRowSink>(
+    pending: PendingRetraction,
+    closed_by_next: Option<(TxId, TimestampMicros)>,
+    req: &HistoryStreamRequest<'_>,
+    dedup: Option<&mut SortedEntityDedup>,
+    val_col: Option<&ProjectedValueCol<'_>>,
+    sink: &mut S,
+) -> Result<bool> {
+    if req.op_const == Some(true) {
+        return Ok(true);
+    }
+    let (t_retract, tx_time_retract) = match closed_by_next {
+        Some((next_t, next_tx_time)) => {
+            if next_t < pending.t {
+                // Retroactive abutment: the later valid-time row was written in an earlier tx.
+                return Ok(true);
+            }
+            (next_t, next_tx_time)
+        }
+        None => (pending.t, pending.tx_time),
+    };
+
+    if !passes_tx_filters(t_retract, tx_time_retract, req) {
+        return Ok(true);
+    }
+    if let Some(lit) = req.v_lit
+        && pending.v.as_ref() != Some(lit)
+    {
+        return Ok(true);
+    }
+    if let Some(d) = dedup
+        && !d.check_or_insert_pending(pending.e, t_retract, false, pending.v.as_ref(), val_col)?
+    {
+        return Ok(true);
+    }
+    sink.emit_pending(pending.e, pending.v.as_ref(), t_retract, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_legacy_compacted_file<S: HistoryRowSink>(
+    cached: &CachedParquetFile,
+    req: &HistoryStreamRequest<'_>,
+    need_v_out: bool,
+    dedup_enabled: bool,
+    need_v_for_dedup: bool,
+    sink: &mut S,
+) -> Result<bool> {
+    let need_v = need_v_out || need_v_for_dedup || req.v_lit.is_some() || req.is_many;
+    let need_tx_time = req.as_of_tx_time.is_some();
+    let val_root = need_v.then(|| value_type_to_col(req.value_type));
+
+    let (needed_cols, indices) =
+        HistoryBatchIndices::build_projected(val_root, true, need_tx_time, true, true)?;
+
+    // Do NOT prune on as_of_tx / as_of_tx_time for legacy compacted files because a later-tx
+    // row may be needed to resolve `closed_by_next` for an earlier row's `valid_to`.
+    let rg_filter = ScanFilter {
+        entity_id: req.entity_id,
+        entity_range: None,
+        attr_id: Some(req.attr_id),
+        valid_at: None,
+        as_of_tx: None,
+        as_of_tx_time: None,
+        history: true,
+    };
+
+    let Some(reader) =
+        open_cached_reader_with_batch_size(cached, &rg_filter, Some(&needed_cols), req.batch_size)?
+    else {
+        return Ok(true);
+    };
+
+    let mut pending: Option<PendingRetraction> = None;
+    let mut dedup = dedup_enabled.then(|| SortedEntityDedup::new(need_v_for_dedup));
+    let target_e = req.entity_id;
+    let target_a = req.attr_id;
+
+    for batch_res in reader {
+        let batch = batch_res?;
+        let n = batch.num_rows();
+        if n == 0 {
+            continue;
+        }
+
+        let e_arr: &UInt64Array = downcast_local_col(&batch, indices.local_e, "e")?;
+        let a_arr: &UInt32Array = downcast_local_col(&batch, indices.local_a, "a")?;
+        let t_arr: &UInt64Array = downcast_local_col(&batch, indices.local_t.unwrap(), "t")?;
+        let tx_time_arr: Option<&TimestampMicrosecondArray> = match indices.local_tx_time {
+            Some(idx) => Some(downcast_local_col(&batch, idx, "tx_time")?),
+            None => None,
+        };
+        let op_arr: &BooleanArray = downcast_local_col(&batch, indices.local_op.unwrap(), "op")?;
+        let vf_arr: &TimestampMicrosecondArray =
+            downcast_local_col(&batch, indices.local_vf.unwrap(), "valid_from")?;
+        let vto_arr: &TimestampMicrosecondArray =
+            downcast_local_col(&batch, indices.local_vto.unwrap(), "valid_to")?;
+
+        if e_arr.null_count() != 0
+            || a_arr.null_count() != 0
+            || t_arr.null_count() != 0
+            || op_arr.null_count() != 0
+            || vf_arr.null_count() != 0
+            || vto_arr.null_count() != 0
+            || tx_time_arr.is_some_and(|arr| arr.null_count() != 0)
+        {
+            return Err(MesoError::CorruptedData(
+                "Unexpected null in non-nullable system column".into(),
+            ));
+        }
+
+        let val_col = match indices.local_v {
+            Some(idx) => Some(ProjectedValueCol::from_batch(&batch, idx, req.value_type)?),
+            None => None,
+        };
+
+        let e_s = e_arr.values();
+        let a_s = a_arr.values();
+        let t_s = t_arr.values();
+        let tx_time_s = tx_time_arr.map(TimestampMicrosecondArray::values);
+        let vf_s = vf_arr.values();
+        let vto_s = vto_arr.values();
+
+        for i in 0..n {
+            if (i & 0x3FF) == 0 {
+                check_deadline(req.deadline)?;
+            }
+
+            let e = e_s[i];
+            let a = a_s[i];
+            if a != target_a || target_e.is_some_and(|te| e != te) {
+                if let Some(p) = pending.take()
+                    && !flush_pending_retraction(
+                        p,
+                        None,
+                        req,
+                        dedup.as_mut(),
+                        val_col.as_ref(),
+                        sink,
+                    )?
+                {
+                    return Ok(false);
+                }
+                continue;
+            }
+
+            let t = t_s[i];
+            let tx_time = tx_time_s.map_or(0, |s| s[i]);
+            let vf = vf_s[i];
+            let vto = vto_s[i];
+
+            // Resolve pending lookahead BEFORE skipping `!op_arr.value(i)` to match
+            // `scan_temporal_cached`'s `group.get(i + 1)` timeline semantics.
+            if let Some(p) = pending.take() {
+                let same_key = if e == p.e && a == p.a {
+                    if req.is_many {
+                        match (&p.v, &val_col) {
+                            (Some(pv), Some(vc)) => vc.matches_value(i, pv)?,
+                            _ => false,
+                        }
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                let closed = (same_key && vf == p.valid_to).then_some((t, tx_time));
+                if !flush_pending_retraction(
+                    p,
+                    closed,
+                    req,
+                    dedup.as_mut(),
+                    val_col.as_ref(),
+                    sink,
+                )? {
+                    return Ok(false);
+                }
+            }
+
+            if !op_arr.value(i) {
+                continue;
+            }
+
+            let row_matches_v = match (req.v_lit, &val_col) {
+                (Some(lit), Some(vc)) => vc.matches_value(i, lit)?,
+                _ => true,
+            };
+
+            if req.op_const != Some(false) && row_matches_v && passes_tx_filters(t, tx_time, req) {
+                let should_emit = match dedup.as_mut() {
+                    Some(d) => d.check_or_insert_col(e, t, true, val_col.as_ref(), i)?,
+                    None => true,
+                };
+                if should_emit && !sink.emit_from_col(e, val_col.as_ref(), i, t, true)? {
+                    return Ok(false);
+                }
+            }
+
+            if vto < i64::MAX && req.op_const != Some(true) && row_matches_v {
+                let carried_v = if need_v {
+                    match &val_col {
+                        Some(vc) => Some(vc.decode(i)?),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                pending = Some(PendingRetraction {
+                    e,
+                    a,
+                    v: carried_v,
+                    t,
+                    tx_time,
+                    valid_to: vto,
+                });
+            }
+        }
+
+        if let Some(ref mut d) = dedup {
+            d.finish_batch(val_col.as_ref())?;
+        }
+    }
+
+    if let Some(p) = pending.take()
+        && !flush_pending_retraction(p, None, req, dedup.as_mut(), None, sink)?
+    {
+        return Ok(false);
+    }
+
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_history_into_sink<S: HistoryRowSink>(
+    compacted_meta: &[CachedParquetFile],
+    volatile_meta: &[CachedParquetFile],
+    ram_batches: &[(u64, RecordBatch)],
+    req: &HistoryStreamRequest<'_>,
+    need_v_out: bool,
+    need_t_out: bool,
+    need_op_out: bool,
+    dedup_enabled: bool,
+    need_v_for_dedup: bool,
+    sink: &mut S,
+) -> Result<()> {
+    if let (Some(tc), Some(max_t)) = (req.tx_const, req.as_of_tx)
+        && tc > max_t
+    {
+        return Ok(());
+    }
+
+    let need_v = need_v_out || req.v_lit.is_some() || (dedup_enabled && need_v_for_dedup);
+    let need_t = need_t_out || dedup_enabled || req.tx_const.is_some() || req.as_of_tx.is_some();
+    let need_op = need_op_out || dedup_enabled || req.op_const.is_some();
+    let need_tx_time = req.as_of_tx_time.is_some();
+    let val_root = need_v.then(|| value_type_to_col(req.value_type));
+
+    let (direct_cols, direct_pq_indices) =
+        HistoryBatchIndices::build_projected(val_root, need_t, need_tx_time, need_op, false)?;
+    let ram_indices =
+        HistoryBatchIndices::from_full_batch(val_root, need_t, need_tx_time, need_op, false);
+
+    let effective_as_of_tx = match (req.as_of_tx, req.tx_const) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let direct_rg_filter = ScanFilter {
+        entity_id: req.entity_id,
+        entity_range: None,
+        attr_id: Some(req.attr_id),
+        valid_at: None,
+        as_of_tx: effective_as_of_tx,
+        as_of_tx_time: req.as_of_tx_time,
+        history: true,
+    };
+
+    // 1. Compacted Parquet files (modern sidecar, or legacy with `op_const == Some(true)` direct,
+    //    or legacy with inline cross-batch retraction synthesis)
+    for cached in compacted_meta {
+        if cached.has_sidecar || req.op_const == Some(true) {
+            if req.op_const != Some(false)
+                && let Some(reader) = open_cached_reader_with_batch_size(
+                    cached,
+                    &direct_rg_filter,
+                    Some(&direct_cols),
+                    req.batch_size,
+                )?
+            {
+                let mut dedup = dedup_enabled.then(|| SortedEntityDedup::new(need_v_for_dedup));
+                for batch_res in reader {
+                    let batch = batch_res?;
+                    let mode = match dedup.as_mut() {
+                        Some(d) => BatchDedup::Sorted(d),
+                        None => BatchDedup::None,
+                    };
+                    if !stream_direct_history_batch(&batch, &direct_pq_indices, req, mode, sink)? {
+                        return Ok(());
+                    }
+                }
+            }
+            if cached.has_sidecar
+                && req.op_const != Some(true)
+                && let Some(ref sidecar) = cached.sidecar
+                && let Some(reader) = open_cached_reader_with_batch_size(
+                    sidecar,
+                    &direct_rg_filter,
+                    Some(&direct_cols),
+                    req.batch_size,
+                )?
+            {
+                let mut dedup = dedup_enabled.then(|| SortedEntityDedup::new(need_v_for_dedup));
+                for batch_res in reader {
+                    let batch = batch_res?;
+                    let mode = match dedup.as_mut() {
+                        Some(d) => BatchDedup::Sorted(d),
+                        None => BatchDedup::None,
+                    };
+                    if !stream_direct_history_batch(&batch, &direct_pq_indices, req, mode, sink)? {
+                        return Ok(());
+                    }
+                }
+            }
+        } else if !stream_legacy_compacted_file(
+            cached,
+            req,
+            need_v_out,
+            dedup_enabled,
+            need_v_for_dedup,
+            sink,
+        )? {
+            return Ok(());
+        }
+    }
+
+    // 2. Volatile Parquet files
+    for cached in volatile_meta {
+        if let Some(reader) = open_cached_reader_with_batch_size(
+            cached,
+            &direct_rg_filter,
+            Some(&direct_cols),
+            req.batch_size,
+        )? {
+            let mut dedup = dedup_enabled.then(|| SortedEntityDedup::new(need_v_for_dedup));
+            for batch_res in reader {
+                let batch = batch_res?;
+                let mode = match dedup.as_mut() {
+                    Some(d) => BatchDedup::Sorted(d),
+                    None => BatchDedup::None,
+                };
+                if !stream_direct_history_batch(&batch, &direct_pq_indices, req, mode, sink)? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    // 3. Live RAM batches
+    for (_batch_id, batch) in ram_batches {
+        let mode = if dedup_enabled {
+            BatchDedup::RamBatch {
+                need_v: need_v_for_dedup,
+            }
+        } else {
+            BatchDedup::None
+        };
+        if !stream_direct_history_batch(batch, &ram_indices, req, mode, sink)? {
+            return Ok(());
+        }
+    }
+
+    Ok(())
+}
+
+/// Streams a single-pattern `history: true` audit query directly from projected Parquet
+/// batches + RAM batches into typed Arrow column builders with zero `Vec<DatomRow>`,
+/// zero `Relation`, and zero `AHashSet<Vec<Value>>` allocations on the hot path.
+pub(crate) fn stream_history_columns(
+    compacted_meta: &[CachedParquetFile],
+    volatile_meta: &[CachedParquetFile],
+    ram_batches: &[(u64, RecordBatch)],
+    req: &HistoryStreamRequest<'_>,
+    proj_cols: &[HistoryColSpec],
+    need_v_for_dedup: bool,
+) -> Result<Vec<ArrayRef>> {
+    let mut sink = ColumnarHistorySink::new(proj_cols, req.value_type, req.offset, req.limit);
+    if req.limit == 0 {
+        return Ok(sink.finish());
+    }
+
+    let need_v_out = proj_cols.contains(&HistoryColSpec::Value);
+    let need_t_out = proj_cols.contains(&HistoryColSpec::Tx);
+    let need_op_out = proj_cols.contains(&HistoryColSpec::Op);
+
+    stream_history_into_sink(
+        compacted_meta,
+        volatile_meta,
+        ram_batches,
+        req,
+        need_v_out,
+        need_t_out,
+        need_op_out,
+        true,
+        need_v_for_dedup,
+        &mut sink,
+    )?;
+
+    Ok(sink.finish())
+}
+
+/// Counts distinct Entity IDs (`count_tx == false`) or Transaction IDs (`count_tx == true`)
+/// across a single-pattern `history: true` audit scan using a dense L2-resident `Vec<u64>`
+/// bitset (`< 4M` IDs) + `RoaringTreemap` fallback with zero `Vec<DatomRow>` and zero boxing.
+pub(crate) fn count_history_distinct_u64(
+    compacted_meta: &[CachedParquetFile],
+    volatile_meta: &[CachedParquetFile],
+    ram_batches: &[(u64, RecordBatch)],
+    req: &HistoryStreamRequest<'_>,
+    count_tx: bool,
+) -> Result<u64> {
+    let mut sink = DistinctU64HistorySink::new(count_tx);
+    stream_history_into_sink(
+        compacted_meta,
+        volatile_meta,
+        ram_batches,
+        req,
+        false,
+        count_tx,
+        false,
+        false,
+        false,
+        &mut sink,
+    )?;
+    Ok(sink.len())
 }
