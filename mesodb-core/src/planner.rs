@@ -127,9 +127,11 @@ impl<'a> DbSourceCtx<'a> {
         view: ViewHandle<'a>,
         as_of: Option<i64>,
         as_of_tx: Option<u64>,
+        as_of_tx_time: Option<i64>,
         use_now_indexes: bool,
     ) -> Self {
-        let active_schema = resolve_active_schema_for_view(view.as_ref(), as_of, as_of_tx);
+        let active_schema =
+            resolve_active_schema_for_view(view.as_ref(), as_of, as_of_tx, as_of_tx_time);
         let many_attrs = if use_now_indexes {
             AHashSet::new()
         } else {
@@ -181,6 +183,7 @@ fn resolve_active_schema_for_view(
     view: &WorldView,
     as_of: Option<i64>,
     as_of_tx: Option<u64>,
+    as_of_tx_time: Option<i64>,
 ) -> Arc<SchemaMap> {
     if let Some(t) = as_of {
         let tx = view.timeline.tx_for_timestamp(t);
@@ -191,6 +194,11 @@ fn resolve_active_schema_for_view(
         && view.timeline.latest_tx() > 0
     {
         return view.timeline.get_schema_at(tx);
+    } else if let Some(tt) = as_of_tx_time {
+        let tx = view.timeline.tx_for_timestamp(tt);
+        if view.timeline.latest_tx() > 0 {
+            return view.timeline.get_schema_at(tx);
+        }
     }
     Arc::clone(&view.schema)
 }
@@ -200,6 +208,7 @@ pub struct QueryPlanner<'a> {
     pub format: OutputFormat,
     pub as_of: Option<i64>,
     pub as_of_tx: Option<u64>,
+    pub as_of_tx_time: Option<i64>,
     pub history: bool,
     pub ruleset: Option<RuleSet>,
     pub inputs: &'a [QueryInput],
@@ -220,10 +229,16 @@ impl<'a> QueryPlanner<'a> {
             format,
             as_of,
             as_of_tx,
+            as_of_tx_time: None,
             history,
             ruleset,
             inputs,
         }
+    }
+
+    pub fn with_as_of_tx_time(mut self, as_of_tx_time: Option<i64>) -> Self {
+        self.as_of_tx_time = as_of_tx_time;
+        self
     }
 
     pub async fn execute(&self, query: &Query) -> Result<Vec<RecordBatch>, MesoError> {
@@ -238,6 +253,7 @@ impl<'a> QueryPlanner<'a> {
         let use_now_fast = !self.history
             && self.as_of.is_none()
             && self.as_of_tx.is_none()
+            && self.as_of_tx_time.is_none()
             && query.in_vars.is_none()
             && self.inputs.is_empty()
             && self.ruleset.is_none()
@@ -295,8 +311,8 @@ impl<'a> QueryPlanner<'a> {
         } else {
             let _ = writeln!(
                 out,
-                "  Mode: TemporalScan (history={}, as_of={:?}, as_of_tx={:?})",
-                self.history, self.as_of, self.as_of_tx
+                "  Mode: TemporalScan (history={}, as_of={:?}, as_of_tx={:?}, as_of_tx_time={:?})",
+                self.history, self.as_of, self.as_of_tx, self.as_of_tx_time
             );
         }
 
@@ -490,13 +506,20 @@ impl<'a> QueryPlanner<'a> {
         let use_now_indexes = !self.history
             && self.as_of.is_none()
             && self.as_of_tx.is_none()
+            && self.as_of_tx_time.is_none()
             && !query_uses_tx_or_op(query, effective_ruleset.as_ref());
 
         let mut sources = AHashMap::with_capacity(db_views.len());
         for (name, handle) in db_views {
             sources.insert(
                 name,
-                DbSourceCtx::from_view(handle, self.as_of, self.as_of_tx, use_now_indexes),
+                DbSourceCtx::from_view(
+                    handle,
+                    self.as_of,
+                    self.as_of_tx,
+                    self.as_of_tx_time,
+                    use_now_indexes,
+                ),
             );
         }
 
@@ -819,13 +842,20 @@ impl<'a> QueryPlanner<'a> {
         let use_now_indexes = !self.history
             && self.as_of.is_none()
             && self.as_of_tx.is_none()
+            && self.as_of_tx_time.is_none()
             && !query_uses_tx_or_op(query, effective_ruleset.as_ref());
 
         let mut sources = AHashMap::with_capacity(raw_dbs.len());
         for (name, handle) in raw_dbs {
             sources.insert(
                 name,
-                DbSourceCtx::from_view(handle, self.as_of, self.as_of_tx, use_now_indexes),
+                DbSourceCtx::from_view(
+                    handle,
+                    self.as_of,
+                    self.as_of_tx,
+                    self.as_of_tx_time,
+                    use_now_indexes,
+                ),
             );
         }
 
@@ -863,7 +893,7 @@ impl<'a> QueryPlanner<'a> {
     }
 
     fn resolve_active_schema(&self) -> Arc<SchemaMap> {
-        resolve_active_schema_for_view(self.view, self.as_of, self.as_of_tx)
+        resolve_active_schema_for_view(self.view, self.as_of, self.as_of_tx, self.as_of_tx_time)
     }
 
     // =========================================================================
@@ -2913,20 +2943,25 @@ impl<'a> QueryPlanner<'a> {
                 Ok(view.now_get_one(eid, a_id)?.into_iter().collect())
             }
         } else {
+            let value_type = active_schema
+                .get_by_id(a_id)
+                .map(|attr| attr.value_type.clone());
             let filter = ScanFilter {
                 entity_id: Some(eid),
                 attr_id: Some(a_id),
                 valid_at: self.as_of,
                 as_of_tx: self.as_of_tx,
+                as_of_tx_time: self.as_of_tx_time,
                 history: self.history,
                 ..Default::default()
             };
-            let rows = temporal::scan_temporal(
-                &view.compacted_files,
-                &view.volatile_files,
+            let rows = temporal::scan_temporal_cached(
+                &view.compacted_meta,
+                &view.volatile_meta,
                 &view.ram_batches,
                 many_attrs,
                 &filter,
+                value_type.as_ref(),
             )?;
             Ok(rows
                 .into_iter()
@@ -2970,15 +3005,17 @@ impl<'a> QueryPlanner<'a> {
                 attr_id: Some(attr.id),
                 valid_at: self.as_of,
                 as_of_tx: self.as_of_tx,
+                as_of_tx_time: self.as_of_tx_time,
                 history: self.history,
                 ..Default::default()
             };
-            let rows = temporal::scan_temporal(
-                &view.compacted_files,
-                &view.volatile_files,
+            let rows = temporal::scan_temporal_cached(
+                &view.compacted_meta,
+                &view.volatile_meta,
                 &view.ram_batches,
                 many_attrs,
                 &filter,
+                Some(&attr.value_type),
             )?;
             let mut eids = BTreeSet::new();
             for row in rows {
@@ -3885,7 +3922,8 @@ impl<'a> QueryPlanner<'a> {
                     self.history,
                     inner_ruleset,
                     &inner_inputs,
-                );
+                )
+                .with_as_of_tx_time(self.as_of_tx_time);
                 let result = inner_planner.execute_to_projected(&inner_query, ctx.deadline)?;
                 cache.insert(cache_key.clone(), result);
             }
@@ -4432,6 +4470,8 @@ impl<'a> QueryPlanner<'a> {
             bound_e_set = Some(set);
         }
 
+        let attr_value_type = a_const.map(|a| &a.value_type);
+
         let mut rows = Vec::new();
         if let Some(ref eset) = bound_e_set
             && eset.len() <= 16
@@ -4444,16 +4484,18 @@ impl<'a> QueryPlanner<'a> {
                     attr_id: a_const.map(|a| a.id),
                     valid_at: self.as_of,
                     as_of_tx: self.as_of_tx,
+                    as_of_tx_time: self.as_of_tx_time,
                     history: self.history,
                     ..Default::default()
                 };
 
-                rows.extend(temporal::scan_temporal(
-                    &target_view.compacted_files,
-                    &target_view.volatile_files,
+                rows.extend(temporal::scan_temporal_cached(
+                    &target_view.compacted_meta,
+                    &target_view.volatile_meta,
                     &target_view.ram_batches,
                     many_attrs,
                     &filter,
+                    attr_value_type,
                 )?);
             }
         } else {
@@ -4471,15 +4513,16 @@ impl<'a> QueryPlanner<'a> {
                 attr_id: a_const.map(|a| a.id),
                 valid_at: self.as_of,
                 as_of_tx: self.as_of_tx,
+                as_of_tx_time: self.as_of_tx_time,
                 history: self.history,
-                ..Default::default()
             };
-            rows = temporal::scan_temporal(
-                &target_view.compacted_files,
-                &target_view.volatile_files,
+            rows = temporal::scan_temporal_cached(
+                &target_view.compacted_meta,
+                &target_view.volatile_meta,
                 &target_view.ram_batches,
                 many_attrs,
                 &filter,
+                attr_value_type,
             )?;
         }
 

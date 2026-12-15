@@ -77,6 +77,8 @@ where
         next_entity_id: crate::transactor::MIN_AUTO_ENTITY_ID,
         last_tx_time: 0,
         allow_jit_schema: false,
+        compacted_meta: Arc::new(Vec::new()),
+        volatile_meta: Arc::new(Vec::new()),
     };
 
     TestFixture { _dir: dir, view }

@@ -39,6 +39,7 @@ use crate::{
         BackgroundCompactor, ParquetEvictOutcome, evict_entity_from_parquet,
         parse_parquet_stem_tx_and_gen,
     },
+    temporal::CachedParquetFile,
     transactor::{
         Fact, ResolvedMany, ResolvedOne, Transactor, TxOp, TxPlanContext, TxReport, TxStateReader,
         plan_ops,
@@ -79,7 +80,7 @@ enum WorkerCommand {
     },
 }
 
-type RetiredManifestBatch = Vec<(Arc<Vec<PathBuf>>, Vec<PathBuf>)>;
+type RetiredManifestBatch = Vec<(Arc<Vec<PathBuf>>, Arc<Vec<CachedParquetFile>>, Vec<PathBuf>)>;
 
 fn current_unix_micros() -> i64 {
     SystemTime::now()
@@ -123,7 +124,8 @@ async fn execute_query_on_view(
         options.history,
         ruleset,
         &options.inputs,
-    );
+    )
+    .with_as_of_tx_time(options.as_of_tx_time);
 
     planner.execute(&ast).await
 }
@@ -149,7 +151,8 @@ fn explain_query_on_view(
         options.history,
         ruleset,
         &options.inputs,
-    );
+    )
+    .with_as_of_tx_time(options.as_of_tx_time);
 
     planner.explain(&ast)
 }
@@ -940,10 +943,21 @@ impl MesoDb {
         let initial_dirty = Self::rebuild_dirty_entities(&initial_ram);
         let transactor = Arc::new(Mutex::new(transactor));
 
+        let initial_compacted_meta = initial_compacted
+            .iter()
+            .map(|p| CachedParquetFile::open(p.clone()))
+            .collect::<Result<Vec<_>>>()?;
+        let initial_volatile_meta = initial_volatile
+            .iter()
+            .map(|p| CachedParquetFile::open(p.clone()))
+            .collect::<Result<Vec<_>>>()?;
+
         let world_view = Arc::new(RwLock::new(Arc::new(WorldView {
             ram_batches: Arc::new(initial_ram),
             compacted_files: Arc::new(initial_compacted),
             volatile_files: Arc::new(initial_volatile),
+            compacted_meta: Arc::new(initial_compacted_meta),
+            volatile_meta: Arc::new(initial_volatile_meta),
             data_dir: data_dir.clone(),
             schema: Arc::new(recovered_schema),
             timeline: Arc::new(recovered_timeline),
@@ -1031,8 +1045,8 @@ impl MesoDb {
             let mut persisted_now_vt = initial_now_vt;
 
             let reap_retired = |retired: &mut RetiredManifestBatch| {
-                retired.retain(|(old_manifest, files)| {
-                    if Arc::strong_count(old_manifest) == 1 {
+                retired.retain(|(old_manifest, old_meta, files)| {
+                    if Arc::strong_count(old_manifest) == 1 && Arc::strong_count(old_meta) == 1 {
                         for path in files {
                             let _ = std::fs::remove_file(path);
                             if let Some(sidecar) = crate::storage::retraction_sidecar_path(path) {
@@ -1077,24 +1091,46 @@ impl MesoDb {
                 let compacted_path = compactor
                     .compact_retaining_sources(&all_inputs, output_id, &many_attr_ids)
                     .await?;
+                let compacted_cached = CachedParquetFile::open(compacted_path.clone())?;
 
-                let (old_compacted_arc, old_volatile_arc) = {
+                let (
+                    old_compacted_arc,
+                    old_compacted_meta_arc,
+                    old_volatile_arc,
+                    old_volatile_meta_arc,
+                ) = {
                     let mut writer = world_view.write();
                     let world_view_mut = Arc::make_mut(&mut *writer);
 
                     let old_compacted = world_view_mut.compacted_files.clone();
+                    let old_compacted_meta = world_view_mut.compacted_meta.clone();
                     let old_volatile = world_view_mut.volatile_files.clone();
+                    let old_volatile_meta = world_view_mut.volatile_meta.clone();
 
                     let mut next_volatile = old_volatile.as_ref().clone();
                     next_volatile.retain(|p| !prev_volatile.contains(p));
                     world_view_mut.volatile_files = Arc::new(next_volatile);
+
+                    let mut next_volatile_meta = old_volatile_meta.as_ref().clone();
+                    next_volatile_meta.retain(|c| !prev_volatile.contains(&c.path));
+                    world_view_mut.volatile_meta = Arc::new(next_volatile_meta);
 
                     let mut next_compacted = old_compacted.as_ref().clone();
                     next_compacted.retain(|p| !prev_compacted.contains(p));
                     next_compacted.push(compacted_path.clone());
                     world_view_mut.compacted_files = Arc::new(next_compacted);
 
-                    (old_compacted, old_volatile)
+                    let mut next_compacted_meta = old_compacted_meta.as_ref().clone();
+                    next_compacted_meta.retain(|c| !prev_compacted.contains(&c.path));
+                    next_compacted_meta.push(compacted_cached);
+                    world_view_mut.compacted_meta = Arc::new(next_compacted_meta);
+
+                    (
+                        old_compacted,
+                        old_compacted_meta,
+                        old_volatile,
+                        old_volatile_meta,
+                    )
                 };
 
                 let mut retired_batch = Vec::with_capacity(2);
@@ -1103,10 +1139,14 @@ impl MesoDb {
                     .filter(|p| p != &compacted_path)
                     .collect();
                 if !retire_compacted.is_empty() {
-                    retired_batch.push((old_compacted_arc, retire_compacted));
+                    retired_batch.push((
+                        old_compacted_arc,
+                        old_compacted_meta_arc,
+                        retire_compacted,
+                    ));
                 }
                 if !prev_volatile.is_empty() {
-                    retired_batch.push((old_volatile_arc, prev_volatile));
+                    retired_batch.push((old_volatile_arc, old_volatile_meta_arc, prev_volatile));
                 }
 
                 Ok(Some(retired_batch))
@@ -1173,9 +1213,10 @@ impl MesoDb {
                             bitmap_store.flush()?;
                             Self::persist_now_vt(&data_dir, &next_now_vt)?;
 
-                            // 2. Atomically write Parquet part file
+                            // 2. Atomically write Parquet part file & load cached metadata once
                             let file_path =
                                 compactor.flush_to_parquet(filtered_batch, max_tx_id)?;
+                            let volatile_cached = CachedParquetFile::open(file_path.clone())?;
 
                             let new_eavt_snap = Arc::new(eavt_index.snapshot());
                             let new_aevt_snap = Arc::new(aevt_index.snapshot());
@@ -1201,6 +1242,9 @@ impl MesoDb {
 
                                 let vol_mut = Arc::make_mut(&mut world_view_mut.volatile_files);
                                 vol_mut.push(file_path);
+
+                                let vol_meta_mut = Arc::make_mut(&mut world_view_mut.volatile_meta);
+                                vol_meta_mut.push(volatile_cached);
 
                                 world_view_mut.ram_overlay = Arc::new(next_overlay);
                                 world_view_mut.dirty_entities = Arc::new(remaining_dirty);
@@ -1317,6 +1361,7 @@ impl MesoDb {
                                 let filtered_batch =
                                     Self::filter_batch_by_evictions(&batch, &evicted_cutoffs)?;
                                 let mut flushed_path = None;
+                                let mut flushed_meta = None;
                                 let mut next_now_vt_opt = None;
 
                                 if filtered_batch.num_rows() > 0 {
@@ -1340,9 +1385,10 @@ impl MesoDb {
                                     bitmap_store.flush()?;
                                     Self::persist_now_vt(&data_dir, &next_now_vt)?;
 
-                                    flushed_path = Some(
-                                        compactor.flush_to_parquet(filtered_batch, max_tx_id)?,
-                                    );
+                                    let fp =
+                                        compactor.flush_to_parquet(filtered_batch, max_tx_id)?;
+                                    flushed_meta = Some(CachedParquetFile::open(fp.clone())?);
+                                    flushed_path = Some(fp);
                                     next_now_vt_opt = Some(Arc::new(next_now_vt));
                                 }
 
@@ -1356,6 +1402,11 @@ impl MesoDb {
                                         let vol_mut =
                                             Arc::make_mut(&mut world_view_mut.volatile_files);
                                         vol_mut.push(fp);
+                                    }
+                                    if let Some(fm) = flushed_meta {
+                                        let vol_meta_mut =
+                                            Arc::make_mut(&mut world_view_mut.volatile_meta);
+                                        vol_meta_mut.push(fm);
                                     }
                                     if let Some(ref new_vt) = next_now_vt_opt {
                                         world_view_mut.persisted_now_vt = new_vt.clone();
@@ -1397,23 +1448,42 @@ impl MesoDb {
                             vaet_index.evict_entity(data_dir.join("vaet.idx"), entity_id)?;
 
                             // 4. Snapshot-Isolated Parquet & Retraction Sidecar Scrub
-                            let (cur_compacted, cur_volatile) = {
+                            let (
+                                cur_compacted,
+                                cur_volatile,
+                                cur_compacted_meta,
+                                cur_volatile_meta,
+                            ) = {
                                 let view = world_view.read();
                                 (
                                     view.compacted_files.as_ref().clone(),
                                     view.volatile_files.as_ref().clone(),
+                                    view.compacted_meta.as_ref().clone(),
+                                    view.volatile_meta.as_ref().clone(),
                                 )
                             };
 
                             let mut next_compacted = Vec::with_capacity(cur_compacted.len());
+                            let mut next_compacted_meta =
+                                Vec::with_capacity(cur_compacted_meta.len());
                             let mut retired_compacted = Vec::new();
                             let mut compacted_changed = false;
-                            for path in &cur_compacted {
+                            for (idx, path) in cur_compacted.iter().enumerate() {
                                 match evict_entity_from_parquet(path, entity_id)? {
                                     ParquetEvictOutcome::Unchanged => {
                                         next_compacted.push(path.clone());
+                                        if let Some(cached) = cur_compacted_meta.get(idx)
+                                            && cached.path == *path
+                                        {
+                                            next_compacted_meta.push(cached.clone());
+                                        } else {
+                                            next_compacted_meta
+                                                .push(CachedParquetFile::open(path.clone())?);
+                                        }
                                     }
                                     ParquetEvictOutcome::Replaced { new_path, .. } => {
+                                        next_compacted_meta
+                                            .push(CachedParquetFile::open(new_path.clone())?);
                                         next_compacted.push(new_path);
                                         retired_compacted.push(path.clone());
                                         compacted_changed = true;
@@ -1426,14 +1496,26 @@ impl MesoDb {
                             }
 
                             let mut next_volatile = Vec::with_capacity(cur_volatile.len());
+                            let mut next_volatile_meta =
+                                Vec::with_capacity(cur_volatile_meta.len());
                             let mut retired_volatile = Vec::new();
                             let mut volatile_changed = false;
-                            for path in &cur_volatile {
+                            for (idx, path) in cur_volatile.iter().enumerate() {
                                 match evict_entity_from_parquet(path, entity_id)? {
                                     ParquetEvictOutcome::Unchanged => {
                                         next_volatile.push(path.clone());
+                                        if let Some(cached) = cur_volatile_meta.get(idx)
+                                            && cached.path == *path
+                                        {
+                                            next_volatile_meta.push(cached.clone());
+                                        } else {
+                                            next_volatile_meta
+                                                .push(CachedParquetFile::open(path.clone())?);
+                                        }
                                     }
                                     ParquetEvictOutcome::Replaced { new_path, .. } => {
+                                        next_volatile_meta
+                                            .push(CachedParquetFile::open(new_path.clone())?);
                                         next_volatile.push(new_path);
                                         retired_volatile.push(path.clone());
                                         volatile_changed = true;
@@ -1451,17 +1533,22 @@ impl MesoDb {
                                 let empty_many = AHashSet::new();
                                 let mut restored_any = false;
                                 for &(src_e, a) in &incoming_one_pairs {
+                                    let value_type = tx_guard
+                                        .schema
+                                        .get_by_id(a)
+                                        .map(|attr| attr.value_type.clone());
                                     let filter = crate::temporal::ScanFilter {
                                         entity_id: Some(src_e),
                                         attr_id: Some(a),
                                         ..Default::default()
                                     };
-                                    let rows = crate::temporal::scan_temporal(
-                                        &next_compacted,
-                                        &next_volatile,
+                                    let rows = crate::temporal::scan_temporal_cached(
+                                        &next_compacted_meta,
+                                        &next_volatile_meta,
                                         &[],
                                         &empty_many,
                                         &filter,
+                                        value_type.as_ref(),
                                     )?;
                                     if let Some(row) = rows
                                         .into_iter()
@@ -1522,17 +1609,29 @@ impl MesoDb {
 
                                 if compacted_changed {
                                     let old_compacted = world_view_mut.compacted_files.clone();
+                                    let old_compacted_meta = world_view_mut.compacted_meta.clone();
                                     world_view_mut.compacted_files = Arc::new(next_compacted);
+                                    world_view_mut.compacted_meta = Arc::new(next_compacted_meta);
                                     if !retired_compacted.is_empty() {
-                                        newly_retired.push((old_compacted, retired_compacted));
+                                        newly_retired.push((
+                                            old_compacted,
+                                            old_compacted_meta,
+                                            retired_compacted,
+                                        ));
                                     }
                                 }
 
                                 if volatile_changed {
                                     let old_volatile = world_view_mut.volatile_files.clone();
+                                    let old_volatile_meta = world_view_mut.volatile_meta.clone();
                                     world_view_mut.volatile_files = Arc::new(next_volatile);
+                                    world_view_mut.volatile_meta = Arc::new(next_volatile_meta);
                                     if !retired_volatile.is_empty() {
-                                        newly_retired.push((old_volatile, retired_volatile));
+                                        newly_retired.push((
+                                            old_volatile,
+                                            old_volatile_meta,
+                                            retired_volatile,
+                                        ));
                                     }
                                 }
 
@@ -2466,6 +2565,8 @@ pub struct WorldView {
     pub ram_batches: Arc<Vec<(u64, RecordBatch)>>,
     pub compacted_files: Arc<Vec<PathBuf>>,
     pub volatile_files: Arc<Vec<PathBuf>>,
+    pub compacted_meta: Arc<Vec<CachedParquetFile>>,
+    pub volatile_meta: Arc<Vec<CachedParquetFile>>,
     pub data_dir: PathBuf,
     pub schema: Arc<SchemaMap>,
     pub timeline: Arc<SchemaTimeline>,
