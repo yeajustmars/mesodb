@@ -2219,7 +2219,7 @@ impl MesoDb {
             .map_err(|_| MesoError::Serialization("Background compaction aborted".into()))?
     }
 
-    /// Flushes all pending data and cleanly terminates the background worker.
+    /// Flushes all pending data and cleanly terminates the background worker and WAL flusher.
     pub async fn shutdown(&self) -> Result<()> {
         self.flush().await?;
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -2231,6 +2231,8 @@ impl MesoDb {
         {
             let _ = ack_rx.await;
         }
+        let mut tx = self.transactor.lock().await;
+        tx.wal.shutdown().await;
         Ok(())
     }
 

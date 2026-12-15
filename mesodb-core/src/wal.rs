@@ -5,6 +5,10 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -34,13 +38,23 @@ pub enum WalEntry {
 pub enum WalMessage {
     Sync(oneshot::Sender<()>),
     UpdateFile(File),
+    Shutdown(oneshot::Sender<()>),
 }
 
 pub struct Wal {
     file: File,
     path: PathBuf,
+    dirty_since_sync: Arc<AtomicBool>,
     sync_tx: Option<mpsc::UnboundedSender<WalMessage>>,
     last_sync_rx: Option<oneshot::Receiver<()>>,
+}
+
+async fn sync_if_dirty(sync_file: &File, dirty_flag: &AtomicBool) {
+    if dirty_flag.swap(false, Ordering::AcqRel)
+        && let Ok(file_clone) = sync_file.try_clone()
+    {
+        let _ = tokio::task::spawn_blocking(move || file_clone.sync_data()).await;
+    }
 }
 
 fn build_wal_header() -> [u8; 16] {
@@ -128,20 +142,32 @@ impl Wal {
         }
         file.seek(SeekFrom::End(0))?;
 
+        let dirty_since_sync = Arc::new(AtomicBool::new(false));
+        let dirty_flag = Arc::clone(&dirty_since_sync);
+
         // Setup the Group Commit Background Flusher
         let (sync_tx, mut sync_rx) = mpsc::unbounded_channel::<WalMessage>();
         let mut sync_file = file.try_clone().map_err(MesoError::Io)?;
 
         tokio::spawn(async move {
             let mut pending = Vec::with_capacity(1000);
-            loop {
+            let mut shutdown_ack: Option<oneshot::Sender<()>> = None;
+            let mut exiting = false;
+
+            while !exiting {
                 match sync_rx.recv().await {
                     Some(WalMessage::UpdateFile(new_file)) => {
                         sync_file = new_file;
                     }
+                    Some(WalMessage::Shutdown(ack)) => {
+                        sync_if_dirty(&sync_file, &dirty_flag).await;
+                        let _ = ack.send(());
+                        break;
+                    }
                     Some(WalMessage::Sync(req)) => {
                         pending.push(req);
-                        // Micro-batching window: Collect concurrent writes for 2ms
+                        // Micro-batching window: collect concurrent writes for up to 2ms,
+                        // waking immediately on Shutdown or channel close.
                         let sleep = tokio::time::sleep(tokio::time::Duration::from_millis(2));
                         tokio::pin!(sleep);
 
@@ -152,29 +178,42 @@ impl Wal {
                                     match msg_opt {
                                         Some(WalMessage::Sync(r)) => {
                                             pending.push(r);
-                                            if pending.len() >= 1000 { break; } // Max batch size
+                                            if pending.len() >= 1000 {
+                                                break;
+                                            }
                                         }
                                         Some(WalMessage::UpdateFile(new_file)) => {
                                             sync_file = new_file;
                                         }
-                                        None => return, // Channel closed
+                                        Some(WalMessage::Shutdown(ack)) => {
+                                            shutdown_ack = Some(ack);
+                                            exiting = true;
+                                            break;
+                                        }
+                                        None => {
+                                            exiting = true;
+                                            break;
+                                        }
                                     }
                                 }
                             }
                         }
 
-                        // Execute a single physical fsync for the entire group!
-                        if let Ok(file_clone) = sync_file.try_clone() {
-                            let _ =
-                                tokio::task::spawn_blocking(move || file_clone.sync_all()).await;
-                        }
+                        // Execute a single physical fsync only if bytes were written since last sync
+                        sync_if_dirty(&sync_file, &dirty_flag).await;
 
                         // Notify all waiting callers simultaneously
                         for tx in pending.drain(..) {
                             let _ = tx.send(());
                         }
+                        if let Some(ack) = shutdown_ack.take() {
+                            let _ = ack.send(());
+                        }
                     }
-                    None => break, // Channel closed
+                    None => {
+                        sync_if_dirty(&sync_file, &dirty_flag).await;
+                        break;
+                    }
                 }
             }
         });
@@ -182,6 +221,7 @@ impl Wal {
         Ok(Self {
             file,
             path: p,
+            dirty_since_sync,
             sync_tx: Some(sync_tx),
             last_sync_rx: None,
         })
@@ -192,6 +232,7 @@ impl Wal {
 
         self.file.seek(SeekFrom::End(0))?;
         self.file.write_all(&frame)?;
+        self.dirty_since_sync.store(true, Ordering::Release);
 
         // Queue the sync request instead of blocking the thread
         if *sync_mode == WalSyncMode::Strict {
@@ -209,6 +250,16 @@ impl Wal {
 
     pub fn take_last_sync_rx(&mut self) -> Option<oneshot::Receiver<()>> {
         self.last_sync_rx.take()
+    }
+
+    /// Wakes the background WAL flusher immediately, syncing only if dirty bytes exist.
+    pub async fn shutdown(&mut self) {
+        if let Some(tx) = self.sync_tx.take() {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if tx.send(WalMessage::Shutdown(ack_tx)).is_ok() {
+                let _ = ack_rx.await;
+            }
+        }
     }
 
     pub fn recover(&mut self) -> Result<Vec<WalEntry>> {
@@ -302,6 +353,7 @@ impl Wal {
             .truncate(false)
             .open(&self.path)?;
         self.file.seek(SeekFrom::End(0))?;
+        self.dirty_since_sync.store(false, Ordering::Release);
 
         if let Some(tx) = &self.sync_tx {
             let new_fd = self.file.try_clone().map_err(MesoError::Io)?;

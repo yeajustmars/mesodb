@@ -1,6 +1,7 @@
 // mesodb-core/src/bitmap_tests.rs
 
 use super::*;
+use std::io::Read;
 use tempfile::tempdir;
 
 #[test]
@@ -324,4 +325,141 @@ fn test_bitmap_evict_entity_absent_and_emptying_store_stays_writable() {
     reopened.put(1, &v, 8, true).unwrap();
     reopened.flush().unwrap();
     assert!(reopened.snapshot().get(1, &v).unwrap().unwrap().contains(8));
+}
+
+// Append to bottom of mesodb-core/src/bitmap_tests.rs:
+
+#[test]
+fn test_bitmap_verified_bitset_caches_first_read_and_detects_unverified_corruption() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("bitmaps_verified_bitset.idx");
+
+    let v_ok = Value::String("ok_key".into());
+    let v_bad = Value::String("bad_key".into());
+
+    {
+        let mut store = BitmapStore::open(&path).unwrap();
+        // Write > 64 distinct keys to exercise multi-word verified_bitmaps indexing
+        for i in 0..70i64 {
+            store
+                .put(1, &Value::Int64(i), (i + 1) as u64, true)
+                .unwrap();
+        }
+        store.put(2, &v_ok, 100, true).unwrap();
+        store.put(2, &v_bad, 200, true).unwrap();
+        store.flush().unwrap();
+    }
+
+    let reopened = BitmapStore::open(&path).unwrap();
+    let snap = reopened.snapshot();
+    let snap_clone = snap.clone();
+
+    assert!(snap.verified_bitmaps.len() >= 2);
+    assert!(!snap.is_bitmap_verified(2, &v_ok));
+    assert!(!snap.is_bitmap_verified(2, &v_bad));
+
+    // Flip 1 bit in `v_bad`'s payload on disk before its first read
+    let bad_offset = snap.pointers.get(&(2, hash_value(&v_bad))).unwrap().offset;
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        f.seek(SeekFrom::Start(bad_offset)).unwrap();
+        let mut b = [0u8; 1];
+        f.read_exact(&mut b).unwrap();
+        b[0] ^= 0x02;
+        f.seek(SeekFrom::Start(bad_offset)).unwrap();
+        f.write_all(&b).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    // Corrupted unverified bitmap must return Err(CorruptedData) and stay unverified
+    assert!(matches!(
+        snap.get(2, &v_bad),
+        Err(MesoError::CorruptedData(_))
+    ));
+    assert!(!snap.is_bitmap_verified(2, &v_bad));
+
+    // Intact bitmap verifies on first read and shares the cached bit across cloned snapshots
+    let ok_tm = snap.get(2, &v_ok).unwrap().unwrap();
+    assert!(ok_tm.contains(100));
+    assert!(snap.is_bitmap_verified(2, &v_ok));
+    assert!(snap_clone.is_bitmap_verified(2, &v_ok));
+
+    // Verify all 70 multi-word entries read cleanly
+    for i in 0..70i64 {
+        let tm = snap.get(1, &Value::Int64(i)).unwrap().unwrap();
+        assert!(tm.contains((i + 1) as u64));
+        assert!(snap.is_bitmap_verified(1, &Value::Int64(i)));
+    }
+}
+
+#[test]
+fn test_bitmap_open_truncates_corrupted_tail_payload_and_recovers_earlier_records() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("bitmaps_torn_tail_crc.idx");
+
+    let v1 = Value::String("first_intact".into());
+    let v2 = Value::String("tail_corrupted".into());
+
+    let (offset_after_v1, v2_payload_offset) = {
+        let mut store = BitmapStore::open(&path).unwrap();
+        store.put(10, &v1, 1, true).unwrap();
+        store.put(10, &v1, 2, true).unwrap();
+        store.flush().unwrap();
+        let off1 = store.current_offset;
+
+        store.put(10, &v2, 3, true).unwrap();
+        store.flush().unwrap();
+        let v2_off = store
+            .snapshot()
+            .pointers
+            .get(&(10, hash_value(&v2)))
+            .unwrap()
+            .offset;
+        (off1, v2_off)
+    };
+
+    // Flip 1 bit inside the final record's payload to simulate a torn tail write
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        f.seek(SeekFrom::Start(v2_payload_offset)).unwrap();
+        let mut b = [0u8; 1];
+        f.read_exact(&mut b).unwrap();
+        b[0] ^= 0x80;
+        f.seek(SeekFrom::Start(v2_payload_offset)).unwrap();
+        f.write_all(&b).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    // Reopen must truncate the corrupted tail back to `offset_after_v1` and preserve `v1`
+    let mut reopened = BitmapStore::open(&path).unwrap();
+    assert_eq!(reopened.current_offset, offset_after_v1);
+    assert_eq!(fs::metadata(&path).unwrap().len(), offset_after_v1);
+
+    let snap = reopened.snapshot();
+    let tm1 = snap.get(10, &v1).unwrap().unwrap();
+    assert_eq!(tm1.len(), 2);
+    assert!(tm1.contains(1) && tm1.contains(2));
+    assert!(snap.get(10, &v2).unwrap().is_none());
+
+    // Store remains cleanly writable after truncation and clean flush is a no-op
+    reopened.flush().unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), offset_after_v1);
+    reopened.put(10, &v2, 99, true).unwrap();
+    reopened.flush().unwrap();
+    assert!(
+        reopened
+            .snapshot()
+            .get(10, &v2)
+            .unwrap()
+            .unwrap()
+            .contains(99)
+    );
 }

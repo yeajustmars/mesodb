@@ -5,9 +5,12 @@ use memmap2::{Mmap, MmapOptions};
 use roaring::RoaringTreemap;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use crate::{
@@ -33,6 +36,7 @@ pub struct BitmapPtr {
     pub offset: u64,
     pub len: u32,
     pub cardinality: u64,
+    pub(crate) slot: u32,
 }
 
 #[inline(always)]
@@ -176,7 +180,8 @@ fn encode_record_header(
     head
 }
 
-fn read_verified_payload(mmap: &Mmap, ptr: BitmapPtr) -> Result<&[u8], MesoError> {
+#[inline]
+fn read_payload_slice(mmap: &Mmap, ptr: BitmapPtr) -> Result<(&[u8], u32), MesoError> {
     if ptr.len > MAX_BITMAP_BYTES {
         return Err(MesoError::CorruptedData(format!(
             "Bitmap payload length {} exceeds MAX_BITMAP_BYTES ({})",
@@ -205,6 +210,11 @@ fn read_verified_payload(mmap: &Mmap, ptr: BitmapPtr) -> Result<&[u8], MesoError
     let payload = mmap
         .get(start..end)
         .ok_or_else(|| MesoError::CorruptedData("Bitmap slice out of bounds".into()))?;
+    Ok((payload, expected_crc))
+}
+
+fn read_verified_payload(mmap: &Mmap, ptr: BitmapPtr) -> Result<&[u8], MesoError> {
+    let (payload, expected_crc) = read_payload_slice(mmap, ptr)?;
     let actual_crc = crc32fast::hash(payload);
     if actual_crc != expected_crc {
         return Err(MesoError::CorruptedData(format!(
@@ -215,11 +225,45 @@ fn read_verified_payload(mmap: &Mmap, ptr: BitmapPtr) -> Result<&[u8], MesoError
     Ok(payload)
 }
 
+#[allow(clippy::type_complexity)]
+fn finalize_pointers(
+    mut pointers: AHashMap<(AttributeId, u128), BitmapPtr>,
+) -> Result<
+    (
+        Arc<AHashMap<(AttributeId, u128), BitmapPtr>>,
+        Arc<[AtomicU64]>,
+    ),
+    MesoError,
+> {
+    for (idx, ptr) in pointers.values_mut().enumerate() {
+        ptr.slot = u32::try_from(idx).map_err(|_| {
+            MesoError::Serialization("BitmapStore exceeded u32 live bitmap count".into())
+        })?;
+    }
+    let num_words = pointers.len().div_ceil(64);
+    let verified_bitmaps: Arc<[AtomicU64]> = (0..num_words)
+        .map(|_| AtomicU64::new(0))
+        .collect::<Vec<_>>()
+        .into();
+    Ok((Arc::new(pointers), verified_bitmaps))
+}
+
+struct ScannedRecord {
+    a_id: AttributeId,
+    val_hash: u128,
+    cardinality: u64,
+    payload_offset: usize,
+    payload_len: u32,
+    expected_crc: u32,
+    next_pos: usize,
+}
+
 /// 100% Lock-Free Mmap Snapshot of the active bitmaps.
 #[derive(Clone)]
 pub struct BitmapSnapshot {
     mmap: Arc<Mmap>,
     pointers: Arc<AHashMap<(AttributeId, u128), BitmapPtr>>,
+    verified_bitmaps: Arc<[AtomicU64]>,
 }
 
 impl BitmapSnapshot {
@@ -232,11 +276,39 @@ impl BitmapSnapshot {
             .map_or(0, |ptr| ptr.cardinality)
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_bitmap_verified(&self, a: AttributeId, v: &Value) -> bool {
+        let val_hash = hash_value(v);
+        let Some(&ptr) = self.pointers.get(&(a, val_hash)) else {
+            return false;
+        };
+        let slot = ptr.slot as usize;
+        let word_idx = slot >> 6;
+        let bit_mask = 1u64 << (slot & 63);
+        self.verified_bitmaps
+            .get(word_idx)
+            .is_some_and(|w| (w.load(Ordering::Acquire) & bit_mask) != 0)
+    }
+
     #[inline(always)]
     pub fn get(&self, a: AttributeId, v: &Value) -> Result<Option<RoaringTreemap>, MesoError> {
         let val_hash = hash_value(v);
         if let Some(&ptr) = self.pointers.get(&(a, val_hash)) {
-            let slice = read_verified_payload(&self.mmap, ptr)?;
+            let (slice, expected_crc) = read_payload_slice(&self.mmap, ptr)?;
+            let slot = ptr.slot as usize;
+            let word_idx = slot >> 6;
+            let bit_mask = 1u64 << (slot & 63);
+            let word = &self.verified_bitmaps[word_idx];
+            if (word.load(Ordering::Acquire) & bit_mask) == 0 {
+                let actual_crc = crc32fast::hash(slice);
+                if actual_crc != expected_crc {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Bitmap CRC32 mismatch at offset {}: expected {:#010x}, got {:#010x}",
+                        ptr.offset, expected_crc, actual_crc
+                    )));
+                }
+                word.fetch_or(bit_mask, Ordering::Release);
+            }
             let treemap = RoaringTreemap::deserialize_from(slice)
                 .map_err(|e| MesoError::CorruptedData(e.to_string()))?;
             Ok(Some(treemap))
@@ -253,6 +325,7 @@ pub struct BitmapStore {
     current_offset: u64,
     live_bytes: u64,
     pointers: Arc<AHashMap<(AttributeId, u128), BitmapPtr>>,
+    verified_bitmaps: Arc<[AtomicU64]>,
     dirty_bitmaps: AHashMap<(AttributeId, u128), RoaringTreemap>,
     read_mmap: Arc<Mmap>,
 }
@@ -272,27 +345,36 @@ impl BitmapStore {
         let mut pointers: AHashMap<(AttributeId, u128), BitmapPtr> = AHashMap::new();
         let mut live_bytes = 0u64;
 
-        let current_offset = if file_len == 0 {
+        let (current_offset, mmap) = if file_len == 0 {
             write_file_header(&mut file)?;
             file.sync_data().map_err(MesoError::Io)?;
-            FILE_HEADER_LEN as u64
+            let mmap = unsafe { MmapOptions::new().map(&file).map_err(MesoError::Io)? };
+            (FILE_HEADER_LEN as u64, mmap)
         } else if file_len < FILE_HEADER_LEN as u64 {
             return Err(MesoError::CorruptedData(format!(
                 "BitmapStore file truncated inside header: {} bytes (< {})",
                 file_len, FILE_HEADER_LEN
             )));
         } else {
-            let mut file_header = [0u8; FILE_HEADER_LEN];
-            file.seek(SeekFrom::Start(0)).map_err(MesoError::Io)?;
-            file.read_exact(&mut file_header).map_err(MesoError::Io)?;
-            validate_file_header(&file_header)?;
+            let mmap = unsafe { MmapOptions::new().map(&file).map_err(MesoError::Io)? };
+            if mmap.len() < FILE_HEADER_LEN {
+                return Err(MesoError::CorruptedData(format!(
+                    "BitmapStore mmap truncated inside header: {} bytes (< {})",
+                    mmap.len(),
+                    FILE_HEADER_LEN
+                )));
+            }
+            let file_header: &[u8; FILE_HEADER_LEN] = mmap[0..FILE_HEADER_LEN]
+                .try_into()
+                .map_err(|_| MesoError::CorruptedData("Invalid BitmapStore header slice".into()))?;
+            validate_file_header(file_header)?;
 
-            let mut pos = FILE_HEADER_LEN as u64;
-            while pos + (RECORD_HEADER_LEN as u64) <= file_len {
-                let mut head = [0u8; RECORD_HEADER_LEN];
-                if file.read_exact(&mut head).is_err() {
-                    break;
-                }
+            let mmap_len = mmap.len();
+            let mut pos = FILE_HEADER_LEN;
+            let mut scanned: Vec<ScannedRecord> = Vec::new();
+
+            while pos.saturating_add(RECORD_HEADER_LEN) <= mmap_len {
+                let head = &mmap[pos..pos + RECORD_HEADER_LEN];
                 let a_id = u32::from_le_bytes(head[0..4].try_into().unwrap());
                 let val_hash = u128::from_le_bytes(head[4..20].try_into().unwrap());
                 let cardinality = u64::from_le_bytes(head[20..28].try_into().unwrap());
@@ -302,60 +384,87 @@ impl BitmapStore {
                 if payload_len > MAX_BITMAP_BYTES {
                     break;
                 }
-                let Some(payload_offset) = pos.checked_add(RECORD_HEADER_LEN as u64) else {
+                let Some(payload_offset) = pos.checked_add(RECORD_HEADER_LEN) else {
                     break;
                 };
-                let Some(next_pos) = payload_offset.checked_add(u64::from(payload_len)) else {
+                let Some(next_pos) = payload_offset.checked_add(payload_len as usize) else {
                     break;
                 };
-                if next_pos > file_len {
+                if next_pos > mmap_len {
                     break;
                 }
 
-                let mut payload_buf = vec![0u8; payload_len as usize];
-                if file.read_exact(&mut payload_buf).is_err() {
-                    break;
-                }
-                if crc32fast::hash(&payload_buf) != expected_crc {
-                    break;
-                }
+                scanned.push(ScannedRecord {
+                    a_id,
+                    val_hash,
+                    cardinality,
+                    payload_offset,
+                    payload_len,
+                    expected_crc,
+                    next_pos,
+                });
+                pos = next_pos;
+            }
 
-                let key = (a_id, val_hash);
+            // Verify CRC32 on the final record(s) at the tail to preserve torn-tail truncation
+            let mut valid_len = scanned.len();
+            while valid_len > 0 {
+                let rec = &scanned[valid_len - 1];
+                let payload = &mmap[rec.payload_offset..rec.next_pos];
+                if crc32fast::hash(payload) == rec.expected_crc {
+                    break;
+                }
+                valid_len -= 1;
+            }
+
+            let valid_offset = if valid_len == 0 {
+                FILE_HEADER_LEN as u64
+            } else {
+                scanned[valid_len - 1].next_pos as u64
+            };
+
+            for rec in &scanned[..valid_len] {
+                let key = (rec.a_id, rec.val_hash);
                 if let Some(old_ptr) = pointers.remove(&key) {
                     let old_record_bytes = (RECORD_HEADER_LEN as u64) + u64::from(old_ptr.len);
                     live_bytes = live_bytes.saturating_sub(old_record_bytes);
                 }
 
-                if cardinality > 0 {
+                if rec.cardinality > 0 {
                     pointers.insert(
                         key,
                         BitmapPtr {
-                            offset: payload_offset,
-                            len: payload_len,
-                            cardinality,
+                            offset: rec.payload_offset as u64,
+                            len: rec.payload_len,
+                            cardinality: rec.cardinality,
+                            slot: 0,
                         },
                     );
-                    live_bytes += (RECORD_HEADER_LEN as u64) + u64::from(payload_len);
+                    live_bytes += (RECORD_HEADER_LEN as u64) + u64::from(rec.payload_len);
                 }
-
-                pos = next_pos;
             }
 
-            if pos < file_len {
-                file.set_len(pos).map_err(MesoError::Io)?;
+            let final_mmap = if valid_offset < file_len {
+                drop(mmap);
+                file.set_len(valid_offset).map_err(MesoError::Io)?;
                 file.sync_data().map_err(MesoError::Io)?;
-            }
-            pos
+                unsafe { MmapOptions::new().map(&file).map_err(MesoError::Io)? }
+            } else {
+                mmap
+            };
+
+            (valid_offset, final_mmap)
         };
 
-        let mmap = unsafe { MmapOptions::new().map(&file).map_err(MesoError::Io)? };
+        let (pointers, verified_bitmaps) = finalize_pointers(pointers)?;
 
         Ok(Self {
             file,
             path,
             current_offset,
             live_bytes,
-            pointers: Arc::new(pointers),
+            pointers,
+            verified_bitmaps,
             dirty_bitmaps: AHashMap::new(),
             read_mmap: Arc::new(mmap),
         })
@@ -365,6 +474,7 @@ impl BitmapStore {
         BitmapSnapshot {
             mmap: self.read_mmap.clone(),
             pointers: self.pointers.clone(),
+            verified_bitmaps: self.verified_bitmaps.clone(),
         }
     }
 
@@ -453,6 +563,7 @@ impl BitmapStore {
                         offset: payload_offset,
                         len: payload_len,
                         cardinality,
+                        slot: 0,
                     },
                 );
                 new_live_bytes += record_bytes;
@@ -462,7 +573,9 @@ impl BitmapStore {
         }
 
         self.file.sync_data().map_err(MesoError::Io)?;
-        self.pointers = Arc::new(new_pointers);
+        let (pointers, verified_bitmaps) = finalize_pointers(new_pointers)?;
+        self.pointers = pointers;
+        self.verified_bitmaps = verified_bitmaps;
         self.live_bytes = new_live_bytes;
         self.dirty_bitmaps.clear();
 
@@ -474,6 +587,10 @@ impl BitmapStore {
     }
 
     pub fn flush(&mut self) -> Result<(), MesoError> {
+        if self.dirty_bitmaps.is_empty() {
+            return Ok(());
+        }
+
         self.flush_dirty_only()?;
 
         if self.current_offset > AUTO_COMPACT_MIN_FILE_BYTES
@@ -523,6 +640,7 @@ impl BitmapStore {
                     offset: payload_offset,
                     len: ptr.len,
                     cardinality: ptr.cardinality,
+                    slot: 0,
                 },
             );
             offset += record_bytes;
@@ -540,11 +658,13 @@ impl BitmapStore {
             .open(&self.path)
             .map_err(MesoError::Io)?;
         let new_mmap = unsafe { MmapOptions::new().map(&reopened).map_err(MesoError::Io)? };
+        let (pointers, verified_bitmaps) = finalize_pointers(new_pointers)?;
 
         self.file = reopened;
         self.current_offset = offset;
         self.live_bytes = new_live_bytes;
-        self.pointers = Arc::new(new_pointers);
+        self.pointers = pointers;
+        self.verified_bitmaps = verified_bitmaps;
         self.read_mmap = Arc::new(new_mmap);
 
         Ok(())
