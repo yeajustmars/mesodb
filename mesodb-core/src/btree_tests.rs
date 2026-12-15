@@ -1304,7 +1304,7 @@ fn test_cow_range_scan_deep_6_level_parent_stack_backtracking() {
 
     while current_level.len() > 1 {
         let mut next_level = Vec::with_capacity(current_level.len() / 2);
-        for pair in current_level.chunks_exact(2) {
+        for pair in current_level.as_chunks::<2>().0 {
             let (left_id, left_min) = pair[0];
             let (right_id, right_min) = pair[1];
             let parent_id = tree.allocate_page();

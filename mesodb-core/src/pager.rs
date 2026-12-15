@@ -6,7 +6,10 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use crate::{
@@ -29,6 +32,7 @@ pub struct ReadPager {
     pub(crate) mmap: Arc<Mmap>,
     pub num_pages: u32,
     pub verify_crc: bool,
+    verified_pages: Arc<[AtomicU64]>,
 }
 
 impl ReadPager {
@@ -50,12 +54,28 @@ impl ReadPager {
         let num_pages = u32::try_from(mmap.len() / PAGE_SIZE).map_err(|_| {
             MesoError::CorruptedData("Pager file exceeds u32 page address space".into())
         })?;
+        let num_words = (num_pages as usize).div_ceil(64);
+        let verified_pages: Arc<[AtomicU64]> = (0..num_words)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into();
 
         Ok(Self {
             mmap: Arc::new(mmap),
             num_pages,
             verify_crc,
+            verified_pages,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_page_verified(&self, page_id: u32) -> bool {
+        if page_id >= self.num_pages {
+            return false;
+        }
+        let word_idx = (page_id as usize) >> 6;
+        let bit_mask = 1u64 << (page_id & 63);
+        (self.verified_pages[word_idx].load(Ordering::Acquire) & bit_mask) != 0
     }
 
     #[inline]
@@ -77,7 +97,13 @@ impl ReadPager {
         })?;
 
         if self.verify_crc {
-            verify_page_crc(page_bytes)?;
+            let word_idx = (page_id as usize) >> 6;
+            let bit_mask = 1u64 << (page_id & 63);
+            let word = &self.verified_pages[word_idx];
+            if (word.load(Ordering::Acquire) & bit_mask) == 0 {
+                verify_page_crc(page_bytes)?;
+                word.fetch_or(bit_mask, Ordering::Release);
+            }
         }
 
         Ok(page_bytes)
