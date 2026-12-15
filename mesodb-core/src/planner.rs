@@ -1,17 +1,29 @@
 // mesodb-core/src/planner.rs
 
 use ahash::{AHashMap, AHashSet};
-use arrow::{array::ArrayRef, datatypes::Schema, record_batch::RecordBatch};
+use arrow::{
+    array::{
+        ArrayRef, BinaryBuilder, BooleanBuilder, FixedSizeBinaryBuilder, Float64Builder,
+        Int64Array, Int64Builder, StringBuilder, TimestampMicrosecondBuilder, UInt64Array,
+        UInt64Builder,
+    },
+    datatypes::{DataType, Field, Schema, TimeUnit},
+    record_batch::RecordBatch,
+};
+use roaring::RoaringTreemap;
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write as _,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use crate::{
-    ast::{Binding, FindReturnShape, FindSpec, InSpec, Query, RuleDef, RuleSet, Term, WhereClause},
+    ast::{
+        Binding, FindReturnShape, FindSpec, InSpec, Query, ReturnKeys, RuleDef, RuleSet, Term,
+        WhereClause,
+    },
     bitmap::hash_value,
     db::{OutputFormat, QueryInput, WorldView},
     error::MesoError,
@@ -21,10 +33,16 @@ use crate::{
         hash_join_with_deadline, project_query_rows, rows_to_record_batches, union_relations_dedup,
         value_as_entity_id, values_join_equal, values_pred_equal, values_to_arrow_column,
     },
-    page::{AevtKey, EavtKey, encode_value_sort_key},
+    page::{
+        CellValue, EavtKey, INLINE_LEN_OVERFLOW, INLINE_SSO_CAP, TAG_BOOL, TAG_BYTES, TAG_DECIMAL,
+        TAG_FLOAT64, TAG_INT64, TAG_KEYWORD, TAG_REF, TAG_STRING, TAG_TIMESTAMP, TAG_UUID,
+        encode_value_sort_key,
+    },
     schema::{Attribute, Cardinality, SchemaMap, ValueType},
     temporal::{self, ScanFilter},
-    types::{AttributeId, EntityId, Value, canonicalize_f64},
+    types::{
+        AttributeId, EntityId, Value, canonicalize_f64, decode_decimal_bytes, encode_decimal_bytes,
+    },
 };
 
 #[cfg(test)]
@@ -215,7 +233,7 @@ impl<'a> QueryPlanner<'a> {
     pub fn execute_sync(&self, query: &Query) -> Result<Vec<RecordBatch>, MesoError> {
         let deadline = compute_deadline(None, query.timeout_ms)?;
 
-        // Check single-DataPattern ungrouped aggregate register fast-path first
+        // Check Now-mode fast paths first
         // (only valid when no `:in` / inputs / ruleset exist, so `$` is always `self.view`)
         let use_now_fast = !self.history
             && self.as_of.is_none()
@@ -227,6 +245,9 @@ impl<'a> QueryPlanner<'a> {
         if use_now_fast {
             let active_schema = self.resolve_active_schema();
             if let Some(batches) = self.try_aggregate_scan_fast_path(query, &active_schema)? {
+                return Ok(batches);
+            }
+            if let Some(batches) = self.try_bitmap_fast_path(query, &active_schema, deadline)? {
                 return Ok(batches);
             }
         }
@@ -846,6 +867,107 @@ impl<'a> QueryPlanner<'a> {
     }
 
     // =========================================================================
+    // Shared Fast-Path Arrow RecordBatch Output Finalizer
+    // =========================================================================
+
+    fn finalize_output_batch(
+        &self,
+        query: &Query,
+        mut columns: Vec<ArrayRef>,
+        default_fields: Vec<Field>,
+    ) -> Result<Vec<RecordBatch>, MesoError> {
+        if matches!(
+            query.find_shape,
+            FindReturnShape::Scalar | FindReturnShape::Collection
+        ) && query.find.len() != 1
+        {
+            return Err(MesoError::InvalidQuery(format!(
+                "{:?} :find shape requires exactly 1 projection element, got {}",
+                query.find_shape,
+                query.find.len()
+            )));
+        }
+
+        if let Some(ref rk) = query.return_keys {
+            if query.find_shape != FindReturnShape::Relation {
+                return Err(MesoError::InvalidQuery(
+                    ":keys/:strs/:syms can only be used with relation :find shape".into(),
+                ));
+            }
+            if rk.names().len() != default_fields.len() {
+                return Err(MesoError::InvalidQuery(format!(
+                    "Return keys count ({}) does not match :find count ({})",
+                    rk.names().len(),
+                    default_fields.len()
+                )));
+            }
+        }
+
+        if columns.len() != default_fields.len() {
+            return Err(MesoError::PlanError(format!(
+                "Output column count ({}) does not match field count ({})",
+                columns.len(),
+                default_fields.len()
+            )));
+        }
+
+        if columns.is_empty() || columns[0].is_empty() {
+            return Ok(Vec::new());
+        }
+
+        if matches!(
+            query.find_shape,
+            FindReturnShape::Scalar | FindReturnShape::Tuple
+        ) && columns[0].len() > 1
+        {
+            for col in &mut columns {
+                *col = col.slice(0, 1);
+            }
+        }
+
+        let fields: Vec<Field> = default_fields
+            .into_iter()
+            .enumerate()
+            .map(|(idx, field)| {
+                if let Some(name) = query
+                    .return_keys
+                    .as_ref()
+                    .and_then(|rk| rk.names().get(idx))
+                {
+                    Field::new(
+                        name.as_str(),
+                        field.data_type().clone(),
+                        field.is_nullable(),
+                    )
+                } else {
+                    field
+                }
+            })
+            .collect();
+
+        let mut metadata = HashMap::with_capacity(2);
+        let shape_str = match query.find_shape {
+            FindReturnShape::Relation => "relation",
+            FindReturnShape::Scalar => "scalar",
+            FindReturnShape::Collection => "collection",
+            FindReturnShape::Tuple => "tuple",
+        };
+        metadata.insert("mesodb.find_shape".to_string(), shape_str.to_string());
+        if let Some(ref rk) = query.return_keys {
+            let rk_kind = match rk {
+                ReturnKeys::Keys(_) => "keys",
+                ReturnKeys::Strs(_) => "strs",
+                ReturnKeys::Syms(_) => "syms",
+            };
+            metadata.insert("mesodb.return_keys".to_string(), rk_kind.to_string());
+        }
+
+        let schema = Arc::new(Schema::new_with_metadata(fields, metadata));
+        let batch = RecordBatch::try_new(schema, columns).map_err(MesoError::Arrow)?;
+        Ok(vec![batch])
+    }
+
+    // =========================================================================
     // Register-Level Aggregate Scan Fast-Path (Zero Relation Materialization)
     // =========================================================================
 
@@ -954,34 +1076,25 @@ impl<'a> QueryPlanner<'a> {
         let row_count: usize;
 
         if !has_ram_for_attr && !needs_val {
-            // Zero-decode mmap B+Tree leaf scan on AEVT
-            let start = AevtKey {
-                a: a_id,
-                _pad: 0,
-                e: 0,
-                v_hi: 0,
-                v_lo: 0,
-            };
-            let end = AevtKey {
-                a: a_id,
-                _pad: 0,
-                e: u64::MAX,
-                v_hi: u64::MAX,
-                v_lo: u64::MAX,
-            };
-            let kvs = self.view.aevt_index.core.range_scan(start, end)?;
-            row_count = kvs.len();
-
+            // Zero-allocation streaming visitor scan on AEVT
+            let mut count = 0usize;
             if specs.len() == 1 && specs[0].1 == AggKind::Count {
-                accs[0] = AggAccumulator::Count(row_count as i64);
+                self.view.aevt_index.for_each_attr(a_id, |_, _| {
+                    count += 1;
+                    Ok(true)
+                })?;
+                accs[0] = AggAccumulator::Count(count as i64);
             } else {
-                for (k, _) in kvs {
-                    let e_val = Value::Ref(k.e);
+                self.view.aevt_index.for_each_attr(a_id, |e_id, _| {
+                    count += 1;
+                    let e_val = Value::Ref(e_id);
                     for acc in &mut accs {
                         acc.update(&e_val);
                     }
-                }
+                    Ok(true)
+                })?;
             }
+            row_count = count;
         } else {
             let pairs = now_scan_aevt_range(self.view, active_schema, a_id, 0, u64::MAX)?;
             row_count = pairs.len();
@@ -1016,14 +1129,555 @@ impl<'a> QueryPlanner<'a> {
             arrays.push(arr);
         }
 
-        let schema = Arc::new(Schema::new(fields));
-        let batch = RecordBatch::try_new(schema, arrays).map_err(MesoError::Arrow)?;
-        Ok(Some(vec![batch]))
+        let batches = self.finalize_output_batch(query, arrays, fields)?;
+        Ok(Some(batches))
     }
 
     // =========================================================================
-    // `:in` Clause Binding & Validation
+    // MVCC-Exact RoaringTreemap Conjunction & Direct Arrow Fast Paths (Phase 6A)
     // =========================================================================
+
+    fn try_bitmap_fast_path(
+        &self,
+        query: &Query,
+        active_schema: &SchemaMap,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<RecordBatch>>, MesoError> {
+        if query.find.is_empty() || query.where_clauses.is_empty() || !query.order_by.is_empty() {
+            return Ok(None);
+        }
+
+        let mut entity_var: Option<&str> = None;
+        let mut eq_preds: Vec<(Arc<Attribute>, Value)> = Vec::new();
+        let mut fetches: Vec<(&str, Arc<Attribute>)> = Vec::new();
+        let mut fetch_vars_seen: AHashSet<&str> = AHashSet::new();
+        let mut impossible_predicate = false;
+
+        for clause in &query.where_clauses {
+            let WhereClause::DataPattern {
+                src: None,
+                e: Term::Variable(e_var),
+                a: Term::Keyword(a_kw),
+                v,
+                tx: None,
+                op: None,
+            } = clause
+            else {
+                return Ok(None);
+            };
+
+            match entity_var {
+                None => entity_var = Some(e_var.as_str()),
+                Some(prev) if prev == e_var.as_str() => {}
+                Some(_) => return Ok(None),
+            }
+
+            let a_id = active_schema
+                .get_id(a_kw)
+                .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", a_kw)))?;
+            let attr = active_schema
+                .get_by_id(a_id)
+                .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute id: {}", a_id)))?;
+
+            if is_literal_term(v) {
+                if let Some(coerced) = coerce_literal_for_attr(v, &attr.value_type) {
+                    eq_preds.push((attr, coerced));
+                } else {
+                    impossible_predicate = true;
+                }
+            } else if let Term::Variable(v_var) = v {
+                if attr.cardinality != Cardinality::One
+                    || v_var.as_str() == e_var.as_str()
+                    || !fetch_vars_seen.insert(v_var.as_str())
+                {
+                    return Ok(None);
+                }
+                fetches.push((v_var.as_str(), attr));
+            } else {
+                return Ok(None);
+            }
+        }
+
+        let Some(e_var) = entity_var else {
+            return Ok(None);
+        };
+        if eq_preds.is_empty() && !impossible_predicate {
+            return Ok(None);
+        }
+
+        // Validate `:with` variables upfront before any short-circuit
+        for wv in &query.with_vars {
+            if wv.as_str() != e_var && !fetch_vars_seen.contains(wv.as_str()) {
+                return Err(MesoError::PlanError(format!(
+                    "Unbound variable in :with: {}",
+                    wv
+                )));
+            }
+        }
+
+        // Helper to intersect sorted equality predicates into a single RoaringTreemap
+        let intersect_predicates =
+            |preds: &mut [(Arc<Attribute>, Value)]| -> Result<RoaringTreemap, MesoError> {
+                preds.sort_unstable_by_key(|(attr, val)| {
+                    self.view.bitmap_index.cardinality(attr.id, val)
+                });
+                let (first_attr, first_val) = &preds[0];
+                let mut acc = self.view.now_bitmap_for(
+                    first_attr.id,
+                    first_attr.cardinality == Cardinality::Many,
+                    first_val,
+                )?;
+                for (attr, val) in &preds[1..] {
+                    check_deadline(deadline)?;
+                    if acc.is_empty() {
+                        break;
+                    }
+                    let next = self.view.now_bitmap_for(
+                        attr.id,
+                        attr.cardinality == Cardinality::Many,
+                        val,
+                    )?;
+                    acc &= next;
+                }
+                Ok(acc)
+            };
+
+        // --- Case A: Pure Count (`[:find (count ?e) :where ...]` with m == 0) ---
+        if fetches.is_empty()
+            && query.find.len() == 1
+            && let FindSpec::Aggregate {
+                func,
+                arg,
+                param: None,
+            } = &query.find[0]
+        {
+            if arg.as_str() != e_var {
+                return Err(MesoError::PlanError(format!(
+                    "Unbound aggregate variable: {}",
+                    arg
+                )));
+            }
+            let kind = AggKind::parse(func, None)?;
+            if !matches!(kind, AggKind::Count | AggKind::CountDistinct) {
+                return Ok(None);
+            }
+
+            let default_fields = vec![Field::new(
+                format!("{}_{}", func, e_var.replace('?', "")),
+                DataType::Int64,
+                true,
+            )];
+
+            let offset = query.offset.unwrap_or(0);
+            if offset > 0 || query.limit == Some(0) {
+                let empty_col: ArrayRef = Arc::new(Int64Array::from(Vec::<i64>::new()));
+                return Ok(Some(self.finalize_output_batch(
+                    query,
+                    vec![empty_col],
+                    default_fields,
+                )?));
+            }
+
+            let count: u64 = if impossible_predicate {
+                0
+            } else if eq_preds.len() == 2 && self.view.ram_overlay.aevt.is_empty() {
+                let b1 = self
+                    .view
+                    .bitmap_index
+                    .get(eq_preds[0].0.id, &eq_preds[0].1)?;
+                let b2 = self
+                    .view
+                    .bitmap_index
+                    .get(eq_preds[1].0.id, &eq_preds[1].1)?;
+                match (b1, b2) {
+                    (Some(t1), Some(t2)) => t1.intersection_len(&t2),
+                    _ => 0,
+                }
+            } else {
+                intersect_predicates(&mut eq_preds)?.len()
+            };
+
+            let col: ArrayRef = Arc::new(Int64Array::from(vec![count as i64]));
+            return Ok(Some(self.finalize_output_batch(
+                query,
+                vec![col],
+                default_fields,
+            )?));
+        }
+
+        // Cases B & C only project plain variables
+        if !query
+            .find
+            .iter()
+            .all(|fs| matches!(fs, FindSpec::Variable(_)))
+        {
+            return Ok(None);
+        }
+
+        // Validate every `:find` variable upfront
+        for fs in &query.find {
+            if let FindSpec::Variable(v) = fs
+                && v.as_str() != e_var
+                && !fetch_vars_seen.contains(v.as_str())
+            {
+                return Err(MesoError::PlanError(format!(
+                    "Unbound variable in find: {}",
+                    v
+                )));
+            }
+        }
+
+        let offset = query.offset.unwrap_or(0);
+        let eff_limit = match (query.limit, query.find_shape) {
+            (Some(l), FindReturnShape::Scalar | FindReturnShape::Tuple) => l.min(1),
+            (Some(l), _) => l,
+            (None, FindReturnShape::Scalar | FindReturnShape::Tuple) => 1,
+            (None, _) => usize::MAX,
+        };
+
+        // --- Case B: Pure Entity ID Projection (`[:find ?e ...]` with m == 0) ---
+        if fetches.is_empty() {
+            let default_fields: Vec<Field> = query
+                .find
+                .iter()
+                .map(|_| Field::new(e_var.replace('?', ""), DataType::UInt64, true))
+                .collect();
+
+            if impossible_predicate || eff_limit == 0 {
+                let empty_cols: Vec<ArrayRef> = (0..query.find.len())
+                    .map(|_| Arc::new(UInt64Array::from(Vec::<u64>::new())) as ArrayRef)
+                    .collect();
+                return Ok(Some(self.finalize_output_batch(
+                    query,
+                    empty_cols,
+                    default_fields,
+                )?));
+            }
+
+            let treemap = intersect_predicates(&mut eq_preds)?;
+            if treemap.is_empty() || (offset as u64) >= treemap.len() {
+                let empty_cols: Vec<ArrayRef> = (0..query.find.len())
+                    .map(|_| Arc::new(UInt64Array::from(Vec::<u64>::new())) as ArrayRef)
+                    .collect();
+                return Ok(Some(self.finalize_output_batch(
+                    query,
+                    empty_cols,
+                    default_fields,
+                )?));
+            }
+
+            let primary: ArrayRef = Arc::new(UInt64Array::from_iter_values(
+                treemap.iter().skip(offset).take(eff_limit),
+            ));
+            let columns: Vec<ArrayRef> = (0..query.find.len())
+                .map(|_| Arc::clone(&primary))
+                .collect();
+            return Ok(Some(self.finalize_output_batch(
+                query,
+                columns,
+                default_fields,
+            )?));
+        }
+
+        // --- Case C: Bitmap-Seeded Attribute Join (m >= 1) ---
+        #[derive(Clone, Copy)]
+        enum FindSource {
+            Entity,
+            Fetch(usize),
+        }
+
+        let mut find_sources = Vec::with_capacity(query.find.len());
+        let mut default_fields = Vec::with_capacity(query.find.len());
+        for fs in &query.find {
+            let FindSpec::Variable(v) = fs else {
+                unreachable!();
+            };
+            if v.as_str() == e_var {
+                find_sources.push(FindSource::Entity);
+                default_fields.push(Field::new(v.replace('?', ""), DataType::UInt64, true));
+            } else {
+                let f_idx = fetches
+                    .iter()
+                    .position(|(fv, _)| *fv == v.as_str())
+                    .expect("validated fetch var");
+                find_sources.push(FindSource::Fetch(f_idx));
+                default_fields.push(Field::new(
+                    v.replace('?', ""),
+                    value_type_to_arrow_datatype(&fetches[f_idx].1.value_type),
+                    true,
+                ));
+            }
+        }
+
+        if impossible_predicate || eff_limit == 0 {
+            let empty_cols: Vec<ArrayRef> = find_sources
+                .iter()
+                .map(|src| match *src {
+                    FindSource::Entity => TypedColBuilder::new_entity(0).finish(),
+                    FindSource::Fetch(i) => {
+                        TypedColBuilder::new_for_value_type(&fetches[i].1.value_type, 0).finish()
+                    }
+                })
+                .collect();
+            return Ok(Some(self.finalize_output_batch(
+                query,
+                empty_cols,
+                default_fields,
+            )?));
+        }
+
+        let treemap = intersect_predicates(&mut eq_preds)?;
+        if treemap.is_empty() {
+            let empty_cols: Vec<ArrayRef> = find_sources
+                .iter()
+                .map(|src| match *src {
+                    FindSource::Entity => TypedColBuilder::new_entity(0).finish(),
+                    FindSource::Fetch(i) => {
+                        TypedColBuilder::new_for_value_type(&fetches[i].1.value_type, 0).finish()
+                    }
+                })
+                .collect();
+            return Ok(Some(self.finalize_output_batch(
+                query,
+                empty_cols,
+                default_fields,
+            )?));
+        }
+
+        let e_in_find_or_with = find_sources.iter().any(|s| matches!(s, FindSource::Entity))
+            || query.with_vars.iter().any(|wv| wv.as_str() == e_var);
+        let unique_in_find_or_with = fetches.iter().enumerate().any(|(i, (vname, attr))| {
+            attr.is_unique()
+                && (find_sources
+                    .iter()
+                    .any(|s| matches!(s, FindSource::Fetch(fi) if *fi == i))
+                    || query.with_vars.iter().any(|wv| wv.as_str() == *vname))
+        });
+        let needs_dedup = !e_in_find_or_with && !unique_in_find_or_with;
+
+        let cap = (treemap.len() as usize).min(eff_limit).min(65_536);
+        let ram_eavt_empty = self.view.ram_overlay.eavt.is_empty();
+
+        // Ultra-fast specialized path for single-String dedup projection (e.g. Bench #5):
+        // avoids allocating intermediate `Value` or `Vec<Value>` per row.
+        if needs_dedup
+            && query.with_vars.is_empty()
+            && find_sources.len() == 1
+            && let FindSource::Fetch(proj_idx) = find_sources[0]
+            && matches!(
+                fetches[proj_idx].1.value_type,
+                ValueType::String | ValueType::Keyword
+            )
+        {
+            let mut str_builder = StringBuilder::with_capacity(cap, cap * 16);
+            let mut seen_strs: AHashSet<String> = AHashSet::with_capacity(cap);
+            let mut matched_seen = 0usize;
+            let mut emitted = 0usize;
+            let proj_attr_id = fetches[proj_idx].1.id;
+
+            'entity_str: for (iter_idx, e) in treemap.iter().enumerate() {
+                if (iter_idx & 0xFF) == 0 {
+                    check_deadline(deadline)?;
+                }
+
+                // Verify existence of any non-projected fetch attributes first
+                for (fi, (_, attr)) in fetches.iter().enumerate() {
+                    if fi == proj_idx {
+                        continue;
+                    }
+                    if !self.now_has_one_fast(e, attr.id, ram_eavt_empty)? {
+                        continue 'entity_str;
+                    }
+                }
+
+                // Probe projected string/keyword attribute with zero-alloc SSO path
+                let owned_opt: Option<String>;
+                let cell_storage: CellValue;
+                let str_ref: &str;
+                if !ram_eavt_empty
+                    && let Some(ram_entry) = self.view.ram_overlay.eavt.get(&(e, proj_attr_id, 0))
+                {
+                    match ram_entry {
+                        Some(Value::String(s) | Value::Keyword(s)) => {
+                            str_ref = s.as_str();
+                        }
+                        _ => continue 'entity_str,
+                    }
+                } else {
+                    let Some(cell) = self.view.eavt_index.get_one_cell(e, proj_attr_id)? else {
+                        continue 'entity_str;
+                    };
+                    if cell.inline_len != INLINE_LEN_OVERFLOW
+                        && (cell.type_tag == TAG_STRING || cell.type_tag == TAG_KEYWORD)
+                    {
+                        let len = cell.inline_len as usize;
+                        if len > INLINE_SSO_CAP {
+                            return Err(MesoError::CorruptedData(format!(
+                                "CellValue inline_len {} exceeds INLINE_SSO_CAP ({})",
+                                len, INLINE_SSO_CAP
+                            )));
+                        }
+                        cell_storage = cell;
+                        str_ref =
+                            std::str::from_utf8(&cell_storage.payload[..len]).map_err(|_| {
+                                MesoError::CorruptedData("Invalid UTF-8 in inline CellValue".into())
+                            })?;
+                    } else {
+                        match self.view.eavt_index.core.decode_value(&cell)? {
+                            Value::String(s) | Value::Keyword(s) => {
+                                owned_opt = Some(s);
+                                str_ref = owned_opt.as_deref().unwrap();
+                            }
+                            _ => continue 'entity_str,
+                        }
+                    }
+                }
+
+                if seen_strs.contains(str_ref) {
+                    continue 'entity_str;
+                }
+                seen_strs.insert(str_ref.to_string());
+
+                if matched_seen < offset {
+                    matched_seen += 1;
+                    continue 'entity_str;
+                }
+                str_builder.append_value(str_ref);
+                matched_seen += 1;
+                emitted += 1;
+                if emitted >= eff_limit {
+                    break;
+                }
+            }
+
+            let col: ArrayRef = Arc::new(str_builder.finish());
+            return Ok(Some(self.finalize_output_batch(
+                query,
+                vec![col],
+                default_fields,
+            )?));
+        }
+
+        // General Case C path: typed Arrow builders for all ValueTypes with optional dedup
+        let mut builders: Vec<TypedColBuilder> = find_sources
+            .iter()
+            .map(|src| match *src {
+                FindSource::Entity => TypedColBuilder::new_entity(cap),
+                FindSource::Fetch(i) => {
+                    TypedColBuilder::new_for_value_type(&fetches[i].1.value_type, cap)
+                }
+            })
+            .collect();
+
+        // Dedup key fetch indices (projected fetch cols + `:with` fetch cols) when `needs_dedup`
+        let mut dedup_fetch_indices: Vec<usize> = Vec::new();
+        if needs_dedup {
+            for src in &find_sources {
+                if let FindSource::Fetch(fi) = *src
+                    && !dedup_fetch_indices.contains(&fi)
+                {
+                    dedup_fetch_indices.push(fi);
+                }
+            }
+            for wv in &query.with_vars {
+                if let Some(fi) = fetches.iter().position(|(fv, _)| *fv == wv.as_str())
+                    && !dedup_fetch_indices.contains(&fi)
+                {
+                    dedup_fetch_indices.push(fi);
+                }
+            }
+        }
+
+        let mut seen_tuples: AHashSet<Vec<Value>> = if needs_dedup {
+            AHashSet::with_capacity(cap)
+        } else {
+            AHashSet::new()
+        };
+        let mut probed: Vec<ProbedCell<'_>> = Vec::with_capacity(fetches.len());
+        let mut dedup_key: Vec<Value> = Vec::with_capacity(dedup_fetch_indices.len());
+        let mut matched_seen = 0usize;
+        let mut emitted = 0usize;
+
+        'entity_loop: for (iter_idx, e) in treemap.iter().enumerate() {
+            if (iter_idx & 0xFF) == 0 {
+                check_deadline(deadline)?;
+            }
+
+            probed.clear();
+            for (_, attr) in &fetches {
+                if !ram_eavt_empty
+                    && let Some(ram_entry) = self.view.ram_overlay.eavt.get(&(e, attr.id, 0))
+                {
+                    match ram_entry {
+                        Some(v) => probed.push(ProbedCell::Ram(v)),
+                        None => continue 'entity_loop,
+                    }
+                } else {
+                    let Some(cell) = self.view.eavt_index.get_one_cell(e, attr.id)? else {
+                        continue 'entity_loop;
+                    };
+                    probed.push(ProbedCell::Disk(cell));
+                }
+            }
+
+            if needs_dedup {
+                dedup_key.clear();
+                for &fi in &dedup_fetch_indices {
+                    let val = match &probed[fi] {
+                        ProbedCell::Ram(v) => (*v).clone(),
+                        ProbedCell::Disk(cell) => self.view.eavt_index.core.decode_value(cell)?,
+                    };
+                    dedup_key.push(val);
+                }
+                if !seen_tuples.insert(dedup_key.clone()) {
+                    continue 'entity_loop;
+                }
+            }
+
+            if matched_seen < offset {
+                matched_seen += 1;
+                continue 'entity_loop;
+            }
+
+            for (builder, src) in builders.iter_mut().zip(find_sources.iter()) {
+                match *src {
+                    FindSource::Entity => builder.append_entity(e),
+                    FindSource::Fetch(fi) => match &probed[fi] {
+                        ProbedCell::Ram(v) => builder.append_value(v)?,
+                        ProbedCell::Disk(cell) => {
+                            builder.append_disk_cell(cell, self.view)?;
+                        }
+                    },
+                }
+            }
+
+            matched_seen += 1;
+            emitted += 1;
+            if emitted >= eff_limit {
+                break;
+            }
+        }
+
+        let columns: Vec<ArrayRef> = builders.into_iter().map(TypedColBuilder::finish).collect();
+        Ok(Some(self.finalize_output_batch(
+            query,
+            columns,
+            default_fields,
+        )?))
+    }
+
+    #[inline]
+    fn now_has_one_fast(
+        &self,
+        e: EntityId,
+        a: AttributeId,
+        ram_eavt_empty: bool,
+    ) -> Result<bool, MesoError> {
+        if !ram_eavt_empty && let Some(ram_entry) = self.view.ram_overlay.eavt.get(&(e, a, 0)) {
+            return Ok(ram_entry.is_some());
+        }
+        Ok(self.view.eavt_index.get_one_cell(e, a)?.is_some())
+    }
 
     #[allow(clippy::type_complexity)]
     fn bind_in_clause(
@@ -5407,4 +6061,234 @@ fn compute_rule_strata(
     }
 
     state.strata
+}
+
+// =============================================================================
+// Typed Arrow Column Builders for Zero-Boxing Bitmap Fast Paths
+// =============================================================================
+
+enum ProbedCell<'a> {
+    Ram(&'a Value),
+    Disk(CellValue),
+}
+
+fn value_type_to_arrow_datatype(vt: &ValueType) -> DataType {
+    match vt {
+        ValueType::Boolean => DataType::Boolean,
+        ValueType::Int64 => DataType::Int64,
+        ValueType::Float64 => DataType::Float64,
+        ValueType::String | ValueType::Keyword => DataType::Utf8,
+        ValueType::Ref => DataType::UInt64,
+        ValueType::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, None),
+        ValueType::Uuid => DataType::FixedSizeBinary(16),
+        ValueType::Decimal => DataType::FixedSizeBinary(17),
+        ValueType::Bytes => DataType::Binary,
+    }
+}
+
+enum TypedColBuilder {
+    Bool(BooleanBuilder),
+    Int64(Int64Builder),
+    Float64(Float64Builder),
+    Utf8(StringBuilder),
+    UInt64(UInt64Builder),
+    Timestamp(TimestampMicrosecondBuilder),
+    Uuid(FixedSizeBinaryBuilder),
+    Decimal(FixedSizeBinaryBuilder),
+    Bytes(BinaryBuilder),
+}
+
+impl TypedColBuilder {
+    fn new_entity(cap: usize) -> Self {
+        TypedColBuilder::UInt64(UInt64Builder::with_capacity(cap))
+    }
+
+    fn new_for_value_type(vt: &ValueType, cap: usize) -> Self {
+        match vt {
+            ValueType::Boolean => TypedColBuilder::Bool(BooleanBuilder::with_capacity(cap)),
+            ValueType::Int64 => TypedColBuilder::Int64(Int64Builder::with_capacity(cap)),
+            ValueType::Float64 => TypedColBuilder::Float64(Float64Builder::with_capacity(cap)),
+            ValueType::String | ValueType::Keyword => {
+                TypedColBuilder::Utf8(StringBuilder::with_capacity(cap, cap * 16))
+            }
+            ValueType::Ref => TypedColBuilder::UInt64(UInt64Builder::with_capacity(cap)),
+            ValueType::Timestamp => {
+                TypedColBuilder::Timestamp(TimestampMicrosecondBuilder::with_capacity(cap))
+            }
+            ValueType::Uuid => {
+                TypedColBuilder::Uuid(FixedSizeBinaryBuilder::with_capacity(cap, 16))
+            }
+            ValueType::Decimal => {
+                TypedColBuilder::Decimal(FixedSizeBinaryBuilder::with_capacity(cap, 17))
+            }
+            ValueType::Bytes => TypedColBuilder::Bytes(BinaryBuilder::with_capacity(cap, cap * 16)),
+        }
+    }
+
+    #[inline]
+    fn append_entity(&mut self, e: EntityId) {
+        if let TypedColBuilder::UInt64(b) = self {
+            b.append_value(e);
+        }
+    }
+
+    fn append_value(&mut self, v: &Value) -> Result<(), MesoError> {
+        match (self, v) {
+            (TypedColBuilder::Bool(b), Value::Boolean(val)) => b.append_value(*val),
+            (TypedColBuilder::Int64(b), Value::Int64(val)) => b.append_value(*val),
+            (TypedColBuilder::Float64(b), Value::Float64(val)) => {
+                b.append_value(canonicalize_f64(*val));
+            }
+            (TypedColBuilder::Utf8(b), Value::String(s) | Value::Keyword(s)) => {
+                b.append_value(s.as_str());
+            }
+            (TypedColBuilder::UInt64(b), Value::Ref(r)) => b.append_value(*r),
+            (TypedColBuilder::Timestamp(b), Value::Timestamp(ts)) => b.append_value(*ts),
+            (TypedColBuilder::Uuid(b), Value::Uuid(u)) => {
+                b.append_value(u).map_err(MesoError::Arrow)?;
+            }
+            (TypedColBuilder::Decimal(b), Value::Decimal { mantissa, scale }) => {
+                let encoded = encode_decimal_bytes(*mantissa, *scale);
+                b.append_value(encoded).map_err(MesoError::Arrow)?;
+            }
+            (TypedColBuilder::Bytes(b), Value::Bytes(bytes)) => b.append_value(bytes.as_slice()),
+            _ => {
+                return Err(MesoError::CorruptedData(format!(
+                    "Unexpected Value variant for typed Arrow builder: {:?}",
+                    v
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn append_disk_cell(&mut self, cell: &CellValue, view: &WorldView) -> Result<(), MesoError> {
+        match (self, cell.type_tag) {
+            (TypedColBuilder::Bool(b), TAG_BOOL) => {
+                if cell.inline_len != 1 {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Invalid inline_len {} for Boolean",
+                        cell.inline_len
+                    )));
+                }
+                b.append_value(cell.payload[0] != 0);
+                Ok(())
+            }
+            (TypedColBuilder::Int64(b), TAG_INT64) => {
+                if cell.inline_len != 8 {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Invalid inline_len {} for Int64",
+                        cell.inline_len
+                    )));
+                }
+                let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
+                b.append_value(i64::from_le_bytes(bytes));
+                Ok(())
+            }
+            (TypedColBuilder::Float64(b), TAG_FLOAT64) => {
+                if cell.inline_len != 8 {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Invalid inline_len {} for Float64",
+                        cell.inline_len
+                    )));
+                }
+                let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
+                b.append_value(canonicalize_f64(f64::from_le_bytes(bytes)));
+                Ok(())
+            }
+            (TypedColBuilder::UInt64(b), TAG_REF) => {
+                if cell.inline_len != 8 {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Invalid inline_len {} for Ref",
+                        cell.inline_len
+                    )));
+                }
+                let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
+                b.append_value(u64::from_le_bytes(bytes));
+                Ok(())
+            }
+            (TypedColBuilder::Timestamp(b), TAG_TIMESTAMP) => {
+                if cell.inline_len != 8 {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Invalid inline_len {} for Timestamp",
+                        cell.inline_len
+                    )));
+                }
+                let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
+                b.append_value(i64::from_le_bytes(bytes));
+                Ok(())
+            }
+            (TypedColBuilder::Uuid(b), TAG_UUID) => {
+                if cell.inline_len != 16 {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Invalid inline_len {} for Uuid",
+                        cell.inline_len
+                    )));
+                }
+                b.append_value(&cell.payload[0..16])
+                    .map_err(MesoError::Arrow)?;
+                Ok(())
+            }
+            (TypedColBuilder::Decimal(b), TAG_DECIMAL) => {
+                if cell.inline_len != 17 {
+                    return Err(MesoError::CorruptedData(format!(
+                        "Invalid inline_len {} for Decimal",
+                        cell.inline_len
+                    )));
+                }
+                let _ = decode_decimal_bytes(&cell.payload[0..17])?;
+                b.append_value(&cell.payload[0..17])
+                    .map_err(MesoError::Arrow)?;
+                Ok(())
+            }
+            (TypedColBuilder::Utf8(b), TAG_STRING | TAG_KEYWORD)
+                if cell.inline_len != INLINE_LEN_OVERFLOW =>
+            {
+                let len = cell.inline_len as usize;
+                if len > INLINE_SSO_CAP {
+                    return Err(MesoError::CorruptedData(format!(
+                        "CellValue inline_len {} exceeds INLINE_SSO_CAP ({})",
+                        len, INLINE_SSO_CAP
+                    )));
+                }
+                let s = std::str::from_utf8(&cell.payload[..len]).map_err(|_| {
+                    MesoError::CorruptedData(
+                        "Invalid UTF-8 in inline String/Keyword CellValue".into(),
+                    )
+                })?;
+                b.append_value(s);
+                Ok(())
+            }
+            (TypedColBuilder::Bytes(b), TAG_BYTES) if cell.inline_len != INLINE_LEN_OVERFLOW => {
+                let len = cell.inline_len as usize;
+                if len > INLINE_SSO_CAP {
+                    return Err(MesoError::CorruptedData(format!(
+                        "CellValue inline_len {} exceeds INLINE_SSO_CAP ({})",
+                        len, INLINE_SSO_CAP
+                    )));
+                }
+                b.append_value(&cell.payload[..len]);
+                Ok(())
+            }
+            (builder, _) => {
+                let decoded = view.eavt_index.core.decode_value(cell)?;
+                builder.append_value(&decoded)
+            }
+        }
+    }
+
+    fn finish(self) -> ArrayRef {
+        match self {
+            TypedColBuilder::Bool(mut b) => Arc::new(b.finish()),
+            TypedColBuilder::Int64(mut b) => Arc::new(b.finish()),
+            TypedColBuilder::Float64(mut b) => Arc::new(b.finish()),
+            TypedColBuilder::Utf8(mut b) => Arc::new(b.finish()),
+            TypedColBuilder::UInt64(mut b) => Arc::new(b.finish()),
+            TypedColBuilder::Timestamp(mut b) => Arc::new(b.finish()),
+            TypedColBuilder::Uuid(mut b) => Arc::new(b.finish()),
+            TypedColBuilder::Decimal(mut b) => Arc::new(b.finish()),
+            TypedColBuilder::Bytes(mut b) => Arc::new(b.finish()),
+        }
+    }
 }

@@ -3,6 +3,7 @@
 use ahash::{AHashMap, AHashSet};
 use arrow::{array::Array, record_batch::RecordBatch};
 use parking_lot::RwLock;
+use roaring::RoaringTreemap;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::create_dir_all,
@@ -2557,7 +2558,57 @@ impl WorldView {
         })
     }
 
+    pub fn now_bitmap_for(
+        &self,
+        a: AttributeId,
+        is_many: bool,
+        v: &Value,
+    ) -> Result<RoaringTreemap> {
+        let mut treemap = self.bitmap_index.get(a, v)?.unwrap_or_default();
+        if self.ram_overlay.aevt.is_empty() {
+            return Ok(treemap);
+        }
+
+        if !is_many {
+            for (&(_, e, _), opt_val) in self
+                .ram_overlay
+                .aevt
+                .range((a, 0, 0)..=(a, u64::MAX, u128::MAX))
+            {
+                if opt_val.as_ref() == Some(v) {
+                    treemap.insert(e);
+                } else {
+                    treemap.remove(e);
+                }
+            }
+        } else {
+            let h = hash_value(v);
+            for (&(_, e, key_h), opt_val) in self
+                .ram_overlay
+                .aevt
+                .range((a, 0, 0)..=(a, u64::MAX, u128::MAX))
+            {
+                if key_h == h {
+                    match opt_val {
+                        Some(val) if val == v => {
+                            treemap.insert(e);
+                        }
+                        None => {
+                            treemap.remove(e);
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+
+        Ok(treemap)
+    }
+
     pub fn now_get_one(&self, e: EntityId, a: AttributeId) -> Result<Option<Value>> {
+        if self.ram_overlay.eavt.is_empty() {
+            return self.eavt_index.get_one(e, a);
+        }
         match self.ram_overlay.eavt.get(&(e, a, 0)) {
             Some(Some(v)) => Ok(Some(v.clone())),
             Some(None) => Ok(None),
@@ -2566,6 +2617,9 @@ impl WorldView {
     }
 
     pub fn now_get_many(&self, e: EntityId, a: AttributeId) -> Result<Vec<Value>> {
+        if self.ram_overlay.eavt.is_empty() {
+            return self.eavt_index.get_many(e, a);
+        }
         let mut set: AHashSet<Value> = self.eavt_index.get_many(e, a)?.into_iter().collect();
         for (&(_, _, v_hash), opt_v) in self.ram_overlay.eavt.range((e, a, 0)..=(e, a, u128::MAX)) {
             match opt_v {
@@ -2581,6 +2635,9 @@ impl WorldView {
     }
 
     pub fn now_scan_entity(&self, e: EntityId) -> Result<Vec<(AttributeId, Value)>> {
+        if self.ram_overlay.eavt.is_empty() {
+            return self.eavt_index.scan_entity(e);
+        }
         let mut merged: BTreeMap<(AttributeId, u128), Value> = BTreeMap::new();
         for (a, v) in self.eavt_index.scan_entity(e)? {
             let h = if self.is_card_many(a) {
@@ -2618,6 +2675,9 @@ impl WorldView {
         if start_e > end_e {
             return Ok(Vec::new());
         }
+        if self.ram_overlay.aevt.is_empty() {
+            return self.eavt_index.range_scan_entities(start_e, end_e, a);
+        }
         let is_many = self.is_card_many(a);
         let mut merged: BTreeMap<(EntityId, u128), Value> = BTreeMap::new();
 
@@ -2645,6 +2705,9 @@ impl WorldView {
     }
 
     pub fn now_get_avet_exact(&self, a: AttributeId, v: &Value) -> Result<Vec<EntityId>> {
+        if self.ram_overlay.avet.is_empty() && self.ram_overlay.eavt.is_empty() {
+            return self.avet_index.get_exact(a, v);
+        }
         let mut entities: BTreeSet<EntityId> =
             self.avet_index.get_exact(a, v)?.into_iter().collect();
 
@@ -2687,6 +2750,9 @@ impl WorldView {
         if v_min > v_max {
             return Ok(Vec::new());
         }
+        if self.ram_overlay.avet.is_empty() && self.ram_overlay.eavt.is_empty() {
+            return self.avet_index.range_scan_values(a, v_min, v_max);
+        }
 
         let mut merged: BTreeMap<(u64, u64, EntityId), Value> = BTreeMap::new();
         for (e, v) in self.avet_index.range_scan_values(a, v_min, v_max)? {
@@ -2728,6 +2794,9 @@ impl WorldView {
         target_e: EntityId,
         a: AttributeId,
     ) -> Result<Vec<EntityId>> {
+        if self.ram_overlay.vaet.is_empty() && self.ram_overlay.eavt.is_empty() {
+            return self.vaet_index.get_reverse_refs(target_e, a);
+        }
         let mut sources: BTreeSet<EntityId> = self
             .vaet_index
             .get_reverse_refs(target_e, a)?
