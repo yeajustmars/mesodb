@@ -460,6 +460,67 @@ pub fn hash_join_with_deadline(
     // Build hash table on the smaller side, probe with the larger side,
     // while always emitting columns in `[left.vars..., right_only_vars...]` order.
     let mut out = Relation::with_capacity(out_vars, left.rows.max(right.rows));
+
+    // Unboxed single-column u64 intrusive-chain hash join (zero bucket Vec allocations).
+    if shared_left_idx.len() == 1 {
+        let (l_join_col, r_join_col) = (shared_left_idx[0], shared_right_idx[0]);
+        let build_left = left.rows <= right.rows;
+        let (build_rel, build_col, probe_rel, probe_col) = if build_left {
+            (left, l_join_col, right, r_join_col)
+        } else {
+            (right, r_join_col, left, l_join_col)
+        };
+
+        if build_rel.rows < (u32::MAX as usize)
+            && (0..build_rel.rows)
+                .all(|r| value_as_entity_id(&build_rel.row(r)[build_col]).is_some())
+        {
+            let mut head: AHashMap<u64, u32> = AHashMap::with_capacity(build_rel.rows);
+            let mut next: Vec<u32> = vec![u32::MAX; build_rel.rows];
+
+            // Reverse insertion preserves ascending `0..build_rel.rows` order during chain walks.
+            for br in (0..build_rel.rows).rev() {
+                if (br & 0xFF) == 0 {
+                    check_deadline(deadline)?;
+                }
+                let k = value_as_entity_id(&build_rel.row(br)[build_col]).unwrap();
+                if let Some(prev) = head.insert(k, br as u32) {
+                    next[br] = prev;
+                }
+            }
+
+            let mut emit_count: usize = 0;
+            for pr in 0..probe_rel.rows {
+                if (pr & 0xFF) == 0 {
+                    check_deadline(deadline)?;
+                }
+                let probe_slice = probe_rel.row(pr);
+                let Some(k) = value_as_entity_id(&probe_slice[probe_col]) else {
+                    continue;
+                };
+                let mut cur = head.get(&k).copied().unwrap_or(u32::MAX);
+                while cur != u32::MAX {
+                    if (emit_count & 0xFF) == 0 {
+                        check_deadline(deadline)?;
+                    }
+                    emit_count = emit_count.wrapping_add(1);
+                    let (l_slice, r_slice) = if build_left {
+                        (build_rel.row(cur as usize), probe_slice)
+                    } else {
+                        (probe_slice, build_rel.row(cur as usize))
+                    };
+                    out.data.extend_from_slice(l_slice);
+                    for &ri in &right_only_idx {
+                        out.data.push(r_slice[ri].clone());
+                    }
+                    out.rows += 1;
+                    cur = next[cur as usize];
+                }
+            }
+            return Ok(out);
+        }
+    }
+
     let mut row_buf = Vec::with_capacity(out_width);
 
     if left.rows <= right.rows {
@@ -2082,6 +2143,12 @@ pub struct ProjectedOutput {
     pub rows: Vec<Vec<Value>>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ProjectedColumns {
+    pub col_names: Vec<String>,
+    pub cols: Vec<Vec<Value>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn materialize_query_output(
     find_specs: &[FindSpec],
@@ -2097,7 +2164,7 @@ pub fn materialize_query_output(
         find: find_specs.to_vec(),
         ..Default::default()
     };
-    let projected = project_query_rows(
+    let projected = project_query_columns(
         &dummy_query,
         rel,
         interner,
@@ -2106,9 +2173,10 @@ pub fn materialize_query_output(
         format,
         as_of,
         as_of_tx,
+        false,
         None,
     )?;
-    rows_to_record_batches(&projected)
+    columns_to_record_batches(&projected)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2123,13 +2191,61 @@ pub fn project_query_rows(
     as_of_tx: Option<u64>,
     deadline: Option<Instant>,
 ) -> Result<ProjectedOutput, MesoError> {
+    let projected = project_query_columns(
+        query,
+        rel,
+        interner,
+        view,
+        active_schema,
+        format,
+        as_of,
+        as_of_tx,
+        false,
+        deadline,
+    )?;
+    let num_rows = projected.cols.first().map_or(0, Vec::len);
+    if num_rows == 0 {
+        return Ok(ProjectedOutput {
+            col_names: projected.col_names,
+            rows: Vec::new(),
+        });
+    }
+    let num_cols = projected.cols.len();
+    let mut col_iters: Vec<_> = projected.cols.into_iter().map(Vec::into_iter).collect();
+    let mut rows = Vec::with_capacity(num_rows);
+    for _ in 0..num_rows {
+        let mut row = Vec::with_capacity(num_cols);
+        for it in &mut col_iters {
+            row.push(it.next().unwrap());
+        }
+        rows.push(row);
+    }
+    Ok(ProjectedOutput {
+        col_names: projected.col_names,
+        rows,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn project_query_columns(
+    query: &Query,
+    rel: &Relation,
+    interner: &VarInterner,
+    view: &WorldView,
+    active_schema: &SchemaMap,
+    format: &OutputFormat,
+    as_of: Option<i64>,
+    as_of_tx: Option<u64>,
+    skip_dedup: bool,
+    deadline: Option<Instant>,
+) -> Result<ProjectedColumns, MesoError> {
     check_deadline(deadline)?;
 
     let find_specs = &query.find;
     if find_specs.is_empty() {
-        return Ok(ProjectedOutput {
+        return Ok(ProjectedColumns {
             col_names: Vec::new(),
-            rows: Vec::new(),
+            cols: Vec::new(),
         });
     }
 
@@ -2301,9 +2417,9 @@ pub fn project_query_rows(
         }
 
         if rel.is_empty() {
-            return Ok(ProjectedOutput {
+            return Ok(ProjectedColumns {
                 col_names,
-                rows: Vec::new(),
+                cols: Vec::new(),
             });
         }
 
@@ -2343,32 +2459,82 @@ pub fn project_query_rows(
             });
         }
 
-        let mut unique_rows: Vec<usize> = Vec::with_capacity(row_order.len());
-        if key_col_indices.is_empty() {
-            unique_rows.push(row_order[0]);
+        let unique_rows: Vec<usize> = if key_col_indices.is_empty() {
+            vec![row_order[0]]
+        } else if skip_dedup || row_order.len() <= 1 {
+            row_order
         } else {
-            let mut seen: AHashSet<Vec<Value>> = AHashSet::with_capacity(row_order.len());
-            let mut key_buf = Vec::with_capacity(key_col_indices.len());
-            for (idx, &r) in row_order.iter().enumerate() {
-                if (idx & 0xFF) == 0 {
-                    check_deadline(deadline)?;
+            let mut out_rows = Vec::with_capacity(row_order.len());
+            match key_col_indices.as_slice() {
+                [c0] => {
+                    let mut seen: AHashSet<&Value> = AHashSet::with_capacity(row_order.len());
+                    for (idx, &r) in row_order.iter().enumerate() {
+                        if (idx & 0xFF) == 0 {
+                            check_deadline(deadline)?;
+                        }
+                        if seen.insert(&rel.row(r)[*c0]) {
+                            out_rows.push(r);
+                        }
+                    }
                 }
-                let row = rel.row(r);
-                key_buf.clear();
-                for &ci in &key_col_indices {
-                    key_buf.push(row[ci].clone());
+                [c0, c1] => {
+                    let mut seen: AHashSet<(&Value, &Value)> =
+                        AHashSet::with_capacity(row_order.len());
+                    for (idx, &r) in row_order.iter().enumerate() {
+                        if (idx & 0xFF) == 0 {
+                            check_deadline(deadline)?;
+                        }
+                        let row = rel.row(r);
+                        if seen.insert((&row[*c0], &row[*c1])) {
+                            out_rows.push(r);
+                        }
+                    }
                 }
-                if seen.insert(key_buf.clone()) {
-                    unique_rows.push(r);
+                [c0, c1, c2] => {
+                    let mut seen: AHashSet<(&Value, &Value, &Value)> =
+                        AHashSet::with_capacity(row_order.len());
+                    for (idx, &r) in row_order.iter().enumerate() {
+                        if (idx & 0xFF) == 0 {
+                            check_deadline(deadline)?;
+                        }
+                        let row = rel.row(r);
+                        if seen.insert((&row[*c0], &row[*c1], &row[*c2])) {
+                            out_rows.push(r);
+                        }
+                    }
+                }
+                _ => {
+                    let mut seen: AHashSet<Box<[&Value]>> =
+                        AHashSet::with_capacity(row_order.len());
+                    let mut key_buf: Vec<&Value> = Vec::with_capacity(key_col_indices.len());
+                    for (idx, &r) in row_order.iter().enumerate() {
+                        if (idx & 0xFF) == 0 {
+                            check_deadline(deadline)?;
+                        }
+                        let row = rel.row(r);
+                        key_buf.clear();
+                        for &ci in &key_col_indices {
+                            key_buf.push(&row[ci]);
+                        }
+                        if !seen.contains(key_buf.as_slice()) {
+                            seen.insert(key_buf.as_slice().into());
+                            out_rows.push(r);
+                        }
+                    }
                 }
             }
-        }
+            out_rows
+        };
 
         let offset = query.offset.unwrap_or(0);
         let mut surviving: Vec<usize> = if offset >= unique_rows.len() {
             Vec::new()
+        } else if offset > 0 {
+            let mut v = unique_rows;
+            v.drain(0..offset);
+            v
         } else {
-            unique_rows.into_iter().skip(offset).collect()
+            unique_rows
         };
         if let Some(lim) = query.limit {
             surviving.truncate(lim);
@@ -2381,9 +2547,9 @@ pub fn project_query_rows(
         }
 
         if surviving.is_empty() {
-            return Ok(ProjectedOutput {
+            return Ok(ProjectedColumns {
                 col_names,
-                rows: Vec::new(),
+                cols: Vec::new(),
             });
         }
 
@@ -2428,16 +2594,10 @@ pub fn project_query_rows(
             }
         }
 
-        let mut rows = Vec::with_capacity(num_out);
-        for r in 0..num_out {
-            let mut row = Vec::with_capacity(col_data.len());
-            for col in &col_data {
-                row.push(col[r].clone());
-            }
-            rows.push(row);
-        }
-
-        return Ok(ProjectedOutput { col_names, rows });
+        return Ok(ProjectedColumns {
+            col_names,
+            cols: col_data,
+        });
     }
 
     // --- Aggregation Path ---
@@ -2488,34 +2648,31 @@ pub fn project_query_rows(
 
     if rel.is_empty() {
         if has_grouping {
-            return Ok(ProjectedOutput {
+            return Ok(ProjectedColumns {
                 col_names,
-                rows: Vec::new(),
+                cols: Vec::new(),
             });
         }
         let all_counts = agg_specs
             .iter()
             .all(|(k, _)| matches!(k, AggKind::Count | AggKind::CountDistinct));
         if !all_counts {
-            return Ok(ProjectedOutput {
+            return Ok(ProjectedColumns {
                 col_names,
-                rows: Vec::new(),
+                cols: Vec::new(),
             });
         }
 
         let offset = query.offset.unwrap_or(0);
         if offset > 0 || query.limit == Some(0) {
-            return Ok(ProjectedOutput {
+            return Ok(ProjectedColumns {
                 col_names,
-                rows: Vec::new(),
+                cols: Vec::new(),
             });
         }
 
-        let row = vec![Value::Int64(0); resolved_finds.len()];
-        return Ok(ProjectedOutput {
-            col_names,
-            rows: vec![row],
-        });
+        let cols = vec![vec![Value::Int64(0)]; resolved_finds.len()];
+        return Ok(ProjectedColumns { col_names, cols });
     }
 
     // Datomic pre-aggregation set deduplication over (group_vars ∪ agg_arg_vars ∪ with_vars)
@@ -2628,9 +2785,9 @@ pub fn project_query_rows(
     }
 
     if valid_groups.is_empty() {
-        return Ok(ProjectedOutput {
+        return Ok(ProjectedColumns {
             col_names,
-            rows: Vec::new(),
+            cols: Vec::new(),
         });
     }
 
@@ -2699,16 +2856,32 @@ pub fn project_query_rows(
         }
     }
 
-    let mut rows = Vec::with_capacity(num_out);
-    for r in 0..num_out {
-        let mut row = Vec::with_capacity(col_data.len());
-        for col in &col_data {
-            row.push(col[r].clone());
-        }
-        rows.push(row);
+    Ok(ProjectedColumns {
+        col_names,
+        cols: col_data,
+    })
+}
+
+pub fn columns_to_record_batches(
+    projected: &ProjectedColumns,
+) -> Result<Vec<RecordBatch>, MesoError> {
+    if projected.col_names.is_empty() || projected.cols.is_empty() || projected.cols[0].is_empty() {
+        return Ok(Vec::new());
     }
 
-    Ok(ProjectedOutput { col_names, rows })
+    let num_cols = projected.col_names.len();
+    let mut fields = Vec::with_capacity(num_cols);
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(num_cols);
+
+    for c in 0..num_cols {
+        let (field, arr) = values_to_arrow_column(&projected.col_names[c], &projected.cols[c])?;
+        fields.push(field);
+        arrays.push(arr);
+    }
+
+    let schema = Arc::new(Schema::new(fields));
+    let batch = RecordBatch::try_new(schema, arrays).map_err(MesoError::Arrow)?;
+    Ok(vec![batch])
 }
 
 pub fn rows_to_record_batches(projected: &ProjectedOutput) -> Result<Vec<RecordBatch>, MesoError> {

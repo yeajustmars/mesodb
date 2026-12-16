@@ -2688,3 +2688,860 @@ fn tc_collect_rule_call_sites_nested_clauses() {
     assert!(unused.is_empty());
     assert!(!super::clauses_contain_subquery(&clauses));
 }
+
+// =============================================================================
+// Phase 6C Section 4 Mandatory Unit & Integration Tests
+// =============================================================================
+
+#[test]
+fn test_phase6c_dag_vs_cycle_1plus_hop_reflexivity_and_variants() {
+    let run_rules = |view: &WorldView, rules_str: &str, q: &str| -> (Query, Vec<RecordBatch>) {
+        let rs = parser::parse_ruleset(rules_str).unwrap();
+        let ast = parser::parse_query(q).unwrap();
+        let batches =
+            QueryPlanner::new(view, OutputFormat::Arrow, None, None, false, Some(rs), &[])
+                .execute_sync(&ast)
+                .unwrap();
+        (ast, batches)
+    };
+
+    let collect_refs = |batches: &[RecordBatch], col: &str| -> BTreeSet<u64> {
+        formatter::to_native(batches)
+            .unwrap()
+            .into_iter()
+            .map(|r| match r.get(col) {
+                Some(Value::Ref(id)) => *id,
+                other => panic!("Expected Ref for {col}, got {other:?}"),
+            })
+            .collect()
+    };
+
+    let collect_pairs = |batches: &[RecordBatch], c0: &str, c1: &str| -> BTreeSet<(u64, u64)> {
+        formatter::to_native(batches)
+            .unwrap()
+            .into_iter()
+            .map(|r| match (r.get(c0), r.get(c1)) {
+                (Some(Value::Ref(a)), Some(Value::Ref(b))) => (*a, *b),
+                other => panic!("Expected Ref pair ({c0}, {c1}), got {other:?}"),
+            })
+            .collect()
+    };
+
+    let reach_rules = r#"
+        [[(reachable ?x ?y) [?x :edge/to ?y]]
+         [(reachable ?x ?z) [?x :edge/to ?y] (reachable ?y ?z)]]
+    "#;
+    let left_rec_rules = r#"
+        [[(reach_l ?x ?y) [?x :edge/to ?y]]
+         [(reach_l ?x ?z) (reach_l ?x ?y) [?y :edge/to ?z]]]
+    "#;
+    let anc_rules = r#"
+        [[(anc ?x ?y) [?y :parent ?x]]
+         [(anc ?x ?z) [?y :parent ?x] (anc ?y ?z)]]
+    "#;
+
+    // --- 1. DAG `1 -> 2 -> 3` (and reverse `:parent` `2 -> 1`, `3 -> 2`) ---
+    let dag_fx = build_fixture(|schema, eavt, aevt, avet, vaet, bmp| {
+        let a_to = schema
+            .add_attribute_with_cardinality(":edge/to", ValueType::Ref, false, Cardinality::Many)
+            .id;
+        let a_parent = schema
+            .add_attribute_with_cardinality(":parent", ValueType::Ref, false, Cardinality::Many)
+            .id;
+        for (u, v) in [(1, 2), (2, 3)] {
+            insert_datom(schema, eavt, aevt, avet, vaet, bmp, u, a_to, Value::Ref(v));
+        }
+        for (child, parent) in [(2, 1), (3, 2)] {
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                child,
+                a_parent,
+                Value::Ref(parent),
+            );
+        }
+    });
+
+    // (reachable 1 ?x) -> {2, 3}, MUST NOT contain 1
+    let (_, b_dag_fwd) = run_rules(
+        &dag_fx.view,
+        reach_rules,
+        "[:find ?x :where (reachable 1 ?x)]",
+    );
+    assert_eq!(collect_refs(&b_dag_fwd, "x"), BTreeSet::from([2, 3]));
+
+    // (reachable 1 1) -> empty (0 rows)
+    let (_, b_dag_11) = run_rules(
+        &dag_fx.view,
+        reach_rules,
+        "[:find ?ok :where (reachable 1 1) [(ground true) ?ok]]",
+    );
+    assert!(formatter::to_native(&b_dag_11).unwrap().is_empty());
+
+    // (reachable ?x ?x) -> empty (0 rows)
+    let (_, b_dag_xx) = run_rules(
+        &dag_fx.view,
+        reach_rules,
+        "[:find ?x :where (reachable ?x ?x)]",
+    );
+    assert!(formatter::to_native(&b_dag_xx).unwrap().is_empty());
+
+    // (count ?x) on (reachable 999 ?x) -> 1 row with 0i64
+    let (_, b_dag_cnt0) = run_rules(
+        &dag_fx.view,
+        reach_rules,
+        "[:find (count ?x) :where (reachable 999 ?x)]",
+    );
+    assert_eq!(b_dag_cnt0.len(), 1);
+    assert_eq!(b_dag_cnt0[0].num_rows(), 1);
+    assert_eq!(
+        b_dag_cnt0[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        0
+    );
+
+    // Unbound (reachable ?x ?y) -> exact {(1, 2), (1, 3), (2, 3)}
+    let (_, b_dag_all) = run_rules(
+        &dag_fx.view,
+        reach_rules,
+        "[:find ?x ?y :where (reachable ?x ?y)]",
+    );
+    assert_eq!(
+        collect_pairs(&b_dag_all, "x", "y"),
+        BTreeSet::from([(1, 2), (1, 3), (2, 3)])
+    );
+
+    // Reverse-edge ancestor rules
+    let (_, b_anc_fwd) = run_rules(&dag_fx.view, anc_rules, "[:find ?y :where (anc 1 ?y)]");
+    assert_eq!(collect_refs(&b_anc_fwd, "y"), BTreeSet::from([2, 3]));
+    let (_, b_anc_bwd) = run_rules(&dag_fx.view, anc_rules, "[:find ?x :where (anc ?x 3)]");
+    assert_eq!(collect_refs(&b_anc_bwd, "x"), BTreeSet::from([1, 2]));
+
+    // Left-recursive rules on DAG
+    let (_, b_left_dag) = run_rules(
+        &dag_fx.view,
+        left_rec_rules,
+        "[:find ?x ?y :where (reach_l ?x ?y)]",
+    );
+    assert_eq!(
+        collect_pairs(&b_left_dag, "x", "y"),
+        BTreeSet::from([(1, 2), (1, 3), (2, 3)])
+    );
+
+    // FindReturnShape (Scalar, Collection, Tuple) & `:keys`
+    let (q_sc, b_sc) = run_rules(
+        &dag_fx.view,
+        reach_rules,
+        "[:find ?x . :where (reachable 1 ?x)]",
+    );
+    assert_eq!(b_sc[0].num_rows(), 1);
+    assert_eq!(
+        b_sc[0]
+            .schema()
+            .metadata()
+            .get("mesodb.find_shape")
+            .map(String::as_str),
+        Some("scalar")
+    );
+    assert_eq!(formatter::to_json_string_for_query(&b_sc, &q_sc), "2");
+
+    let (q_co, b_co) = run_rules(
+        &dag_fx.view,
+        reach_rules,
+        "[:find [?x ...] :where (reachable 1 ?x)]",
+    );
+    assert_eq!(
+        b_co[0]
+            .schema()
+            .metadata()
+            .get("mesodb.find_shape")
+            .map(String::as_str),
+        Some("collection")
+    );
+    assert_eq!(formatter::to_json_string_for_query(&b_co, &q_co), "[2,3]");
+
+    let (q_tu, b_tu) = run_rules(
+        &dag_fx.view,
+        reach_rules,
+        "[:find [?x ?y] :where (reachable ?x ?y)]",
+    );
+    assert_eq!(b_tu[0].num_rows(), 1);
+    assert_eq!(
+        b_tu[0]
+            .schema()
+            .metadata()
+            .get("mesodb.find_shape")
+            .map(String::as_str),
+        Some("tuple")
+    );
+    assert_eq!(formatter::to_json_string_for_query(&b_tu, &q_tu), "[1,2]");
+
+    let (q_ky, b_ky) = run_rules(
+        &dag_fx.view,
+        reach_rules,
+        "[:find ?x ?y :keys src dst :where (reachable ?x ?y)]",
+    );
+    assert_eq!(b_ky[0].schema().field(0).name(), "src");
+    assert_eq!(b_ky[0].schema().field(1).name(), "dst");
+    assert_eq!(
+        b_ky[0]
+            .schema()
+            .metadata()
+            .get("mesodb.return_keys")
+            .map(String::as_str),
+        Some("keys")
+    );
+    assert_eq!(
+        formatter::to_edn_string_for_query(&b_ky, &q_ky),
+        "[{:src 1 :dst 2} {:src 1 :dst 3} {:src 2 :dst 3}]"
+    );
+
+    // --- 2. Cycle `1 -> 2 -> 3 -> 1` ---
+    let cyc_fx = build_fixture(|schema, eavt, aevt, avet, vaet, bmp| {
+        let a_to = schema
+            .add_attribute_with_cardinality(":edge/to", ValueType::Ref, false, Cardinality::Many)
+            .id;
+        for (u, v) in [(1, 2), (2, 3), (3, 1)] {
+            insert_datom(schema, eavt, aevt, avet, vaet, bmp, u, a_to, Value::Ref(v));
+        }
+    });
+
+    let (_, b_cyc_fwd) = run_rules(
+        &cyc_fx.view,
+        reach_rules,
+        "[:find ?x :where (reachable 1 ?x)]",
+    );
+    assert_eq!(collect_refs(&b_cyc_fwd, "x"), BTreeSet::from([1, 2, 3]));
+
+    let (_, b_cyc_bwd) = run_rules(
+        &cyc_fx.view,
+        reach_rules,
+        "[:find ?x :where (reachable ?x 1)]",
+    );
+    assert_eq!(collect_refs(&b_cyc_bwd, "x"), BTreeSet::from([1, 2, 3]));
+
+    let (_, b_cyc_11) = run_rules(
+        &cyc_fx.view,
+        reach_rules,
+        "[:find ?ok :where (reachable 1 1) [(ground true) ?ok]]",
+    );
+    let rows_11 = formatter::to_native(&b_cyc_11).unwrap();
+    assert_eq!(rows_11.len(), 1);
+    assert_eq!(rows_11[0].get("ok"), Some(&Value::Boolean(true)));
+
+    let (_, b_cyc_xx) = run_rules(
+        &cyc_fx.view,
+        reach_rules,
+        "[:find ?x :where (reachable ?x ?x)]",
+    );
+    assert_eq!(collect_refs(&b_cyc_xx, "x"), BTreeSet::from([1, 2, 3]));
+
+    let (_, b_cyc_all) = run_rules(
+        &cyc_fx.view,
+        reach_rules,
+        "[:find ?x ?y :where (reachable ?x ?y)]",
+    );
+    let mut expected_9 = BTreeSet::new();
+    for u in 1..=3 {
+        for v in 1..=3 {
+            expected_9.insert((u, v));
+        }
+    }
+    assert_eq!(collect_pairs(&b_cyc_all, "x", "y"), expected_9);
+
+    // Left-recursive rule on Cycle
+    let (_, b_left_cyc) = run_rules(
+        &cyc_fx.view,
+        left_rec_rules,
+        "[:find ?x :where (reach_l 1 ?x)]",
+    );
+    assert_eq!(collect_refs(&b_left_cyc, "x"), BTreeSet::from([1, 2, 3]));
+
+    // --- 3. Range-Guarded 1C-Shape Rule `[(<= ?y 100)]` ---
+    let guard_fx = build_fixture(|schema, eavt, aevt, avet, vaet, bmp| {
+        let a_to = schema
+            .add_attribute_with_cardinality(":edge/to", ValueType::Ref, false, Cardinality::Many)
+            .id;
+        for (u, v) in [(1, 2), (2, 150), (150, 3), (2, 50), (50, 75)] {
+            insert_datom(schema, eavt, aevt, avet, vaet, bmp, u, a_to, Value::Ref(v));
+        }
+    });
+    let guard_rules = r#"
+        [[(reach_100 ?x ?y) [?x :edge/to ?y] [(<= ?y 100)]]
+         [(reach_100 ?x ?z) [?x :edge/to ?y] [(<= ?y 100)] (reach_100 ?y ?z)]]
+    "#;
+    let (_, b_guard) = run_rules(
+        &guard_fx.view,
+        guard_rules,
+        "[:find ?x :where (reach_100 1 ?x)]",
+    );
+    let reached = collect_refs(&b_guard, "x");
+    assert_eq!(reached, BTreeSet::from([2, 50, 75]));
+    assert!(!reached.contains(&150));
+    assert!(!reached.contains(&3));
+}
+
+#[tokio::test]
+async fn test_phase6c_wcoj_parity_and_mvcc_csr_cache_invalidation() {
+    let dir = tempdir().unwrap();
+    let mut schema = SchemaMap::new();
+    let follows_id = schema
+        .add_attribute_with_cardinality(":follows", ValueType::Ref, false, Cardinality::Many)
+        .id;
+    schema.add_attribute_with_cardinality(":r1", ValueType::Ref, false, Cardinality::Many);
+    schema.add_attribute_with_cardinality(":r2", ValueType::Ref, false, Cardinality::Many);
+    schema.add_attribute_with_cardinality(":r3", ValueType::Ref, false, Cardinality::Many);
+    schema.add_attribute(":person/name", ValueType::String, false);
+
+    let db = MesoDb::open(dir.path().join("wcoj_mvcc.db"), schema, fast_test_config()).unwrap();
+
+    let mk_ref = |e: u64, ident: &str, target: u64, op: bool| Fact {
+        e,
+        ident: ident.into(),
+        v: Value::Ref(target),
+        op,
+        cas_old_v: None,
+        valid_time: Some(100),
+    };
+
+    let mut init_facts = vec![
+        // Homogeneous `:follows` edges:
+        // Triangle (1,2,3), self-loop (1->1),
+        // 4-cycle diamond with shared (a=1, c=3): 1->2->3->4->1 and 1->5->3->6->1,
+        // Incomplete triangle 10->11->12 (missing 12->10 initially).
+        mk_ref(1, ":follows", 2, true),
+        mk_ref(2, ":follows", 3, true),
+        mk_ref(3, ":follows", 1, true),
+        mk_ref(1, ":follows", 1, true),
+        mk_ref(3, ":follows", 4, true),
+        mk_ref(4, ":follows", 1, true),
+        mk_ref(1, ":follows", 5, true),
+        mk_ref(5, ":follows", 3, true),
+        mk_ref(3, ":follows", 6, true),
+        mk_ref(6, ":follows", 1, true),
+        mk_ref(10, ":follows", 11, true),
+        mk_ref(11, ":follows", 12, true),
+        // Heterogeneous triangle: 100 -r1-> 200 -r2-> 300 -r3-> 100, plus dead branch 100->201
+        mk_ref(100, ":r1", 200, true),
+        mk_ref(100, ":r1", 201, true),
+        mk_ref(200, ":r2", 300, true),
+        mk_ref(300, ":r3", 100, true),
+    ];
+    for (id, name) in [(1, "Alice"), (2, "Bob"), (3, "Carol"), (10, "Dave")] {
+        init_facts.push(Fact {
+            e: id,
+            ident: ":person/name".into(),
+            v: Value::String(name.into()),
+            op: true,
+            cas_old_v: None,
+            valid_time: Some(100),
+        });
+    }
+    db.transact_at(init_facts, 100).await.unwrap();
+    db.flush().await.unwrap();
+
+    // Helper: compare WCOJ Now-mode against Temporal `as_of` mode (which bypasses WCOJ completely).
+    let assert_wcoj_matches_temporal = |now_rows: Vec<HashMap<String, Value>>,
+                                        ref_rows: Vec<HashMap<String, Value>>,
+                                        cols: &[&str]| {
+        let to_sorted = |rows: Vec<HashMap<String, Value>>| -> Vec<Vec<Value>> {
+            let mut out: Vec<Vec<Value>> = rows
+                .into_iter()
+                .map(|m| cols.iter().map(|c| m[*c].clone()).collect())
+                .collect();
+            out.sort();
+            out
+        };
+        assert_eq!(to_sorted(now_rows), to_sorted(ref_rows));
+    };
+
+    let ref_opts = QueryOptions {
+        as_of: Some(1_000),
+        ..Default::default()
+    };
+
+    // 1. Heterogeneous Triangle
+    let q_het = "[:find ?a ?b ?c :where [?a :r1 ?b] [?b :r2 ?c] [?c :r3 ?a]]";
+    let het_now = db.query_native(q_het).await.unwrap();
+    let het_ref = db
+        .query_native_with_options(q_het, ref_opts.clone())
+        .await
+        .unwrap();
+    assert_eq!(het_now.len(), 1);
+    assert_wcoj_matches_temporal(het_now, het_ref, &["a", "b", "c"]);
+
+    // 2. Homogeneous Triangle (includes self-loop `(1, 1, 1)`!)
+    let q_tri = "[:find ?a ?b ?c :where [?a :follows ?b] [?b :follows ?c] [?c :follows ?a]]";
+    let tri_now = db.query_native(q_tri).await.unwrap();
+    let tri_ref = db
+        .query_native_with_options(q_tri, ref_opts.clone())
+        .await
+        .unwrap();
+    assert!(tri_now.iter().any(|r| {
+        r["a"] == Value::Ref(1) && r["b"] == Value::Ref(1) && r["c"] == Value::Ref(1)
+    }));
+    assert_wcoj_matches_temporal(tri_now, tri_ref, &["a", "b", "c"]);
+
+    // Explicit self-loop inside a cycle
+    let q_self = "[:find ?a ?b ?c :where [?a :follows ?b] [?b :follows ?c] [?c :follows ?a] [?a :follows ?a]]";
+    let self_now = db.query_native(q_self).await.unwrap();
+    let self_ref = db
+        .query_native_with_options(q_self, ref_opts.clone())
+        .await
+        .unwrap();
+    assert!(!self_now.is_empty());
+    assert!(self_now.iter().all(|r| r["a"] == Value::Ref(1)));
+    assert_wcoj_matches_temporal(self_now, self_ref, &["a", "b", "c"]);
+
+    // 3. 4-Cycle: full projection, non-adjacent subset projection (dedup!), and `:with ?b ?d`
+    let q_4c_full = "[:find ?a ?b ?c ?d :where [?a :follows ?b] [?b :follows ?c] [?c :follows ?d] [?d :follows ?a]]";
+    let c4_now = db.query_native(q_4c_full).await.unwrap();
+    let c4_ref = db
+        .query_native_with_options(q_4c_full, ref_opts.clone())
+        .await
+        .unwrap();
+    let full_4c_len = c4_now.len();
+    assert!(full_4c_len >= 4);
+    assert_wcoj_matches_temporal(c4_now, c4_ref, &["a", "b", "c", "d"]);
+
+    let q_4c_sub =
+        "[:find ?a ?c :where [?a :follows ?b] [?b :follows ?c] [?c :follows ?d] [?d :follows ?a]]";
+    let c4_sub_now = db.query_native(q_4c_sub).await.unwrap();
+    let c4_sub_ref = db
+        .query_native_with_options(q_4c_sub, ref_opts.clone())
+        .await
+        .unwrap();
+    let count_1_3 = c4_sub_now
+        .iter()
+        .filter(|r| r["a"] == Value::Ref(1) && r["c"] == Value::Ref(3))
+        .count();
+    assert_eq!(
+        count_1_3, 1,
+        "Non-adjacent subset projection must deduplicate (1, 3)"
+    );
+    assert_wcoj_matches_temporal(c4_sub_now, c4_sub_ref, &["a", "c"]);
+
+    let q_4c_with = "[:find ?a ?c :with ?b ?d :where [?a :follows ?b] [?b :follows ?c] [?c :follows ?d] [?d :follows ?a]]";
+    let c4_with_now = db.query_native(q_4c_with).await.unwrap();
+    let c4_with_ref = db
+        .query_native_with_options(q_4c_with, ref_opts.clone())
+        .await
+        .unwrap();
+    assert_eq!(c4_with_now.len(), full_4c_len);
+    assert_wcoj_matches_temporal(c4_with_now, c4_with_ref, &["a", "c"]);
+
+    // 4. Mode B: Triangle + residual attribute `[?a :person/name ?n]`
+    let q_res = "[:find ?a ?b ?c ?n :where [?a :follows ?b] [?b :follows ?c] [?c :follows ?a] [?a :person/name ?n]]";
+    let res_now = db.query_native(q_res).await.unwrap();
+    let res_ref = db.query_native_with_options(q_res, ref_opts).await.unwrap();
+    assert!(!res_now.is_empty());
+    assert_wcoj_matches_temporal(res_now, res_ref, &["a", "b", "c", "n"]);
+
+    // 5. FindReturnShape, `:keys`, and `:timeout`
+    let snap_shapes = db.world_view();
+    let planner_shapes = QueryPlanner::new(
+        &snap_shapes,
+        OutputFormat::Arrow,
+        None,
+        None,
+        false,
+        None,
+        &[],
+    );
+
+    let b_sc = planner_shapes
+        .execute_sync(
+            &parser::parse_query(
+                "[:find ?a . :where [?a :follows ?b] [?b :follows ?c] [?c :follows ?a]]",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(b_sc[0].num_rows(), 1);
+    assert_eq!(
+        b_sc[0]
+            .schema()
+            .metadata()
+            .get("mesodb.find_shape")
+            .map(String::as_str),
+        Some("scalar")
+    );
+
+    let b_co = planner_shapes
+        .execute_sync(
+            &parser::parse_query(
+                "[:find [?a ...] :where [?a :follows ?b] [?b :follows ?c] [?c :follows ?a]]",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        b_co[0]
+            .schema()
+            .metadata()
+            .get("mesodb.find_shape")
+            .map(String::as_str),
+        Some("collection")
+    );
+
+    let b_tu = planner_shapes
+        .execute_sync(
+            &parser::parse_query(
+                "[:find [?a ?b ?c] :where [?a :follows ?b] [?b :follows ?c] [?c :follows ?a]]",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(b_tu[0].num_rows(), 1);
+    assert_eq!(
+        b_tu[0]
+            .schema()
+            .metadata()
+            .get("mesodb.find_shape")
+            .map(String::as_str),
+        Some("tuple")
+    );
+
+    let b_keys = planner_shapes
+        .execute_sync(
+            &parser::parse_query(
+                "[:find ?a ?b ?c :keys x y z :where [?a :follows ?b] [?b :follows ?c] [?c :follows ?a]]",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(b_keys[0].schema().field(0).name(), "x");
+    assert_eq!(b_keys[0].schema().field(1).name(), "y");
+    assert_eq!(b_keys[0].schema().field(2).name(), "z");
+
+    let timeout_res = planner_shapes.execute_sync(
+        &parser::parse_query(
+            "[:find ?a ?b ?c :where [?a :follows ?b] [?b :follows ?c] [?c :follows ?a] :timeout 0]",
+        )
+        .unwrap(),
+    );
+    assert!(matches!(timeout_res, Err(MesoError::InvalidQuery(_))));
+
+    // 6. MVCC `csr_cache` Invalidation (Unflushed RAM + Flushed Disk)
+    assert!(db.world_view().get_cached_csr(follows_id).is_some());
+    let snap_before = db.world_view();
+
+    let extract_triples = |rows: Vec<HashMap<String, Value>>| -> BTreeSet<(u64, u64, u64)> {
+        rows.into_iter()
+            .map(|r| match (r["a"].clone(), r["b"].clone(), r["c"].clone()) {
+                (Value::Ref(a), Value::Ref(b), Value::Ref(c)) => (a, b, c),
+                other => panic!("Unexpected triple: {other:?}"),
+            })
+            .collect()
+    };
+
+    let orig_triples = extract_triples(db.query_native(q_tri).await.unwrap());
+    assert!(orig_triples.contains(&(1, 2, 3)));
+    assert!(!orig_triples.contains(&(10, 11, 12)));
+
+    // Unflushed RAM transaction: close (10, 11, 12) and retract 3 -> 1 breaking (1, 2, 3)
+    db.transact(vec![
+        mk_ref(12, ":follows", 10, true),
+        mk_ref(3, ":follows", 1, false),
+    ])
+    .await
+    .unwrap();
+
+    let live_triples = extract_triples(db.query_native(q_tri).await.unwrap());
+    assert!(live_triples.contains(&(10, 11, 12)));
+    assert!(!live_triples.contains(&(1, 2, 3)));
+
+    // Pinned MVCC snapshot `snap_before` MUST still see the original triangles!
+    let snap_batches = QueryPlanner::new(
+        &snap_before,
+        OutputFormat::Arrow,
+        None,
+        None,
+        false,
+        None,
+        &[],
+    )
+    .execute_sync(&parser::parse_query(q_tri).unwrap())
+    .unwrap();
+    let snap_triples = extract_triples(formatter::to_native(&snap_batches).unwrap());
+    assert_eq!(snap_triples, orig_triples);
+
+    // Flush to disk and re-verify
+    db.flush().await.unwrap();
+    let flushed_triples_1 = extract_triples(db.query_native(q_tri).await.unwrap());
+    assert_eq!(flushed_triples_1, live_triples);
+    assert!(db.world_view().get_cached_csr(follows_id).is_some());
+
+    // Second add (new triangle 20->21->22->20) + retract (break 10->11->12) + flush
+    db.transact(vec![
+        mk_ref(20, ":follows", 21, true),
+        mk_ref(21, ":follows", 22, true),
+        mk_ref(22, ":follows", 20, true),
+        mk_ref(12, ":follows", 10, false),
+    ])
+    .await
+    .unwrap();
+    let live_triples_2 = extract_triples(db.query_native(q_tri).await.unwrap());
+    assert!(live_triples_2.contains(&(20, 21, 22)));
+    assert!(!live_triples_2.contains(&(10, 11, 12)));
+
+    db.flush().await.unwrap();
+    let flushed_triples_2 = extract_triples(db.query_native(q_tri).await.unwrap());
+    assert_eq!(flushed_triples_2, live_triples_2);
+
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_phase6c_unboxed_u64_join_and_fd_dedup_soundness() {
+    // --- 1. Direct Unboxed u64 Intrusive-Chain Hash Join Verification (> 4,500 rows) ---
+    {
+        let mut interner = VarInterner::new();
+        let v_e = interner.get_or_intern("?e").unwrap();
+        let v_l = interner.get_or_intern("?l").unwrap();
+        let v_r = interner.get_or_intern("?r").unwrap();
+
+        let n = 4_600u64;
+        // Build side (`left`): 4,600 Ref rows + duplicate key on entity 42 (exercises intrusive chain!)
+        let mut left = Relation::with_capacity(vec![v_e, v_l], (n + 1) as usize);
+        for id in 1..=n {
+            left.push_row_slice(&[Value::Ref(id), Value::Int64(id as i64)]);
+        }
+        left.push_row_slice(&[Value::Ref(42), Value::Int64(99_999)]);
+
+        // Probe side (`right`): larger side with cross-variant `Int64(id)` matching `Ref(id)`
+        // AND negative `Int64(-1)` which MUST be rejected!
+        let mut right = Relation::with_capacity(vec![v_e, v_r], (n + 10) as usize);
+        right.push_row_slice(&[Value::Int64(-1), Value::String("neg_rejected".into())]);
+        for id in 1..=n {
+            let key = if id % 2 == 0 {
+                Value::Int64(id as i64)
+            } else {
+                Value::Ref(id)
+            };
+            right.push_row_slice(&[key, Value::Int64((id * 10) as i64)]);
+        }
+
+        let joined = hash_join_with_deadline(&left, &right, None).unwrap();
+        assert_eq!(joined.rows, (n + 1) as usize);
+
+        // Verify duplicate chain on entity 42 visited in ascending build-row order!
+        let mut vals_42 = Vec::new();
+        for r in 0..joined.rows {
+            let row = joined.row(r);
+            if row[0] == Value::Ref(42) {
+                vals_42.push((row[1].clone(), row[2].clone()));
+            }
+            assert_ne!(row[0], Value::Int64(-1));
+        }
+        assert_eq!(
+            vals_42,
+            vec![
+                (Value::Int64(42), Value::Int64(420)),
+                (Value::Int64(99_999), Value::Int64(420)),
+            ]
+        );
+
+        // Verify fallback when build side itself contains negative `Value::Int64(-1)`
+        let mut left_neg = Relation::with_capacity(vec![v_e], 2);
+        left_neg.push_row_slice(&[Value::Int64(-1)]);
+        left_neg.push_row_slice(&[Value::Ref(1)]);
+        let mut right_neg = Relation::with_capacity(vec![v_e, v_r], 3);
+        right_neg.push_row_slice(&[Value::Int64(-1), Value::Int64(100)]);
+        right_neg.push_row_slice(&[Value::Int64(1), Value::Int64(200)]);
+        right_neg.push_row_slice(&[Value::Ref(999), Value::Int64(300)]);
+        let joined_neg = hash_join_with_deadline(&left_neg, &right_neg, None).unwrap();
+        assert_eq!(joined_neg.rows, 2);
+    }
+
+    // --- 2. End-to-End MesoDb: > 4,500-Entity Join, 1-Hop Ref Star-Join & FD Dedup Soundness ---
+    let dir = tempdir().unwrap();
+    let mut schema = SchemaMap::new();
+    schema.add_attribute(":item/a", ValueType::Int64, false);
+    schema.add_attribute(":item/b", ValueType::Int64, false);
+    schema.add_attribute(":user/age", ValueType::Int64, false);
+    schema.add_attribute(":user/name", ValueType::String, false);
+    schema.add_attribute(":order/user", ValueType::Ref, false);
+    schema.add_attribute(":order/amount", ValueType::Float64, false);
+
+    let db = MesoDb::open(
+        dir.path().join("phase6c_join.db"),
+        schema,
+        fast_test_config(),
+    )
+    .unwrap();
+
+    let mut facts = Vec::with_capacity(4_600 * 2 + 20);
+    for id in 1..=4_600u64 {
+        facts.push(Fact {
+            e: id,
+            ident: ":item/a".into(),
+            v: Value::Int64(id as i64),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        });
+        facts.push(Fact {
+            e: id,
+            ident: ":item/b".into(),
+            v: Value::Int64((id * 2) as i64),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        });
+    }
+
+    // Star-join & FD dedup-skip entities:
+    // User 10_001: age 30, name "Alice", orders: (20_001, 50.0), (20_002, 50.0), (20_003, 75.0)
+    // User 10_002: age 30, name "Alice", order:  (20_004, 50.0)
+    // User 10_003: age 30, name "Bob",   0 orders
+    // User 10_004: age 25, name "Carol", order:  (20_005, 50.0)
+    for (u, age, name) in [
+        (10_001u64, 30i64, "Alice"),
+        (10_002, 30, "Alice"),
+        (10_003, 30, "Bob"),
+        (10_004, 25, "Carol"),
+    ] {
+        facts.push(Fact {
+            e: u,
+            ident: ":user/age".into(),
+            v: Value::Int64(age),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        });
+        facts.push(Fact {
+            e: u,
+            ident: ":user/name".into(),
+            v: Value::String(name.into()),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        });
+    }
+    for (o, u, amt) in [
+        (20_001u64, 10_001u64, 50.0f64),
+        (20_002, 10_001, 50.0),
+        (20_003, 10_001, 75.0),
+        (20_004, 10_002, 50.0),
+        (20_005, 10_004, 50.0),
+    ] {
+        facts.push(Fact {
+            e: o,
+            ident: ":order/user".into(),
+            v: Value::Ref(u),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        });
+        facts.push(Fact {
+            e: o,
+            ident: ":order/amount".into(),
+            v: Value::Float64(amt),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        });
+    }
+
+    db.transact(facts).await.unwrap();
+    db.flush().await.unwrap();
+
+    // A. > 4,500-entity join (exceeds INDEX_PROBE_ROW_THRESHOLD = 4_096 -> unboxed u64 hash join)
+    let big_join = db
+        .query_native("[:find ?e ?a ?b :where [?e :item/a ?a] [?e :item/b ?b]]")
+        .await
+        .unwrap();
+    assert_eq!(big_join.len(), 4_600);
+    assert!(big_join.iter().all(|r| {
+        matches!(
+            (&r["e"], &r["a"], &r["b"]),
+            (Value::Ref(e), Value::Int64(a), Value::Int64(b))
+                if *a == (*e as i64) && *b == (*e as i64) * 2
+        )
+    }));
+
+    // B. 1-Hop Ref Star-Join: deduplicates identical (name, amount) without `:with`
+    let star_dedup = db
+        .query_native(
+            "[:find ?name ?amount
+              :where [?u :user/age 30]
+                     [?u :user/name ?name]
+                     [?o :order/user ?u]
+                     [?o :order/amount ?amount]]",
+        )
+        .await
+        .unwrap();
+    let mut star_pairs: Vec<(String, u64)> = star_dedup
+        .into_iter()
+        .map(|r| match (r["name"].clone(), r["amount"].clone()) {
+            (Value::String(s), Value::Float64(f)) => (s, f.to_bits()),
+            other => panic!("Unexpected star-join row: {other:?}"),
+        })
+        .collect();
+    star_pairs.sort();
+    assert_eq!(
+        star_pairs,
+        vec![
+            ("Alice".to_string(), 50.0f64.to_bits()),
+            ("Alice".to_string(), 75.0f64.to_bits()),
+        ]
+    );
+
+    // C. 1-Hop Ref Star-Join WITH `:with ?o`: retains all 4 matching orders!
+    let star_with = db
+        .query_native(
+            "[:find ?name ?amount
+              :with ?o
+              :where [?u :user/age 30]
+                     [?u :user/name ?name]
+                     [?o :order/user ?u]
+                     [?o :order/amount ?amount]]",
+        )
+        .await
+        .unwrap();
+    assert_eq!(star_with.len(), 4);
+
+    // D. FD Dedup-Skip Soundness: MUST NOT emit duplicate `?u` rows when user 10_001 has 3 orders!
+    let fd_dedup = db
+        .query_native("[:find ?u ?name :where [?u :user/name ?name] [?o :order/user ?u]]")
+        .await
+        .unwrap();
+    let fd_users: BTreeSet<(u64, String)> = fd_dedup
+        .iter()
+        .map(|r| match (&r["u"], &r["name"]) {
+            (Value::Ref(u), Value::String(s)) => (*u, s.clone()),
+            other => panic!("Unexpected FD row: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        fd_dedup.len(),
+        3,
+        "User 10_001 must not be duplicated across its 3 orders"
+    );
+    assert_eq!(
+        fd_users,
+        BTreeSet::from([
+            (10_001, "Alice".to_string()),
+            (10_002, "Alice".to_string()),
+            (10_004, "Carol".to_string()),
+        ])
+    );
+
+    // With `:with ?o`, all 5 `(u, name, o)` tuples are retained.
+    let fd_with = db
+        .query_native("[:find ?u ?name :with ?o :where [?u :user/name ?name] [?o :order/user ?u]]")
+        .await
+        .unwrap();
+    assert_eq!(fd_with.len(), 5);
+
+    db.shutdown().await.unwrap();
+}
