@@ -359,3 +359,291 @@ async fn test_csr_cache_invalidation_on_mvcc_commit_and_flush() {
 
     db.shutdown().await.unwrap();
 }
+
+// =============================================================================
+// Galloping Leapfrog Triejoin Engine Unit Tests (Phase 6C Chunk 2)
+// =============================================================================
+
+fn make_leapfrog_csr(edges: &[(u64, u64)]) -> std::sync::Arc<super::CsrGraph> {
+    let mut sorted: Vec<(u64, u64)> = edges.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() {
+        return std::sync::Arc::new(super::CsrGraph::empty());
+    }
+
+    let mut fwd = super::FwdCsrBuilder::new(true);
+    for &(src, dst) in &sorted {
+        fwd.push(src, dst).unwrap();
+    }
+    let (nodes, offsets, targets) = fwd.finish().unwrap();
+
+    let mut rev_pairs: Vec<(u64, u64)> = sorted.iter().map(|&(s, d)| (d, s)).collect();
+    rev_pairs.sort_unstable();
+    let mut rev_nodes = Vec::new();
+    let mut rev_offsets = vec![0u32];
+    let mut rev_sources = Vec::with_capacity(rev_pairs.len());
+    let mut cur_dst: Option<u64> = None;
+    for (dst, src) in rev_pairs {
+        match cur_dst {
+            Some(prev) if prev == dst => rev_sources.push(src),
+            Some(prev) => {
+                rev_nodes.push(prev);
+                rev_offsets.push(rev_sources.len() as u32);
+                cur_dst = Some(dst);
+                rev_sources.push(src);
+            }
+            None => {
+                cur_dst = Some(dst);
+                rev_sources.push(src);
+            }
+        }
+    }
+    if let Some(prev) = cur_dst {
+        rev_nodes.push(prev);
+        rev_offsets.push(rev_sources.len() as u32);
+    }
+
+    let dense_fwd = super::build_dense_index(&nodes);
+    let dense_rev = super::build_dense_index(&rev_nodes);
+
+    std::sync::Arc::new(super::CsrGraph {
+        nodes,
+        offsets,
+        targets,
+        rev_nodes,
+        rev_offsets,
+        rev_sources,
+        dense_fwd,
+        dense_rev,
+        rank_cache: std::sync::OnceLock::new(),
+    })
+}
+
+fn make_leapfrog_cand<'a>(
+    idx: usize,
+    e: &'a str,
+    a: crate::types::AttributeId,
+    v: &'a str,
+) -> super::CandidatePattern<'a> {
+    super::CandidatePattern {
+        clause_idx: idx,
+        src_opt: None,
+        e_var: e,
+        v_var: v,
+        attr_id: a,
+        is_many: true,
+    }
+}
+
+#[test]
+fn two_core_peeling_removes_chains_stars_dangling_leaves_and_2cycles() {
+    // Acyclic chain + star + 2-node parallel edges -> 0 components
+    let acyclic = vec![
+        make_leapfrog_cand(0, "?a", 1, "?b"),
+        make_leapfrog_cand(1, "?b", 1, "?c"),
+        make_leapfrog_cand(2, "?c", 1, "?d"),
+        make_leapfrog_cand(3, "?x", 1, "?y"),
+        make_leapfrog_cand(4, "?y", 1, "?x"),
+    ];
+    assert!(super::extract_2core_components_from_candidates(acyclic).is_empty());
+
+    // Triangle + dangling leaf + self-loop on triangle vertex -> triangle + self-loop kept, leaf peeled
+    let hybrid = vec![
+        make_leapfrog_cand(0, "?a", 1, "?b"),
+        make_leapfrog_cand(1, "?b", 1, "?c"),
+        make_leapfrog_cand(2, "?c", 1, "?a"),
+        make_leapfrog_cand(3, "?c", 1, "?leaf"),
+        make_leapfrog_cand(4, "?a", 1, "?a"),
+    ];
+    let comps = super::extract_2core_components_from_candidates(hybrid);
+    assert_eq!(comps.len(), 1);
+    assert_eq!(comps[0].clause_indices, vec![0, 1, 2, 4]);
+    assert_eq!(comps[0].vars.len(), 3);
+}
+
+#[test]
+fn variable_ordering_closes_diamond_chord_first() {
+    use crate::ast::FindSpec;
+
+    let diamond = vec![
+        make_leapfrog_cand(0, "?a", 1, "?b"),
+        make_leapfrog_cand(1, "?b", 1, "?c"),
+        make_leapfrog_cand(2, "?c", 1, "?d"),
+        make_leapfrog_cand(3, "?d", 1, "?a"),
+        make_leapfrog_cand(4, "?a", 1, "?c"),
+    ];
+    let comps = super::extract_2core_components_from_candidates(diamond);
+    assert_eq!(comps.len(), 1);
+    let find = vec![
+        FindSpec::Variable("?a".into()),
+        FindSpec::Variable("?b".into()),
+        FindSpec::Variable("?c".into()),
+        FindSpec::Variable("?d".into()),
+    ];
+    let ordered = super::order_component_vars(&comps[0], &find);
+    assert_eq!(ordered, vec!["?a", "?c", "?b", "?d"]);
+}
+
+#[test]
+fn leapfrog_directed_triangle_with_dead_branches_and_limit() {
+    use crate::ast::FindSpec;
+    use ahash::AHashMap;
+    use std::{ops::ControlFlow, sync::Arc};
+
+    let csr = make_leapfrog_csr(&[
+        (1, 2),
+        (2, 3),
+        (3, 1),
+        (1, 99), // dead-end branch
+        (99, 100),
+        (2, 4),
+        (4, 5),
+        (5, 2),
+    ]);
+    let patterns = vec![
+        make_leapfrog_cand(0, "?a", 1, "?b"),
+        make_leapfrog_cand(1, "?b", 1, "?c"),
+        make_leapfrog_cand(2, "?c", 1, "?a"),
+    ];
+    let comps = super::extract_2core_components_from_candidates(patterns);
+    let ordered = super::order_component_vars(
+        &comps[0],
+        &[
+            FindSpec::Variable("?a".into()),
+            FindSpec::Variable("?b".into()),
+            FindSpec::Variable("?c".into()),
+        ],
+    );
+    let mut attr_to_csr = AHashMap::new();
+    attr_to_csr.insert(1, 0);
+    let plan = super::compile_component_plan(&comps[0], ordered, &attr_to_csr);
+
+    let mut rows = Vec::new();
+    super::execute_leapfrog(&plan, &[Arc::clone(&csr)], None, |t| {
+        rows.push(t.to_vec());
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+
+    assert_eq!(
+        rows,
+        vec![
+            vec![1, 2, 3],
+            vec![2, 3, 1],
+            vec![2, 4, 5],
+            vec![3, 1, 2],
+            vec![4, 5, 2],
+            vec![5, 2, 4],
+        ]
+    );
+
+    // Verify early termination via ControlFlow::Break
+    let mut limited = Vec::new();
+    super::execute_leapfrog(&plan, &[csr], None, |t| {
+        limited.push(t.to_vec());
+        if limited.len() >= 2 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .unwrap();
+    assert_eq!(limited, vec![vec![1, 2, 3], vec![2, 3, 1]]);
+}
+
+#[test]
+fn leapfrog_multi_attribute_parallel_cycle_and_self_loop() {
+    use crate::ast::FindSpec;
+    use ahash::AHashMap;
+    use std::ops::ControlFlow;
+
+    let csr_follows =
+        make_leapfrog_csr(&[(1, 1), (1, 2), (2, 3), (3, 1), (10, 20), (20, 30), (30, 10)]);
+    let csr_likes = make_leapfrog_csr(&[(1, 2), (10, 20)]);
+    let patterns = vec![
+        make_leapfrog_cand(0, "?a", 1, "?b"),
+        make_leapfrog_cand(1, "?a", 2, "?b"),
+        make_leapfrog_cand(2, "?b", 1, "?c"),
+        make_leapfrog_cand(3, "?c", 1, "?a"),
+        make_leapfrog_cand(4, "?a", 1, "?a"),
+    ];
+    let comps = super::extract_2core_components_from_candidates(patterns);
+    assert_eq!(comps.len(), 1);
+    let ordered = super::order_component_vars(
+        &comps[0],
+        &[
+            FindSpec::Variable("?a".into()),
+            FindSpec::Variable("?b".into()),
+            FindSpec::Variable("?c".into()),
+        ],
+    );
+    let mut attr_to_csr = AHashMap::new();
+    attr_to_csr.insert(1, 0);
+    attr_to_csr.insert(2, 1);
+    let plan = super::compile_component_plan(&comps[0], ordered, &attr_to_csr);
+
+    let mut rows = Vec::new();
+    super::execute_leapfrog(&plan, &[csr_follows, csr_likes], None, |t| {
+        rows.push(t.to_vec());
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    // Only (1, 2, 3) survives because node 10 lacks a self-loop on attr 1.
+    assert_eq!(rows, vec![vec![1, 2, 3]]);
+}
+
+#[test]
+fn leapfrog_4_clique_and_projected_dedup_and_deadline() {
+    use ahash::AHashMap;
+    use std::{
+        ops::ControlFlow,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    let mut edges = Vec::new();
+    for u in 1u64..=4 {
+        for v in 1u64..=4 {
+            if u != v {
+                edges.push((u, v));
+            }
+        }
+    }
+    let csr = make_leapfrog_csr(&edges);
+    let k4 = vec![
+        make_leapfrog_cand(0, "?a", 1, "?b"),
+        make_leapfrog_cand(1, "?a", 1, "?c"),
+        make_leapfrog_cand(2, "?a", 1, "?d"),
+        make_leapfrog_cand(3, "?b", 1, "?c"),
+        make_leapfrog_cand(4, "?b", 1, "?d"),
+        make_leapfrog_cand(5, "?c", 1, "?d"),
+    ];
+    let comps = super::extract_2core_components_from_candidates(k4);
+    assert_eq!(comps.len(), 1);
+    let ordered = super::order_component_vars(&comps[0], &[]);
+    let mut attr_to_csr = AHashMap::new();
+    attr_to_csr.insert(1, 0);
+    let plan = super::compile_component_plan(&comps[0], ordered, &attr_to_csr);
+
+    let mut total = 0usize;
+    let mut dedup1 = super::ProjectedKeyDedup::new(4, vec![0]);
+    let mut unique_v0 = 0usize;
+    super::execute_leapfrog(&plan, &[Arc::clone(&csr)], None, |t| {
+        total += 1;
+        if dedup1.insert(t) {
+            unique_v0 += 1;
+        }
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    // K4 has 4! = 24 permutations and 4 unique roots.
+    assert_eq!(total, 24);
+    assert_eq!(unique_v0, 4);
+
+    // Expired deadline errors immediately.
+    if let Some(past) = Instant::now().checked_sub(Duration::from_secs(1)) {
+        let err = super::execute_leapfrog(&plan, &[csr], Some(past), |_| ControlFlow::Continue(()));
+        assert!(err.is_err());
+    }
+}

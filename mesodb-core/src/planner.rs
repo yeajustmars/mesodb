@@ -277,8 +277,15 @@ impl<'a> QueryPlanner<'a> {
             {
                 return Ok(batches);
             }
+
             if let Some(batches) = self.try_bitmap_fast_path(query, &active_schema, deadline)? {
                 return Ok(batches);
+            }
+
+            if let Some((columns, default_fields)) =
+                crate::wcoj::try_execute_pure_wcoj(self.view, query, &active_schema, deadline)?
+            {
+                return self.finalize_output_batch(query, columns, default_fields);
             }
         }
 
@@ -417,6 +424,7 @@ impl<'a> QueryPlanner<'a> {
                 },
                 _ => false,
             });
+
             if fast_ok {
                 let _ = writeln!(
                     out,
@@ -426,7 +434,18 @@ impl<'a> QueryPlanner<'a> {
             }
         }
 
+        if ctx.use_now_indexes
+            && query.in_vars.is_none()
+            && self.inputs.is_empty()
+            && ctx.ruleset.is_none()
+            && let Ok(default_ctx) = ctx.db_env.default_ctx()
+            && crate::wcoj::is_pure_wcoj_query(query, &default_ctx.active_schema)
+        {
+            let _ = writeln!(out, "  FastPath: LeapfrogTriejoin (WCOJ)");
+        }
+
         let _ = writeln!(out, "  Steps:");
+
         let mut bound_set = init_bound;
         let mut step_num = 1usize;
         self.explain_clauses(
@@ -922,8 +941,14 @@ impl<'a> QueryPlanner<'a> {
             AHashMap::new()
         };
 
-        let final_rel =
-            self.eval_clauses(&query.where_clauses, init_rel, &mut interner, &ctx, &rules)?;
+        let final_rel = self.eval_clauses(
+            &query.where_clauses,
+            init_rel,
+            &mut interner,
+            &ctx,
+            &rules,
+            &query.find,
+        )?;
 
         let default_ctx = ctx.db_env.default_ctx()?;
         project_query_rows(
@@ -2904,6 +2929,7 @@ impl<'a> QueryPlanner<'a> {
         interner: &mut VarInterner,
         ctx: &ExecCtx<'_>,
         rules: &RuleStore,
+        query_find: &[FindSpec],
     ) -> Result<Relation, MesoError> {
         if clauses.is_empty() {
             return Ok(current_rel);
@@ -2960,6 +2986,26 @@ impl<'a> QueryPlanner<'a> {
                         break;
                     }
                 }
+            }
+
+            if ctx.use_now_indexes
+                && best_cost > 32
+                && let Some(next_rel) = crate::wcoj::try_extract_and_run_wcoj_step(
+                    query_find,
+                    clauses,
+                    &mut scheduled,
+                    &mut remaining_count,
+                    &current_rel,
+                    interner,
+                    |src| {
+                        let db_ctx = ctx.db_env.get(src)?;
+                        Ok((db_ctx.view(), db_ctx.active_schema.as_ref()))
+                    },
+                    ctx.deadline,
+                )?
+            {
+                current_rel = next_rel;
+                continue;
             }
 
             let Some(chosen_idx) = best_idx else {
@@ -3508,6 +3554,7 @@ impl<'a> QueryPlanner<'a> {
                             interner,
                             ctx,
                             rules,
+                            &[],
                         )?;
                     }
                     let mut out_vars = current_rel.vars;
@@ -3539,6 +3586,7 @@ impl<'a> QueryPlanner<'a> {
                         interner,
                         ctx,
                         rules,
+                        &[],
                     )?;
 
                     if join_vars.is_some() {
@@ -3609,7 +3657,7 @@ impl<'a> QueryPlanner<'a> {
                 };
 
                 let seed = current_rel.project_and_dedup(&corr_vars)?;
-                let inner_rel = self.eval_clauses(not_clauses, seed, interner, ctx, rules)?;
+                let inner_rel = self.eval_clauses(not_clauses, seed, interner, ctx, rules, &[])?;
 
                 if let Some(jvars) = join_vars {
                     for vname in jvars {
@@ -3627,7 +3675,7 @@ impl<'a> QueryPlanner<'a> {
                 anti_join_with_deadline(&current_rel, &inner_rel, &corr_vars, ctx.deadline)
             }
             WhereClause::And(sub_clauses) => {
-                self.eval_clauses(sub_clauses, current_rel, interner, ctx, rules)
+                self.eval_clauses(sub_clauses, current_rel, interner, ctx, rules, &[])
             }
             WhereClause::Subquery {
                 query: sub_query,
@@ -5815,7 +5863,8 @@ impl<'a> QueryPlanner<'a> {
         ctx: &ExecCtx<'_>,
     ) -> Result<Vec<Vec<Value>>, MesoError> {
         let mut interner = VarInterner::new();
-        let body_rel = self.eval_clauses(&def.body, Relation::unit(), &mut interner, ctx, env)?;
+        let body_rel =
+            self.eval_clauses(&def.body, Relation::unit(), &mut interner, ctx, env, &[])?;
 
         let mut head_col_indices = Vec::with_capacity(def.head.args.len());
         for arg in &def.head.args {

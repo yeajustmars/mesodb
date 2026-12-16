@@ -1,11 +1,25 @@
 // mesodb-core/src/wcoj.rs
 
-use std::{cmp::Ordering, sync::OnceLock};
+use ahash::{AHashMap, AHashSet};
+use arrow::{
+    array::{ArrayRef, UInt64Array, UInt64Builder},
+    datatypes::{DataType, Field},
+};
+use std::{
+    cmp::{Ordering, Reverse},
+    collections::{VecDeque, hash_map::Entry},
+    ops::ControlFlow,
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 
 use crate::{
+    ast::{FindReturnShape, FindSpec, Query, Term, WhereClause},
     db::WorldView,
     error::MesoError,
+    executor::{Relation, VarId, VarInterner, check_deadline, hash_join_with_deadline},
     page::{CellValue, TAG_REF},
+    schema::{Cardinality, SchemaMap, ValueType},
     types::{AttributeId, Value},
 };
 
@@ -690,4 +704,899 @@ pub fn intersect_sorted_u64_vec(slices: &[&[u64]]) -> Vec<u64> {
     let mut out = Vec::new();
     intersect_sorted_u64(slices, &mut out);
     out
+}
+
+// =============================================================================
+// Cyclic Ref 2-Core Detection, Variable Ordering & Iterative Leapfrog Triejoin
+// =============================================================================
+
+#[derive(Debug, Clone)]
+struct CandidatePattern<'a> {
+    clause_idx: usize,
+    src_opt: Option<&'a str>,
+    e_var: &'a str,
+    v_var: &'a str,
+    attr_id: AttributeId,
+    is_many: bool,
+}
+
+#[derive(Debug)]
+struct DatasourceGroup<'a> {
+    src_opt: Option<&'a str>,
+    patterns: Vec<CandidatePattern<'a>>,
+}
+
+#[derive(Debug)]
+struct CyclicComponent<'a> {
+    src_opt: Option<&'a str>,
+    vars: Vec<(&'a str, usize)>, // (var_name, first_seen_rank)
+    patterns: Vec<CandidatePattern<'a>>,
+    clause_indices: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct CompiledWcojPlan {
+    ordered_vars: Vec<String>,
+    /// Distinct `(csr_idx, is_src_at_v0)` root domain slices for level 0.
+    root_domains: Vec<(usize, bool)>,
+    /// Self-loop CSR indices per level `0..d`.
+    self_loops: Vec<Vec<usize>>,
+    /// Binary edges leaving level `i` toward `j > i`: `(edge_id, csr_idx, dir_i_to_j)`.
+    outgoing_from: Vec<Vec<(usize, usize, bool)>>,
+    /// Binary edge IDs entering level `j` from levels `< j`.
+    incoming_to: Vec<Vec<usize>>,
+    num_binary_edges: usize,
+}
+
+enum ProjectedKeyDedup {
+    None,
+    Key1(usize, AHashSet<u64>),
+    Key2(usize, usize, AHashSet<(u64, u64)>),
+    Key3(usize, usize, usize, AHashSet<(u64, u64, u64)>),
+    KeyN(Vec<usize>, AHashSet<Box<[u64]>>, Vec<u64>),
+}
+
+impl ProjectedKeyDedup {
+    fn new(d: usize, key_var_positions: Vec<usize>) -> Self {
+        if key_var_positions.len() == d {
+            return Self::None;
+        }
+        match key_var_positions.as_slice() {
+            [p0] => Self::Key1(*p0, AHashSet::new()),
+            [p0, p1] => Self::Key2(*p0, *p1, AHashSet::new()),
+            [p0, p1, p2] => Self::Key3(*p0, *p1, *p2, AHashSet::new()),
+            _ => {
+                let n = key_var_positions.len();
+                Self::KeyN(key_var_positions, AHashSet::new(), Vec::with_capacity(n))
+            }
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, tuple: &[u64]) -> bool {
+        match self {
+            Self::None => true,
+            Self::Key1(p0, set) => set.insert(tuple[*p0]),
+            Self::Key2(p0, p1, set) => set.insert((tuple[*p0], tuple[*p1])),
+            Self::Key3(p0, p1, p2, set) => set.insert((tuple[*p0], tuple[*p1], tuple[*p2])),
+            Self::KeyN(positions, set, scratch) => {
+                scratch.clear();
+                for &p in positions.iter() {
+                    scratch.push(tuple[p]);
+                }
+                if set.contains(scratch.as_slice()) {
+                    false
+                } else {
+                    set.insert(scratch.as_slice().into())
+                }
+            }
+        }
+    }
+}
+
+fn collect_candidate_patterns<'a, 'b, F>(
+    clauses: &'a [WhereClause],
+    scheduled: Option<&[bool]>,
+    bound_vars: &AHashSet<VarId>,
+    interner: Option<&VarInterner>,
+    resolve_db: &F,
+) -> Result<Vec<CandidatePattern<'a>>, MesoError>
+where
+    F: Fn(Option<&str>) -> Result<(&'b WorldView, &'b SchemaMap), MesoError>,
+{
+    let is_var_bound = |name: &str| -> bool {
+        if bound_vars.is_empty() {
+            return false;
+        }
+        interner
+            .and_then(|int| int.lookup(name))
+            .is_some_and(|vid| bound_vars.contains(&vid))
+    };
+
+    let mut candidates = Vec::new();
+    for (idx, clause) in clauses.iter().enumerate() {
+        if scheduled.is_some_and(|s| s[idx]) {
+            continue;
+        }
+        let WhereClause::DataPattern {
+            src,
+            e: Term::Variable(ev),
+            a: Term::Keyword(akw),
+            v: Term::Variable(vv),
+            tx: None,
+            op: None,
+        } = clause
+        else {
+            continue;
+        };
+
+        let (_, active_schema) = resolve_db(src.as_deref())?;
+        let attr_id = active_schema
+            .get_id(akw)
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", akw)))?;
+        let attr = active_schema
+            .get_by_id(attr_id)
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute id: {}", attr_id)))?;
+        if attr.value_type != ValueType::Ref {
+            continue;
+        }
+        if is_var_bound(ev) || is_var_bound(vv) {
+            continue;
+        }
+
+        candidates.push(CandidatePattern {
+            clause_idx: idx,
+            src_opt: src.as_deref(),
+            e_var: ev.as_str(),
+            v_var: vv.as_str(),
+            attr_id,
+            is_many: attr.cardinality == Cardinality::Many,
+        });
+    }
+    Ok(candidates)
+}
+
+fn extract_2core_components_from_candidates<'a>(
+    candidates: Vec<CandidatePattern<'a>>,
+) -> Vec<CyclicComponent<'a>> {
+    if candidates.len() < 3 {
+        return Vec::new();
+    }
+
+    let mut group_order: Vec<&'a str> = Vec::new();
+    let mut groups: AHashMap<&'a str, DatasourceGroup<'a>> = AHashMap::new();
+
+    for cand in candidates {
+        let key = cand.src_opt.unwrap_or("$");
+        match groups.entry(key) {
+            Entry::Vacant(e) => {
+                group_order.push(key);
+                e.insert(DatasourceGroup {
+                    src_opt: cand.src_opt,
+                    patterns: vec![cand],
+                });
+            }
+            Entry::Occupied(mut e) => {
+                let grp = e.get_mut();
+                if cand.src_opt.is_none() {
+                    grp.src_opt = None;
+                }
+                grp.patterns.push(cand);
+            }
+        }
+    }
+
+    let mut components = Vec::new();
+    for key in group_order {
+        let Some(grp) = groups.remove(key) else {
+            continue;
+        };
+        if grp.patterns.len() < 3 {
+            continue;
+        }
+
+        let mut var_to_idx: AHashMap<&'a str, usize> = AHashMap::new();
+        let mut vars: Vec<(&'a str, usize)> = Vec::new();
+        for pat in &grp.patterns {
+            for vname in [pat.e_var, pat.v_var] {
+                if let Entry::Vacant(e) = var_to_idx.entry(vname) {
+                    let id = vars.len();
+                    e.insert(id);
+                    vars.push((vname, id));
+                }
+            }
+        }
+
+        let n_vars = vars.len();
+        if n_vars < 3 {
+            continue;
+        }
+
+        // Build simple undirected adjacency list over distinct variable endpoints (`ev != vv`).
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_vars];
+        for pat in &grp.patterns {
+            let ei = var_to_idx[pat.e_var];
+            let vi = var_to_idx[pat.v_var];
+            if ei != vi {
+                adj[ei].push(vi);
+                adj[vi].push(ei);
+            }
+        }
+        for nbrs in &mut adj {
+            nbrs.sort_unstable();
+            nbrs.dedup();
+        }
+
+        // Iterative 2-core peeling: remove any vertex with < 2 distinct remaining neighbors.
+        let mut alive = vec![true; n_vars];
+        let mut deg: Vec<usize> = adj.iter().map(Vec::len).collect();
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        for (u, &d) in deg.iter().enumerate() {
+            if d < 2 {
+                queue.push_back(u);
+            }
+        }
+        while let Some(u) = queue.pop_front() {
+            if !alive[u] {
+                continue;
+            }
+            alive[u] = false;
+            for &w in &adj[u] {
+                if alive[w] {
+                    deg[w] -= 1;
+                    if deg[w] < 2 {
+                        queue.push_back(w);
+                    }
+                }
+            }
+        }
+
+        // Extract connected components of surviving 2-core vertices.
+        let mut visited = vec![false; n_vars];
+        let mut bfs: VecDeque<usize> = VecDeque::new();
+        for start in 0..n_vars {
+            if !alive[start] || visited[start] {
+                continue;
+            }
+            visited[start] = true;
+            bfs.push_back(start);
+            let mut comp_var_indices = Vec::new();
+            while let Some(u) = bfs.pop_front() {
+                comp_var_indices.push(u);
+                for &w in &adj[u] {
+                    if alive[w] && !visited[w] {
+                        visited[w] = true;
+                        bfs.push_back(w);
+                    }
+                }
+            }
+
+            if comp_var_indices.len() < 3 {
+                continue;
+            }
+            comp_var_indices.sort_unstable();
+
+            let mut in_comp = vec![false; n_vars];
+            for &idx in &comp_var_indices {
+                in_comp[idx] = true;
+            }
+
+            let mut comp_patterns = Vec::new();
+            let mut clause_indices = Vec::new();
+            for pat in &grp.patterns {
+                let ei = var_to_idx[pat.e_var];
+                let vi = var_to_idx[pat.v_var];
+                if in_comp[ei] && in_comp[vi] {
+                    clause_indices.push(pat.clause_idx);
+                    comp_patterns.push(pat.clone());
+                }
+            }
+
+            if comp_patterns.len() < 3 {
+                continue;
+            }
+
+            let comp_vars = comp_var_indices.into_iter().map(|i| vars[i]).collect();
+            components.push(CyclicComponent {
+                src_opt: grp.src_opt,
+                vars: comp_vars,
+                patterns: comp_patterns,
+                clause_indices,
+            });
+        }
+    }
+
+    components
+}
+
+fn find_rank_of(query_find: &[FindSpec], var_name: &str) -> usize {
+    query_find
+        .iter()
+        .position(|fs| match fs {
+            FindSpec::Variable(name)
+            | FindSpec::Pull(name, _)
+            | FindSpec::Aggregate { arg: name, .. } => name == var_name,
+            #[allow(unreachable_patterns)]
+            _ => false,
+        })
+        .unwrap_or(usize::MAX)
+}
+
+fn order_component_vars(comp: &CyclicComponent<'_>, query_find: &[FindSpec]) -> Vec<String> {
+    let d = comp.vars.len();
+    let var_to_local: AHashMap<&str, usize> = comp
+        .vars
+        .iter()
+        .enumerate()
+        .map(|(i, &(name, _))| (name, i))
+        .collect();
+
+    let mut incident_degree = vec![0usize; d];
+    let mut bin_neighbors: Vec<Vec<usize>> = vec![Vec::new(); d];
+    for pat in &comp.patterns {
+        let ei = var_to_local[pat.e_var];
+        let vi = var_to_local[pat.v_var];
+        if ei == vi {
+            incident_degree[ei] += 1;
+        } else {
+            incident_degree[ei] += 1;
+            incident_degree[vi] += 1;
+            bin_neighbors[ei].push(vi);
+            bin_neighbors[vi].push(ei);
+        }
+    }
+
+    let find_ranks: Vec<usize> = comp
+        .vars
+        .iter()
+        .map(|&(name, _)| find_rank_of(query_find, name))
+        .collect();
+    let first_seen: Vec<usize> = comp.vars.iter().map(|&(_, seen)| seen).collect();
+
+    let mut placed = vec![false; d];
+    let mut edges_to_placed = vec![0usize; d];
+    let mut ordered = Vec::with_capacity(d);
+
+    let root = (0..d)
+        .max_by_key(|&i| {
+            (
+                incident_degree[i],
+                Reverse(find_ranks[i]),
+                Reverse(first_seen[i]),
+            )
+        })
+        .expect("non-empty cyclic component");
+
+    placed[root] = true;
+    for &nbr in &bin_neighbors[root] {
+        edges_to_placed[nbr] += 1;
+    }
+    ordered.push(comp.vars[root].0.to_string());
+
+    for _ in 1..d {
+        let next = (0..d)
+            .filter(|&i| !placed[i])
+            .max_by_key(|&i| {
+                (
+                    edges_to_placed[i],
+                    incident_degree[i],
+                    Reverse(find_ranks[i]),
+                    Reverse(first_seen[i]),
+                )
+            })
+            .expect("remaining unplaced component variable");
+        placed[next] = true;
+        for &nbr in &bin_neighbors[next] {
+            edges_to_placed[nbr] += 1;
+        }
+        ordered.push(comp.vars[next].0.to_string());
+    }
+
+    ordered
+}
+
+type LoadedComponentCsrs = (Vec<Arc<CsrGraph>>, AHashMap<AttributeId, usize>);
+
+fn load_component_csrs(
+    view: &WorldView,
+    comp: &CyclicComponent<'_>,
+) -> Result<LoadedComponentCsrs, MesoError> {
+    let mut csrs = Vec::new();
+    let mut attr_to_csr = AHashMap::new();
+    for pat in &comp.patterns {
+        if let Entry::Vacant(entry) = attr_to_csr.entry(pat.attr_id) {
+            let csr = view.get_or_build_csr(pat.attr_id, pat.is_many)?;
+            let idx = csrs.len();
+            csrs.push(csr);
+            entry.insert(idx);
+        }
+    }
+    Ok((csrs, attr_to_csr))
+}
+
+fn compile_component_plan(
+    comp: &CyclicComponent<'_>,
+    ordered_vars: Vec<String>,
+    attr_to_csr: &AHashMap<AttributeId, usize>,
+) -> CompiledWcojPlan {
+    let d = ordered_vars.len();
+    let pos_of: AHashMap<&str, usize> = ordered_vars
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.as_str(), i))
+        .collect();
+
+    let mut self_loops: Vec<Vec<usize>> = vec![Vec::new(); d];
+    let mut outgoing_from: Vec<Vec<(usize, usize, bool)>> = vec![Vec::new(); d];
+    let mut incoming_to: Vec<Vec<usize>> = vec![Vec::new(); d];
+    let mut seen_binary: AHashSet<(usize, usize, usize, bool)> = AHashSet::new();
+    let mut root_domains: Vec<(usize, bool)> = Vec::new();
+    let mut num_binary_edges = 0usize;
+
+    for pat in &comp.patterns {
+        let csr_idx = attr_to_csr[&pat.attr_id];
+        let ei = pos_of[pat.e_var];
+        let vi = pos_of[pat.v_var];
+
+        if ei == vi {
+            if !self_loops[ei].contains(&csr_idx) {
+                self_loops[ei].push(csr_idx);
+            }
+            if ei == 0 {
+                if !root_domains.contains(&(csr_idx, true)) {
+                    root_domains.push((csr_idx, true));
+                }
+                if !root_domains.contains(&(csr_idx, false)) {
+                    root_domains.push((csr_idx, false));
+                }
+            }
+        } else {
+            let (i, j, dir_i_to_j) = if ei < vi {
+                (ei, vi, true)
+            } else {
+                (vi, ei, false)
+            };
+            if seen_binary.insert((i, j, csr_idx, dir_i_to_j)) {
+                let edge_id = num_binary_edges;
+                num_binary_edges += 1;
+                outgoing_from[i].push((edge_id, csr_idx, dir_i_to_j));
+                incoming_to[j].push(edge_id);
+            }
+            if i == 0 && !root_domains.contains(&(csr_idx, dir_i_to_j)) {
+                root_domains.push((csr_idx, dir_i_to_j));
+            }
+        }
+    }
+
+    CompiledWcojPlan {
+        ordered_vars,
+        root_domains,
+        self_loops,
+        outgoing_from,
+        incoming_to,
+        num_binary_edges,
+    }
+}
+
+fn execute_leapfrog<F>(
+    plan: &CompiledWcojPlan,
+    csrs: &[Arc<CsrGraph>],
+    deadline: Option<Instant>,
+    mut on_tuple: F,
+) -> Result<(), MesoError>
+where
+    F: FnMut(&[u64]) -> ControlFlow<()>,
+{
+    check_deadline(deadline)?;
+
+    let d = plan.ordered_vars.len();
+    if d == 0 || plan.root_domains.is_empty() || csrs.iter().any(|c| c.num_edges() == 0) {
+        return Ok(());
+    }
+
+    let mut level_bufs: Vec<Vec<u64>> = vec![Vec::new(); d];
+    {
+        let mut root_slices: Vec<&[u64]> = Vec::with_capacity(plan.root_domains.len());
+        for &(csr_idx, is_src) in &plan.root_domains {
+            let s = if is_src {
+                csrs[csr_idx].nodes.as_slice()
+            } else {
+                csrs[csr_idx].rev_nodes.as_slice()
+            };
+            if s.is_empty() {
+                return Ok(());
+            }
+            root_slices.push(s);
+        }
+        intersect_sorted_u64(&root_slices, &mut level_bufs[0]);
+        if level_bufs[0].is_empty() {
+            return Ok(());
+        }
+    }
+
+    let mut active_slices: Vec<&[u64]> = vec![&[]; plan.num_binary_edges];
+    let mut pos: Vec<usize> = vec![0; d];
+    let mut tuple: Vec<u64> = vec![0; d];
+    let mut k: usize = 0;
+    let mut iter_steps: usize = 0;
+
+    loop {
+        let cand_opt = {
+            let slice: &[u64] = if k == 0 || plan.incoming_to[k].len() >= 2 {
+                &level_bufs[k]
+            } else {
+                active_slices[plan.incoming_to[k][0]]
+            };
+            let idx = pos[k];
+            if idx < slice.len() {
+                Some(slice[idx])
+            } else {
+                None
+            }
+        };
+
+        let Some(u) = cand_opt else {
+            if k == 0 {
+                break;
+            }
+            k -= 1;
+            continue;
+        };
+        pos[k] += 1;
+
+        iter_steps = iter_steps.wrapping_add(1);
+        if (iter_steps & 0xFFF) == 0 {
+            check_deadline(deadline)?;
+        }
+
+        // Verify any self-loops on level k.
+        let mut self_ok = true;
+        for &csr_idx in &plan.self_loops[k] {
+            let nbrs = csrs[csr_idx].neighbors(u);
+            if nbrs.is_empty() || nbrs.binary_search(&u).is_err() {
+                self_ok = false;
+                break;
+            }
+        }
+        if !self_ok {
+            continue;
+        }
+
+        // Eagerly populate outgoing_from[k] and prune dead branches immediately.
+        let mut branch_ok = true;
+        for &(edge_id, csr_idx, dir_i_to_j) in &plan.outgoing_from[k] {
+            let s = if dir_i_to_j {
+                csrs[csr_idx].neighbors(u)
+            } else {
+                csrs[csr_idx].rev_neighbors(u)
+            };
+            if s.is_empty() {
+                branch_ok = false;
+                break;
+            }
+            active_slices[edge_id] = s;
+        }
+        if !branch_ok {
+            continue;
+        }
+
+        tuple[k] = u;
+
+        if k + 1 == d {
+            if on_tuple(&tuple).is_break() {
+                break;
+            }
+        } else {
+            let next = k + 1;
+            let inc = &plan.incoming_to[next];
+            if inc.len() >= 2 {
+                if inc.len() <= 8 {
+                    let mut scratch: [&[u64]; 8] = [&[]; 8];
+                    for (dst, &edge_id) in scratch.iter_mut().zip(inc.iter()) {
+                        *dst = active_slices[edge_id];
+                    }
+                    intersect_sorted_u64(&scratch[..inc.len()], &mut level_bufs[next]);
+                } else {
+                    let mut scratch: Vec<&[u64]> = Vec::with_capacity(inc.len());
+                    for &edge_id in inc {
+                        scratch.push(active_slices[edge_id]);
+                    }
+                    intersect_sorted_u64(&scratch, &mut level_bufs[next]);
+                }
+                if level_bufs[next].is_empty() {
+                    continue;
+                }
+            } else if active_slices[inc[0]].is_empty() {
+                continue;
+            }
+            pos[next] = 0;
+            k = next;
+        }
+    }
+
+    Ok(())
+}
+
+fn is_pure_wcoj_shape(query: &Query) -> bool {
+    if query.where_clauses.len() < 3 || query.find.is_empty() || !query.order_by.is_empty() {
+        return false;
+    }
+    if !query
+        .find
+        .iter()
+        .all(|fs| matches!(fs, FindSpec::Variable(_)))
+    {
+        return false;
+    }
+    query.where_clauses.iter().all(|c| {
+        matches!(
+            c,
+            WhereClause::DataPattern {
+                src: None,
+                e: Term::Variable(_),
+                a: Term::Keyword(_),
+                v: Term::Variable(_),
+                tx: None,
+                op: None,
+            }
+        )
+    })
+}
+
+/// Checks whether a Now-mode query is eligible for the pure WCOJ fast path (used by `explain()`).
+pub(crate) fn is_pure_wcoj_query(query: &Query, active_schema: &SchemaMap) -> bool {
+    if !is_pure_wcoj_shape(query) {
+        return false;
+    }
+    let mut candidates = Vec::with_capacity(query.where_clauses.len());
+    for (idx, clause) in query.where_clauses.iter().enumerate() {
+        let WhereClause::DataPattern {
+            e: Term::Variable(ev),
+            a: Term::Keyword(akw),
+            v: Term::Variable(vv),
+            ..
+        } = clause
+        else {
+            return false;
+        };
+        let Some(attr_id) = active_schema.get_id(akw) else {
+            return false;
+        };
+        let Some(attr) = active_schema.get_by_id(attr_id) else {
+            return false;
+        };
+        if attr.value_type != ValueType::Ref {
+            return false;
+        }
+        candidates.push(CandidatePattern {
+            clause_idx: idx,
+            src_opt: None,
+            e_var: ev.as_str(),
+            v_var: vv.as_str(),
+            attr_id,
+            is_many: attr.cardinality == Cardinality::Many,
+        });
+    }
+    let components = extract_2core_components_from_candidates(candidates);
+    components.len() == 1 && components[0].clause_indices.len() == query.where_clauses.len()
+}
+
+pub(crate) type PureWcojColumns = (Vec<ArrayRef>, Vec<Field>);
+
+/// Mode A — Pure WCOJ Direct Arrow Builder.
+pub(crate) fn try_execute_pure_wcoj(
+    view: &WorldView,
+    query: &Query,
+    active_schema: &SchemaMap,
+    deadline: Option<Instant>,
+) -> Result<Option<PureWcojColumns>, MesoError> {
+    if !is_pure_wcoj_shape(query) {
+        return Ok(None);
+    }
+
+    let empty_bound = AHashSet::new();
+    let resolve_db = |_: Option<&str>| Ok((view, active_schema));
+    let candidates =
+        collect_candidate_patterns(&query.where_clauses, None, &empty_bound, None, &resolve_db)?;
+    let components = extract_2core_components_from_candidates(candidates);
+    if components.len() != 1 || components[0].clause_indices.len() != query.where_clauses.len() {
+        return Ok(None);
+    }
+    let comp = &components[0];
+
+    // Upfront validation before any empty/limit short-circuit.
+    if matches!(
+        query.find_shape,
+        FindReturnShape::Scalar | FindReturnShape::Collection
+    ) && query.find.len() != 1
+    {
+        return Err(MesoError::InvalidQuery(format!(
+            "{:?} :find shape requires exactly 1 projection element, got {}",
+            query.find_shape,
+            query.find.len()
+        )));
+    }
+    if let Some(ref rk) = query.return_keys {
+        if query.find_shape != FindReturnShape::Relation {
+            return Err(MesoError::InvalidQuery(
+                ":keys/:strs/:syms can only be used with relation :find shape".into(),
+            ));
+        }
+        if rk.names().len() != query.find.len() {
+            return Err(MesoError::InvalidQuery(format!(
+                "Return keys count ({}) does not match :find count ({})",
+                rk.names().len(),
+                query.find.len()
+            )));
+        }
+    }
+
+    let ordered_vars = order_component_vars(comp, &query.find);
+    let d = ordered_vars.len();
+    let var_to_pos: AHashMap<&str, usize> = ordered_vars
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v.as_str(), i))
+        .collect();
+
+    let mut find_positions = Vec::with_capacity(query.find.len());
+    let mut default_fields = Vec::with_capacity(query.find.len());
+    for fs in &query.find {
+        let FindSpec::Variable(v) = fs else {
+            unreachable!();
+        };
+        let Some(&pos) = var_to_pos.get(v.as_str()) else {
+            return Err(MesoError::PlanError(format!(
+                "Unbound variable in find: {}",
+                v
+            )));
+        };
+        find_positions.push(pos);
+        default_fields.push(Field::new(v.replace('?', ""), DataType::UInt64, true));
+    }
+
+    let mut with_positions = Vec::with_capacity(query.with_vars.len());
+    for wv in &query.with_vars {
+        let Some(&pos) = var_to_pos.get(wv.as_str()) else {
+            return Err(MesoError::PlanError(format!(
+                "Unbound variable in :with: {}",
+                wv
+            )));
+        };
+        with_positions.push(pos);
+    }
+
+    let offset = query.offset.unwrap_or(0);
+    let eff_limit = match (query.limit, query.find_shape) {
+        (Some(l), FindReturnShape::Scalar | FindReturnShape::Tuple) => l.min(1),
+        (Some(l), _) => l,
+        (None, FindReturnShape::Scalar | FindReturnShape::Tuple) => 1,
+        (None, _) => usize::MAX,
+    };
+
+    if eff_limit == 0 {
+        let empty_cols: Vec<ArrayRef> = (0..find_positions.len())
+            .map(|_| Arc::new(UInt64Array::from(Vec::<u64>::new())) as ArrayRef)
+            .collect();
+        return Ok(Some((empty_cols, default_fields)));
+    }
+
+    let mut key_var_positions: Vec<usize> = Vec::with_capacity(d);
+    for &p in find_positions.iter().chain(with_positions.iter()) {
+        if !key_var_positions.contains(&p) {
+            key_var_positions.push(p);
+        }
+    }
+    let mut dedup = ProjectedKeyDedup::new(d, key_var_positions);
+
+    let (csrs, attr_to_csr) = load_component_csrs(view, comp)?;
+    let plan = compile_component_plan(comp, ordered_vars, &attr_to_csr);
+
+    let init_cap = eff_limit.min(4_096);
+    let mut builders: Vec<UInt64Builder> = (0..find_positions.len())
+        .map(|_| UInt64Builder::with_capacity(init_cap))
+        .collect();
+
+    let mut matched_seen = 0usize;
+    let mut emitted = 0usize;
+
+    execute_leapfrog(&plan, &csrs, deadline, |tuple| {
+        if !dedup.insert(tuple) {
+            return ControlFlow::Continue(());
+        }
+        if matched_seen < offset {
+            matched_seen += 1;
+            return ControlFlow::Continue(());
+        }
+        for (builder, &pos) in builders.iter_mut().zip(find_positions.iter()) {
+            builder.append_value(tuple[pos]);
+        }
+        matched_seen += 1;
+        emitted += 1;
+        if emitted >= eff_limit {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })?;
+
+    let columns: Vec<ArrayRef> = builders
+        .into_iter()
+        .map(|mut b| Arc::new(b.finish()) as ArrayRef)
+        .collect();
+    Ok(Some((columns, default_fields)))
+}
+
+/// Mode B — Residual-Clause WCOJ Component Step.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_extract_and_run_wcoj_step<'a, F>(
+    query_find: &[FindSpec],
+    clauses: &[WhereClause],
+    scheduled: &mut [bool],
+    remaining_count: &mut usize,
+    current_rel: &Relation,
+    interner: &mut VarInterner,
+    resolve_db: F,
+    deadline: Option<Instant>,
+) -> Result<Option<Relation>, MesoError>
+where
+    F: Fn(Option<&str>) -> Result<(&'a WorldView, &'a SchemaMap), MesoError>,
+{
+    let bound_vars: AHashSet<VarId> = current_rel.vars.iter().copied().collect();
+    let candidates = collect_candidate_patterns(
+        clauses,
+        Some(scheduled),
+        &bound_vars,
+        Some(interner),
+        &resolve_db,
+    )?;
+    let components = extract_2core_components_from_candidates(candidates);
+    let Some(comp) = components.first() else {
+        return Ok(None);
+    };
+
+    for &idx in &comp.clause_indices {
+        debug_assert!(!scheduled[idx]);
+        scheduled[idx] = true;
+        *remaining_count -= 1;
+    }
+
+    let ordered_vars = order_component_vars(comp, query_find);
+    let mut comp_var_ids = Vec::with_capacity(ordered_vars.len());
+    for vname in &ordered_vars {
+        comp_var_ids.push(interner.get_or_intern(vname)?);
+    }
+
+    if current_rel.is_empty() {
+        let mut out_vars = current_rel.vars.clone();
+        for vid in comp_var_ids {
+            if !out_vars.contains(&vid) {
+                out_vars.push(vid);
+            }
+        }
+        return Ok(Some(Relation::empty(out_vars)));
+    }
+
+    let (view, _) = resolve_db(comp.src_opt)?;
+    let (csrs, attr_to_csr) = load_component_csrs(view, comp)?;
+    let plan = compile_component_plan(comp, ordered_vars, &attr_to_csr);
+
+    let mut wcoj_rel = Relation::with_capacity(comp_var_ids, 64);
+    execute_leapfrog(&plan, &csrs, deadline, |tuple| {
+        for &u in tuple {
+            wcoj_rel.data.push(Value::Ref(u));
+        }
+        wcoj_rel.rows += 1;
+        ControlFlow::Continue(())
+    })?;
+
+    if current_rel.vars.is_empty() && current_rel.rows == 1 {
+        Ok(Some(wcoj_rel))
+    } else {
+        Ok(Some(hash_join_with_deadline(
+            current_rel,
+            &wcoj_rel,
+            deadline,
+        )?))
+    }
 }
