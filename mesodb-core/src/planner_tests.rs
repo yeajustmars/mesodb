@@ -1991,3 +1991,700 @@ async fn test_phase6b_aevt_merge_join_group_by_sso_overflow_and_overlay() {
 
     db.shutdown().await.unwrap();
 }
+
+fn tc_build_rank_csr(edges: &[(u64, u64)]) -> crate::wcoj::RankCsr {
+    let mut node_set = std::collections::BTreeSet::new();
+    for &(u, v) in edges {
+        node_set.insert(u);
+        node_set.insert(v);
+    }
+    let all_nodes: Vec<u64> = node_set.into_iter().collect();
+    let v = all_nodes.len();
+    let mut fwd_adj: Vec<Vec<u32>> = vec![Vec::new(); v];
+    let mut rev_adj: Vec<Vec<u32>> = vec![Vec::new(); v];
+    for &(u, w) in edges {
+        let ur = all_nodes.binary_search(&u).unwrap() as u32;
+        let wr = all_nodes.binary_search(&w).unwrap() as u32;
+        fwd_adj[ur as usize].push(wr);
+        rev_adj[wr as usize].push(ur);
+    }
+
+    let mut fwd_offsets = Vec::with_capacity(v + 1);
+    let mut fwd_targets = Vec::new();
+    fwd_offsets.push(0);
+    for nbrs in &mut fwd_adj {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+        fwd_targets.extend_from_slice(nbrs);
+        fwd_offsets.push(fwd_targets.len() as u32);
+    }
+
+    let mut rev_offsets = Vec::with_capacity(v + 1);
+    let mut rev_sources = Vec::new();
+    rev_offsets.push(0);
+    for nbrs in &mut rev_adj {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+        rev_sources.extend_from_slice(nbrs);
+        rev_offsets.push(rev_sources.len() as u32);
+    }
+
+    crate::wcoj::RankCsr {
+        all_nodes,
+        fwd_offsets,
+        fwd_targets,
+        rev_offsets,
+        rev_sources,
+    }
+}
+
+fn tc_make_spec(
+    reverse_edge: bool,
+    from_bounds: (super::EntityId, super::EntityId),
+    to_bounds: (super::EntityId, super::EntityId),
+) -> super::TransitiveClosureSpec {
+    super::TransitiveClosureSpec {
+        src: None,
+        attr_id: 1,
+        is_many: true,
+        reverse_edge,
+        from_bounds,
+        to_bounds,
+    }
+}
+
+/// Reference fixed-point oracle computing the exact 1+-hop transitive closure E_{F,T}^+.
+fn tc_oracle_pairs(
+    edges: &[(u64, u64)],
+    reverse_edge: bool,
+    from_bounds: (u64, u64),
+    to_bounds: (u64, u64),
+) -> std::collections::BTreeSet<(u64, u64)> {
+    let base_edges: std::collections::BTreeSet<(u64, u64)> = edges
+        .iter()
+        .map(|&(u, v)| if reverse_edge { (v, u) } else { (u, v) })
+        .filter(|&(u, v)| {
+            (from_bounds.0..=from_bounds.1).contains(&u) && (to_bounds.0..=to_bounds.1).contains(&v)
+        })
+        .collect();
+
+    let mut closure = base_edges.clone();
+    loop {
+        let mut additions = Vec::new();
+        for &(u, m) in &closure {
+            for &(m2, v) in &base_edges {
+                if m == m2 && !closure.contains(&(u, v)) {
+                    additions.push((u, v));
+                }
+            }
+        }
+        if additions.is_empty() {
+            break;
+        }
+        closure.extend(additions);
+    }
+    closure
+}
+
+fn tc_collect_bitset_nodes(
+    rcsr: &crate::wcoj::RankCsr,
+    vis: Option<super::VisitBitset>,
+) -> Vec<u64> {
+    let mut out = Vec::new();
+    if let Some(bits) = vis {
+        super::for_each_set_bit(bits.as_slice(), |r| {
+            out.push(rcsr.all_nodes[r as usize]);
+            std::ops::ControlFlow::Continue(())
+        });
+    }
+    out
+}
+
+/// Cross-checks every `TcGraphView` kernel against the fixed-point oracle.
+fn tc_assert_all_kernels_match_oracle(
+    edges: &[(u64, u64)],
+    reverse_edge: bool,
+    from_bounds: (u64, u64),
+    to_bounds: (u64, u64),
+    extra_probe_ids: &[u64],
+) {
+    let rcsr = tc_build_rank_csr(edges);
+    let spec = tc_make_spec(reverse_edge, from_bounds, to_bounds);
+    let tc = super::TcGraphView::new(&rcsr, &spec);
+    let expected = tc_oracle_pairs(edges, reverse_edge, from_bounds, to_bounds);
+
+    // 1. All-pairs (no duplicates, exact match)
+    let mut got_pairs = Vec::new();
+    tc.for_each_all_pairs(None, |u, v| {
+        got_pairs.push((u, v));
+        std::ops::ControlFlow::Continue(())
+    })
+    .unwrap();
+    let got_pair_set: std::collections::BTreeSet<(u64, u64)> = got_pairs.iter().copied().collect();
+    assert_eq!(
+        got_pairs.len(),
+        got_pair_set.len(),
+        "duplicate pair emitted by for_each_all_pairs"
+    );
+    assert_eq!(got_pair_set, expected);
+
+    // 2. Reflexive single-var `(R ?x ?x)`
+    let expected_refl: Vec<u64> = expected
+        .iter()
+        .filter_map(|&(u, v)| (u == v).then_some(u))
+        .collect();
+    let mut got_refl = Vec::new();
+    tc.for_each_reflexive(None, |u| {
+        got_refl.push(u);
+        std::ops::ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(got_refl, expected_refl);
+
+    // 3. Distinct sources and targets with >= 1 valid step
+    let expected_srcs: Vec<u64> = expected
+        .iter()
+        .map(|&(u, _)| u)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let expected_dsts: Vec<u64> = expected
+        .iter()
+        .map(|&(_, v)| v)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    assert_eq!(
+        tc.count_sources_with_step(None).unwrap(),
+        expected_srcs.len() as u64
+    );
+    assert_eq!(
+        tc.count_targets_with_step(None).unwrap(),
+        expected_dsts.len() as u64
+    );
+
+    let mut got_srcs = Vec::new();
+    tc.for_each_source_with_step(None, |u| {
+        got_srcs.push(u);
+        std::ops::ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(got_srcs, expected_srcs);
+
+    let mut got_dsts = Vec::new();
+    tc.for_each_target_with_step(None, |v| {
+        got_dsts.push(v);
+        std::ops::ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(got_dsts, expected_dsts);
+
+    // 4. Forward BFS, Backward BFS, and both-bound `is_reachable_id`
+    let mut probe_ids: std::collections::BTreeSet<u64> = rcsr.all_nodes.iter().copied().collect();
+    probe_ids.extend(extra_probe_ids.iter().copied());
+
+    for &u in &probe_ids {
+        let exp_fwd: Vec<u64> = expected
+            .iter()
+            .filter_map(|&(s, t)| (s == u).then_some(t))
+            .collect();
+        let got_fwd = tc_collect_bitset_nodes(&rcsr, tc.forward_bfs_from_id(u, None).unwrap());
+        assert_eq!(got_fwd, exp_fwd, "forward_bfs mismatch for src={u}");
+
+        let exp_bwd: Vec<u64> = expected
+            .iter()
+            .filter_map(|&(s, t)| (t == u).then_some(s))
+            .collect();
+        let got_bwd = tc_collect_bitset_nodes(&rcsr, tc.backward_bfs_from_id(u, None).unwrap());
+        assert_eq!(got_bwd, exp_bwd, "backward_bfs mismatch for dst={u}");
+
+        for &v in &probe_ids {
+            assert_eq!(
+                tc.is_reachable_id(u, v, None).unwrap(),
+                expected.contains(&(u, v)),
+                "is_reachable_id mismatch for ({u} -> {v})"
+            );
+        }
+    }
+}
+
+#[test]
+fn tc_dag_never_reflexive_all_kernels() {
+    let edges = [(1, 2), (2, 3), (3, 4)];
+    tc_assert_all_kernels_match_oracle(&edges, false, (0, u64::MAX), (0, u64::MAX), &[0, 5]);
+
+    let rcsr = tc_build_rank_csr(&edges);
+    let tc = super::TcGraphView::new(&rcsr, &tc_make_spec(false, (0, u64::MAX), (0, u64::MAX)));
+    assert_eq!(
+        tc_collect_bitset_nodes(&rcsr, tc.forward_bfs_from_id(1, None).unwrap()),
+        vec![2, 3, 4]
+    );
+    assert!(!tc.is_reachable_id(1, 1, None).unwrap());
+    assert!(!tc.is_reachable_id(4, 4, None).unwrap());
+    assert!(!tc.is_reachable_id(4, 1, None).unwrap());
+}
+
+#[test]
+fn tc_cycle_and_self_loop_reflexivity() {
+    // 3-cycle {1,2,3}, self-loop {10}, acyclic edge {20->21}
+    let edges = [(1, 2), (2, 3), (3, 1), (10, 10), (20, 21)];
+    tc_assert_all_kernels_match_oracle(&edges, false, (0, u64::MAX), (0, u64::MAX), &[0, 99]);
+
+    let rcsr = tc_build_rank_csr(&edges);
+    let tc = super::TcGraphView::new(&rcsr, &tc_make_spec(false, (0, u64::MAX), (0, u64::MAX)));
+    assert!(tc.is_reachable_id(1, 1, None).unwrap());
+    assert!(tc.is_reachable_id(10, 10, None).unwrap());
+    assert!(!tc.is_reachable_id(20, 20, None).unwrap());
+    assert!(!tc.is_reachable_id(21, 21, None).unwrap());
+}
+
+#[test]
+fn tc_lollipop_stem_into_cycle() {
+    // Stem 1 -> 2 entering cycle 2 -> 3 -> 4 -> 2, plus exit tail 4 -> 5
+    let edges = [(1, 2), (2, 3), (3, 4), (4, 2), (4, 5)];
+    tc_assert_all_kernels_match_oracle(&edges, false, (0, u64::MAX), (0, u64::MAX), &[0, 6]);
+    tc_assert_all_kernels_match_oracle(&edges, true, (0, u64::MAX), (0, u64::MAX), &[0, 6]);
+}
+
+#[test]
+fn tc_diamond_and_duplicate_edges_no_duplicate_emission() {
+    let edges = [(1, 2), (1, 3), (2, 4), (3, 4), (4, 5), (1, 2), (2, 4)];
+    tc_assert_all_kernels_match_oracle(&edges, false, (0, u64::MAX), (0, u64::MAX), &[0, 6]);
+}
+
+#[test]
+fn tc_empty_graph_and_missing_endpoints() {
+    tc_assert_all_kernels_match_oracle(&[], false, (0, u64::MAX), (0, u64::MAX), &[0, 1, 42]);
+    tc_assert_all_kernels_match_oracle(&[], true, (0, u64::MAX), (0, u64::MAX), &[0, 1, 42]);
+}
+
+#[test]
+fn tc_path_validity_intermediate_in_t_minus_f() {
+    // 1 -> 2 -> 3 with F=[1,1], T=[2,3]:
+    // 1 -> 2 is valid (1 in F, 2 in T), but 1 -> 2 -> 3 is INVALID because 2 is NOT in F.
+    let edges = [(1, 2), (2, 3)];
+    tc_assert_all_kernels_match_oracle(&edges, false, (1, 1), (2, 3), &[0, 4]);
+
+    let rcsr = tc_build_rank_csr(&edges);
+    let tc = super::TcGraphView::new(&rcsr, &tc_make_spec(false, (1, 1), (2, 3)));
+    assert!(tc.is_reachable_id(1, 2, None).unwrap());
+    assert!(!tc.is_reachable_id(1, 3, None).unwrap());
+    assert!(tc.backward_bfs_from_id(3, None).unwrap().is_none());
+}
+
+#[test]
+fn tc_path_validity_intermediate_in_f_minus_t() {
+    // 1 -> 2 -> 3 with F=[1,2], T=[3,3]:
+    // 2 -> 3 is valid (2 in F, 3 in T), but 1 -> 2 -> 3 is INVALID because 2 is NOT in T.
+    let edges = [(1, 2), (2, 3)];
+    tc_assert_all_kernels_match_oracle(&edges, false, (1, 2), (3, 3), &[0, 4]);
+
+    let rcsr = tc_build_rank_csr(&edges);
+    let tc = super::TcGraphView::new(&rcsr, &tc_make_spec(false, (1, 2), (3, 3)));
+    assert!(tc.is_reachable_id(2, 3, None).unwrap());
+    assert!(!tc.is_reachable_id(1, 3, None).unwrap());
+    assert!(tc.forward_bfs_from_id(1, None).unwrap().is_none());
+}
+
+#[test]
+fn tc_cycle_broken_and_preserved_under_1c_upper_bound() {
+    // Exact 1C benchmark pattern: `[(<= ?y 100)]` => F=[0, u64::MAX], T=[0, 100].
+    // Cycle 1 -> 2 -> 101 -> 1 is broken at 101; cycle 10 -> 50 -> 100 -> 10 stays intact.
+    // Node 200 (outside T, inside F) can still start paths into <= 100.
+    let edges = [
+        (1, 2),
+        (2, 101),
+        (101, 1),
+        (10, 50),
+        (50, 100),
+        (100, 10),
+        (200, 10),
+    ];
+    tc_assert_all_kernels_match_oracle(&edges, false, (0, u64::MAX), (0, 100), &[0, 101, 200]);
+    tc_assert_all_kernels_match_oracle(&edges, true, (0, u64::MAX), (0, 100), &[0, 101, 200]);
+}
+
+#[test]
+fn tc_disjoint_and_inverted_bounds() {
+    // Disjoint F=[1,5] and T=[10,20]: only 1-hop bridges (u in F, v in T) are valid;
+    // 2-hop extensions inside T (10 -> 15) must NOT be followed.
+    let edges = [(1, 10), (10, 15), (2, 3), (3, 20), (5, 10)];
+    tc_assert_all_kernels_match_oracle(&edges, false, (1, 5), (10, 20), &[0, 6, 25]);
+
+    // Inverted empty bounds
+    tc_assert_all_kernels_match_oracle(&edges, false, (10, 5), (0, u64::MAX), &[1, 10]);
+    tc_assert_all_kernels_match_oracle(&edges, false, (0, u64::MAX), (1, 0), &[1, 10]);
+}
+
+#[test]
+fn tc_sparse_high_u64_entity_ids() {
+    let a = 1_000_000_000_000u64;
+    let b = u64::MAX - 2;
+    let c = u64::MAX - 1;
+    let d = u64::MAX;
+    let edges = [(a, b), (b, c), (c, d), (d, b)];
+    tc_assert_all_kernels_match_oracle(&edges, false, (a, d), (a, d), &[0, a - 1]);
+    tc_assert_all_kernels_match_oracle(&edges, false, (b, d), (c, d), &[a]);
+}
+
+#[test]
+fn tc_heap_bitset_over_4096_vertices() {
+    // 4105 vertices forces `VisitBitset::Heap` (> 4096) and crosses 64-bit word boundaries.
+    const N: u64 = 4105;
+    let mut edges: Vec<(u64, u64)> = (0..N - 1).map(|i| (i, i + 1)).collect();
+
+    // Acyclic chain 0 -> 1 -> ... -> 4104
+    let rcsr_dag = tc_build_rank_csr(&edges);
+    let tc_dag = super::TcGraphView::new(
+        &rcsr_dag,
+        &tc_make_spec(false, (0, u64::MAX), (0, u64::MAX)),
+    );
+    let vis_dag = tc_dag.forward_bfs_from_id(0, None).unwrap().unwrap();
+    assert!(matches!(vis_dag, super::VisitBitset::Heap(_)));
+    assert_eq!(super::count_set_bits(vis_dag.as_slice()), N - 1);
+    assert!(!tc_dag.is_reachable_id(0, 0, None).unwrap());
+    assert!(tc_dag.is_reachable_id(0, 4096, None).unwrap());
+    assert!(tc_dag.is_reachable_id(0, N - 1, None).unwrap());
+
+    let bwd_dag = tc_dag.backward_bfs_from_id(N - 1, None).unwrap().unwrap();
+    assert!(matches!(bwd_dag, super::VisitBitset::Heap(_)));
+    assert_eq!(super::count_set_bits(bwd_dag.as_slice()), N - 1);
+
+    // Close into a cycle 4104 -> 0
+    edges.push((N - 1, 0));
+    let rcsr_cyc = tc_build_rank_csr(&edges);
+    let tc_cyc = super::TcGraphView::new(
+        &rcsr_cyc,
+        &tc_make_spec(false, (0, u64::MAX), (0, u64::MAX)),
+    );
+    let vis_cyc = tc_cyc.forward_bfs_from_id(0, None).unwrap().unwrap();
+    assert_eq!(super::count_set_bits(vis_cyc.as_slice()), N);
+    assert!(tc_cyc.is_reachable_id(0, 0, None).unwrap());
+    assert!(tc_cyc.is_reachable_id(4095, 4096, None).unwrap());
+    assert!(tc_cyc.is_reachable_id(4096, 63, None).unwrap());
+}
+
+#[test]
+fn tc_early_break_control_flow() {
+    let edges = [(1, 2), (2, 3), (3, 1), (4, 5), (5, 4)];
+    let rcsr = tc_build_rank_csr(&edges);
+    let tc = super::TcGraphView::new(&rcsr, &tc_make_spec(false, (0, u64::MAX), (0, u64::MAX)));
+
+    let mut pair_count = 0usize;
+    tc.for_each_all_pairs(None, |_, _| {
+        pair_count += 1;
+        if pair_count == 2 {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    })
+    .unwrap();
+    assert_eq!(pair_count, 2);
+
+    let mut refl_count = 0usize;
+    tc.for_each_reflexive(None, |_| {
+        refl_count += 1;
+        std::ops::ControlFlow::Break(())
+    })
+    .unwrap();
+    assert_eq!(refl_count, 1);
+
+    let mut src_count = 0usize;
+    tc.for_each_source_with_step(None, |_| {
+        src_count += 1;
+        std::ops::ControlFlow::Break(())
+    })
+    .unwrap();
+    assert_eq!(src_count, 1);
+
+    let mut dst_count = 0usize;
+    tc.for_each_target_with_step(None, |_| {
+        dst_count += 1;
+        std::ops::ControlFlow::Break(())
+    })
+    .unwrap();
+    assert_eq!(dst_count, 1);
+
+    let vis = tc.forward_bfs_from_id(1, None).unwrap().unwrap();
+    let mut bit_hits = 0usize;
+    super::for_each_set_bit(vis.as_slice(), |_| {
+        bit_hits += 1;
+        std::ops::ControlFlow::Break(())
+    });
+    assert_eq!(bit_hits, 1);
+}
+
+#[test]
+fn tc_expired_deadline_returns_timeout() {
+    let edges = [(1, 2), (2, 3), (3, 4)];
+    let rcsr = tc_build_rank_csr(&edges);
+    let tc = super::TcGraphView::new(&rcsr, &tc_make_spec(false, (0, u64::MAX), (0, u64::MAX)));
+    let expired = Some(
+        std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(10))
+            .expect("monotonic clock must support 10ms subtraction"),
+    );
+
+    assert!(tc.forward_bfs_from_id(1, expired).is_err());
+    assert!(tc.backward_bfs_from_id(4, expired).is_err());
+    assert!(tc.is_reachable_id(1, 4, expired).is_err());
+    assert!(
+        tc.for_each_reflexive(expired, |_| std::ops::ControlFlow::Continue(()))
+            .is_err()
+    );
+    assert!(
+        tc.for_each_all_pairs(expired, |_, _| std::ops::ControlFlow::Continue(()))
+            .is_err()
+    );
+    assert!(tc.count_sources_with_step(expired).is_err());
+    assert!(tc.count_targets_with_step(expired).is_err());
+}
+
+#[test]
+fn tc_bitset_and_rank_slice_helpers() {
+    assert!(matches!(
+        super::VisitBitset::new(0),
+        super::VisitBitset::Stack(_, 0)
+    ));
+    assert!(matches!(
+        super::VisitBitset::new(64),
+        super::VisitBitset::Stack(_, 1)
+    ));
+    assert!(matches!(
+        super::VisitBitset::new(65),
+        super::VisitBitset::Stack(_, 2)
+    ));
+    assert!(matches!(
+        super::VisitBitset::new(4096),
+        super::VisitBitset::Stack(_, 64)
+    ));
+    assert!(matches!(
+        super::VisitBitset::new(4097),
+        super::VisitBitset::Heap(ref v) if v.len() == 65
+    ));
+
+    let mut bs = super::VisitBitset::new(130);
+    let words = bs.as_mut_slice();
+    assert!(!super::test_and_set_bit(words, 0));
+    assert!(super::test_and_set_bit(words, 0));
+    assert!(!super::test_and_set_bit(words, 63));
+    assert!(!super::test_and_set_bit(words, 64));
+    assert!(!super::test_and_set_bit(words, 129));
+    assert_eq!(super::count_set_bits(words), 4);
+
+    let mut bits = Vec::new();
+    super::for_each_set_bit(words, |r| {
+        bits.push(r);
+        std::ops::ControlFlow::Continue(())
+    });
+    assert_eq!(bits, vec![0, 63, 64, 129]);
+
+    let nodes = [10u64, 20, 30, 40, 50];
+    assert_eq!(
+        super::entity_bounds_to_rank_range(&nodes, (0, u64::MAX)),
+        (0, 5)
+    );
+    assert_eq!(super::entity_bounds_to_rank_range(&nodes, (20, 40)), (1, 4));
+    assert_eq!(super::entity_bounds_to_rank_range(&nodes, (21, 39)), (2, 3));
+    assert_eq!(super::entity_bounds_to_rank_range(&nodes, (21, 29)), (0, 0));
+    assert_eq!(super::entity_bounds_to_rank_range(&nodes, (50, 50)), (4, 5));
+    assert_eq!(
+        super::entity_bounds_to_rank_range(&nodes, (51, u64::MAX)),
+        (0, 0)
+    );
+    assert_eq!(super::entity_bounds_to_rank_range(&nodes, (30, 20)), (0, 0));
+    assert_eq!(
+        super::entity_bounds_to_rank_range(&[], (0, u64::MAX)),
+        (0, 0)
+    );
+
+    let nbrs = [2u32, 5, 9, 12];
+    assert_eq!(super::slice_from_min_rank(&nbrs, 0), &[2, 5, 9, 12]);
+    assert_eq!(super::slice_from_min_rank(&nbrs, 2), &[2, 5, 9, 12]);
+    assert_eq!(super::slice_from_min_rank(&nbrs, 6), &[9, 12]);
+    assert!(super::slice_from_min_rank(&nbrs, 13).is_empty());
+}
+
+#[test]
+fn tc_extract_step_bounds_edge_cases() {
+    let fn_pred = |op: &str, a: super::Term, b: super::Term| super::WhereClause::Function {
+        fn_name: op.to_string(),
+        args: vec![a, b],
+        binding: None,
+    };
+
+    // 1. No guards -> full (0..=u64::MAX)
+    assert_eq!(
+        super::extract_tc_step_bounds(&[], "?x", "?y"),
+        Some(((0, u64::MAX), (0, u64::MAX)))
+    );
+
+    // 2. Equivalent direct vs flipped operand order (`?y <= 100` == `100 >= ?y`)
+    let direct = vec![fn_pred(
+        "<=",
+        super::Term::Variable("?y".into()),
+        super::Term::Integer(100),
+    )];
+    let flipped = vec![fn_pred(
+        ">=",
+        super::Term::Integer(100),
+        super::Term::Variable("?y".into()),
+    )];
+    assert_eq!(
+        super::extract_tc_step_bounds(&direct, "?x", "?y"),
+        Some(((0, u64::MAX), (0, 100)))
+    );
+    assert_eq!(
+        super::extract_tc_step_bounds(&direct, "?x", "?y"),
+        super::extract_tc_step_bounds(&flipped, "?x", "?y")
+    );
+
+    // 3. Multiple tightening bounds on both step_from and step_to
+    let multi = vec![
+        fn_pred(
+            ">",
+            super::Term::Variable("?x".into()),
+            super::Term::Integer(5),
+        ),
+        fn_pred(
+            "<=",
+            super::Term::Variable("?x".into()),
+            super::Term::Integer(50),
+        ),
+        fn_pred(
+            ">=",
+            super::Term::Variable("?y".into()),
+            super::Term::Integer(10),
+        ),
+        fn_pred(
+            "<",
+            super::Term::Variable("?y".into()),
+            super::Term::Integer(20),
+        ),
+    ];
+    assert_eq!(
+        super::extract_tc_step_bounds(&multi, "?x", "?y"),
+        Some(((6, 50), (10, 19)))
+    );
+
+    // 4. Contradictory / negative bounds normalize to canonical empty `(1, 0)`
+    let empty1 = vec![
+        fn_pred(
+            ">",
+            super::Term::Variable("?y".into()),
+            super::Term::Integer(100),
+        ),
+        fn_pred(
+            "<",
+            super::Term::Variable("?y".into()),
+            super::Term::Integer(50),
+        ),
+    ];
+    let empty2 = vec![fn_pred(
+        "<",
+        super::Term::Variable("?y".into()),
+        super::Term::Integer(0),
+    )];
+    assert_eq!(
+        super::extract_tc_step_bounds(&empty1, "?x", "?y"),
+        Some(((0, u64::MAX), (1, 0)))
+    );
+    assert_eq!(
+        super::extract_tc_step_bounds(&empty2, "?x", "?y"),
+        Some(((0, u64::MAX), (1, 0)))
+    );
+
+    // 5. Rejects guard on passthrough variable (`?z`)
+    let passthrough = vec![fn_pred(
+        "<=",
+        super::Term::Variable("?z".into()),
+        super::Term::Integer(100),
+    )];
+    assert_eq!(
+        super::extract_tc_step_bounds(&passthrough, "?x", "?y"),
+        None
+    );
+
+    // 6. Rejects unsupported ops, non-integer literals, wrong arity, or bound functions
+    assert_eq!(
+        super::extract_tc_step_bounds(
+            &[fn_pred(
+                "=",
+                super::Term::Variable("?y".into()),
+                super::Term::Integer(10)
+            )],
+            "?x",
+            "?y"
+        ),
+        None
+    );
+    assert_eq!(
+        super::extract_tc_step_bounds(
+            &[fn_pred(
+                "<=",
+                super::Term::Variable("?y".into()),
+                super::Term::Float(10.0)
+            )],
+            "?x",
+            "?y"
+        ),
+        None
+    );
+    assert_eq!(
+        super::extract_tc_step_bounds(
+            &[super::WhereClause::Function {
+                fn_name: "<=".into(),
+                args: vec![super::Term::Variable("?y".into()), super::Term::Integer(10)],
+                binding: Some(super::Binding::Scalar("?b".into())),
+            }],
+            "?x",
+            "?y"
+        ),
+        None
+    );
+}
+
+#[test]
+fn tc_collect_rule_call_sites_nested_clauses() {
+    let clauses = vec![
+        super::WhereClause::RuleExpr {
+            rule_name: "reach".into(),
+            args: vec![super::Term::Integer(1), super::Term::Variable("?y".into())],
+        },
+        super::WhereClause::And(vec![super::WhereClause::RuleExpr {
+            rule_name: "other".into(),
+            args: vec![super::Term::Variable("?y".into())],
+        }]),
+        super::WhereClause::Or {
+            join_vars: None,
+            clauses: vec![super::WhereClause::RuleExpr {
+                rule_name: "reach".into(),
+                args: vec![super::Term::Integer(2), super::Term::Variable("?y".into())],
+            }],
+        },
+        super::WhereClause::Not {
+            join_vars: None,
+            clauses: vec![super::WhereClause::RuleExpr {
+                rule_name: "reach".into(),
+                args: vec![super::Term::Integer(3), super::Term::Variable("?y".into())],
+            }],
+        },
+    ];
+
+    let mut sites = Vec::new();
+    assert!(super::collect_rule_call_sites(
+        &clauses, "reach", &mut sites
+    ));
+    assert_eq!(sites.len(), 3);
+
+    let mut unused = Vec::new();
+    assert!(super::collect_rule_call_sites(
+        &clauses,
+        "missing",
+        &mut unused
+    ));
+    assert!(unused.is_empty());
+    assert!(!super::clauses_contain_subquery(&clauses));
+}
