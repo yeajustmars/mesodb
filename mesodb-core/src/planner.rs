@@ -289,6 +289,16 @@ impl<'a> QueryPlanner<'a> {
             }
         }
 
+        // Direct RankCsr Transitive-Closure Fast-Path (Phase 6C Tier A)
+        if !self.history
+            && self.as_of.is_none()
+            && self.as_of_tx.is_none()
+            && self.as_of_tx_time.is_none()
+            && let Some(batches) = self.try_transitive_closure_fast_path(query, deadline)?
+        {
+            return Ok(batches);
+        }
+
         // Vectorized 1D Point-in-Time Parquet Aggregation (Phase 6B §4.2)
         // Strictly requires `as_of.is_some() && as_of_tx.is_none() && as_of_tx_time.is_none() && !history`
         if !self.history
@@ -936,7 +946,7 @@ impl<'a> QueryPlanner<'a> {
         };
 
         let rules = if let Some(ref rs) = ctx.ruleset {
-            self.evaluate_ruleset(rs, &ctx)?
+            self.evaluate_ruleset(rs, &ctx, Some(&query.where_clauses))?
         } else {
             AHashMap::new()
         };
@@ -2699,6 +2709,408 @@ impl<'a> QueryPlanner<'a> {
             return Ok(ram_entry.is_some());
         }
         Ok(self.view.eavt_index.get_one_cell(e, a)?.is_some())
+    }
+
+    // =========================================================================
+    // Direct RankCsr Transitive-Closure Fast-Path (Phase 6C Tier A)
+    // =========================================================================
+
+    fn try_transitive_closure_fast_path(
+        &self,
+        query: &Query,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<RecordBatch>>, MesoError> {
+        if query.where_clauses.len() != 1 || !query.order_by.is_empty() || query.find.is_empty() {
+            return Ok(None);
+        }
+
+        let WhereClause::RuleExpr { rule_name, args } = &query.where_clauses[0] else {
+            return Ok(None);
+        };
+        if args.len() != 2 {
+            return Ok(None);
+        }
+
+        // Resolve RuleSet either from `self.ruleset` (no `:in` / inputs) or `:in [$] %` + Rules.
+        let parsed_rs: Option<RuleSet>;
+        let ruleset: &RuleSet = match &query.in_vars {
+            None => {
+                if !self.inputs.is_empty() {
+                    return Ok(None);
+                }
+                let Some(rs) = self.ruleset.as_ref() else {
+                    return Ok(None);
+                };
+                rs
+            }
+            Some(in_specs) => {
+                let mut has_pct = false;
+                let mut dollar_count = 0usize;
+                for spec in in_specs {
+                    match spec {
+                        InSpec::DataSource(ds) if ds == "%" => {
+                            if has_pct {
+                                return Ok(None);
+                            }
+                            has_pct = true;
+                        }
+                        InSpec::DataSource(ds) if ds == "$" => {
+                            dollar_count += 1;
+                            if dollar_count > 1 {
+                                return Ok(None);
+                            }
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                if !has_pct {
+                    return Ok(None);
+                }
+                match self.inputs {
+                    [QueryInput::Rules(rs_str)] => {
+                        parsed_rs = Some(crate::parser::parse_ruleset(rs_str)?);
+                        parsed_rs.as_ref().unwrap()
+                    }
+                    [] => {
+                        let Some(rs) = self.ruleset.as_ref() else {
+                            return Ok(None);
+                        };
+                        rs
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        };
+
+        if ruleset.rules.len() != 2 {
+            return Ok(None);
+        }
+        let defs: Vec<&RuleDef> = ruleset.rules.iter().collect();
+        let active_schema = self.resolve_active_schema();
+        let Some(spec) = detect_transitive_closure_rule(rule_name, &defs, |src_opt| {
+            src_opt
+                .is_none_or(|s| s == "$")
+                .then_some(active_schema.as_ref())
+        }) else {
+            return Ok(None);
+        };
+
+        #[derive(Clone, Copy)]
+        enum TcArg<'t> {
+            Var(&'t str),
+            Blank,
+            Const(u64),
+        }
+
+        let mut impossible_arg = false;
+        fn parse_arg<'t>(term: &'t Term, impossible: &mut bool) -> Option<TcArg<'t>> {
+            match term {
+                Term::Variable(v) => Some(TcArg::Var(v.as_str())),
+                Term::Blank => Some(TcArg::Blank),
+                Term::Integer(i) => {
+                    if *i >= 0 {
+                        Some(TcArg::Const(*i as u64))
+                    } else {
+                        *impossible = true;
+                        Some(TcArg::Blank)
+                    }
+                }
+                Term::String(_)
+                | Term::Float(_)
+                | Term::Boolean(_)
+                | Term::Keyword(_)
+                | Term::Timestamp(_)
+                | Term::Uuid(_) => {
+                    *impossible = true;
+                    Some(TcArg::Blank)
+                }
+                Term::Vector(_) | Term::LookupRef(_, _) | Term::DataSource(_) => None,
+            }
+        }
+
+        let Some(arg0) = parse_arg(&args[0], &mut impossible_arg) else {
+            return Ok(None);
+        };
+        let Some(arg1) = parse_arg(&args[1], &mut impossible_arg) else {
+            return Ok(None);
+        };
+
+        // Check `:find` shape compatibility before executing any graph traversal.
+        let single_count_agg = if query.find.len() == 1
+            && let FindSpec::Aggregate {
+                func,
+                arg,
+                param: None,
+            } = &query.find[0]
+        {
+            let kind = AggKind::parse(func, None)?;
+            if matches!(kind, AggKind::Count | AggKind::CountDistinct) {
+                Some((func.as_str(), arg.as_str(), kind))
+            } else {
+                return Ok(None);
+            }
+        } else {
+            None
+        };
+
+        if single_count_agg.is_none()
+            && !query
+                .find
+                .iter()
+                .all(|fs| matches!(fs, FindSpec::Variable(_)))
+        {
+            return Ok(None);
+        }
+
+        // Upfront `:find` shape and `:return-keys` validation.
+        if matches!(
+            query.find_shape,
+            FindReturnShape::Scalar | FindReturnShape::Collection
+        ) && query.find.len() != 1
+        {
+            return Err(MesoError::InvalidQuery(format!(
+                "{:?} :find shape requires exactly 1 projection element, got {}",
+                query.find_shape,
+                query.find.len()
+            )));
+        }
+        if let Some(ref rk) = query.return_keys {
+            if query.find_shape != FindReturnShape::Relation {
+                return Err(MesoError::InvalidQuery(
+                    ":keys/:strs/:syms can only be used with relation :find shape".into(),
+                ));
+            }
+            if rk.names().len() != query.find.len() {
+                return Err(MesoError::InvalidQuery(format!(
+                    "Return keys count ({}) does not match :find count ({})",
+                    rk.names().len(),
+                    query.find.len()
+                )));
+            }
+        }
+
+        let var0 = match arg0 {
+            TcArg::Var(v) => Some(v),
+            _ => None,
+        };
+        let var1 = match arg1 {
+            TcArg::Var(v) => Some(v),
+            _ => None,
+        };
+        let is_bound_var = |name: &str| var0 == Some(name) || var1 == Some(name);
+
+        for wv in &query.with_vars {
+            if !is_bound_var(wv.as_str()) {
+                return Err(MesoError::PlanError(format!(
+                    "Unbound variable in :with: {}",
+                    wv
+                )));
+            }
+        }
+
+        let offset = query.offset.unwrap_or(0);
+        let eff_limit = match (query.limit, query.find_shape) {
+            (Some(l), FindReturnShape::Scalar | FindReturnShape::Tuple) => l.min(1),
+            (Some(l), _) => l,
+            (None, FindReturnShape::Scalar | FindReturnShape::Tuple) => 1,
+            (None, _) => usize::MAX,
+        };
+
+        // --- Sub-Case A: Single ungrouped `count` / `count-distinct` ---
+        if let Some((func, agg_arg, agg_kind)) = single_count_agg {
+            if !is_bound_var(agg_arg) {
+                return Err(MesoError::PlanError(format!(
+                    "Unbound aggregate variable: {}",
+                    agg_arg
+                )));
+            }
+            let default_fields = vec![Field::new(
+                format!("{}_{}", func, agg_arg.replace('?', "")),
+                DataType::Int64,
+                true,
+            )];
+
+            if offset > 0 || query.limit == Some(0) {
+                let empty_col: ArrayRef = Arc::new(Int64Array::from(Vec::<i64>::new()));
+                return Ok(Some(self.finalize_output_batch(
+                    query,
+                    vec![empty_col],
+                    default_fields,
+                )?));
+            }
+
+            let count: u64 = if impossible_arg {
+                0
+            } else {
+                let csr = self.view.get_or_build_csr(spec.attr_id, spec.is_many)?;
+                let tc = TcGraphView::new(csr.rank_csr(), &spec);
+                match (arg0, arg1) {
+                    (TcArg::Var(v0), TcArg::Var(v1)) if v0 == v1 => {
+                        let mut c = 0u64;
+                        tc.for_each_reflexive(deadline, |_| {
+                            c += 1;
+                            std::ops::ControlFlow::Continue(())
+                        })?;
+                        c
+                    }
+                    (TcArg::Const(c0), TcArg::Var(_)) => tc
+                        .forward_bfs_from_id(c0, deadline)?
+                        .map_or(0, |vis| count_set_bits(vis.as_slice())),
+                    (TcArg::Var(_), TcArg::Const(c1)) => tc
+                        .backward_bfs_from_id(c1, deadline)?
+                        .map_or(0, |vis| count_set_bits(vis.as_slice())),
+                    (TcArg::Var(_), TcArg::Blank) => tc.count_sources_with_step(deadline)?,
+                    (TcArg::Blank, TcArg::Var(_)) => tc.count_targets_with_step(deadline)?,
+                    (TcArg::Var(v0), TcArg::Var(v1)) => {
+                        let arg_is_0 = agg_arg == v0;
+                        let other_var = if arg_is_0 { v1 } else { v0 };
+                        let with_has_other =
+                            query.with_vars.iter().any(|w| w.as_str() == other_var);
+                        if agg_kind == AggKind::Count && with_has_other {
+                            let mut c = 0u64;
+                            tc.for_each_all_pairs(deadline, |_, _| {
+                                c += 1;
+                                std::ops::ControlFlow::Continue(())
+                            })?;
+                            c
+                        } else if arg_is_0 {
+                            tc.count_sources_with_step(deadline)?
+                        } else {
+                            tc.count_targets_with_step(deadline)?
+                        }
+                    }
+                    _ => 0,
+                }
+            };
+
+            let col: ArrayRef = Arc::new(Int64Array::from(vec![count as i64]));
+            return Ok(Some(self.finalize_output_batch(
+                query,
+                vec![col],
+                default_fields,
+            )?));
+        }
+
+        // --- Sub-Case B: Direct `FindSpec::Variable(_)` Streaming ---
+        #[derive(Clone, Copy)]
+        enum TcFindSlot {
+            Arg0,
+            Arg1,
+        }
+
+        let mut find_slots = Vec::with_capacity(query.find.len());
+        let mut default_fields = Vec::with_capacity(query.find.len());
+        let mut find_uses_0 = false;
+        let mut find_uses_1 = false;
+
+        for fs in &query.find {
+            let FindSpec::Variable(vname) = fs else {
+                unreachable!();
+            };
+            let s = vname.as_str();
+            if var0 == Some(s) {
+                find_uses_0 = true;
+                find_slots.push(TcFindSlot::Arg0);
+            } else if var1 == Some(s) {
+                find_uses_1 = true;
+                find_slots.push(TcFindSlot::Arg1);
+            } else {
+                return Err(MesoError::PlanError(format!(
+                    "Unbound variable in find: {}",
+                    vname
+                )));
+            }
+            default_fields.push(Field::new(vname.replace('?', ""), DataType::UInt64, true));
+        }
+
+        if impossible_arg || eff_limit == 0 {
+            let empty_cols: Vec<ArrayRef> = (0..find_slots.len())
+                .map(|_| Arc::new(UInt64Array::from(Vec::<u64>::new())) as ArrayRef)
+                .collect();
+            return Ok(Some(self.finalize_output_batch(
+                query,
+                empty_cols,
+                default_fields,
+            )?));
+        }
+
+        let csr = self.view.get_or_build_csr(spec.attr_id, spec.is_many)?;
+        let tc = TcGraphView::new(csr.rank_csr(), &spec);
+
+        let init_cap = eff_limit.min(4_096);
+        let mut builders: Vec<UInt64Builder> = (0..find_slots.len())
+            .map(|_| UInt64Builder::with_capacity(init_cap))
+            .collect();
+        let mut matched_seen = 0usize;
+        let mut emitted = 0usize;
+
+        let mut emit_pair = |u: u64, v: u64| -> std::ops::ControlFlow<()> {
+            if matched_seen < offset {
+                matched_seen += 1;
+                return std::ops::ControlFlow::Continue(());
+            }
+            for (builder, slot) in builders.iter_mut().zip(find_slots.iter()) {
+                match *slot {
+                    TcFindSlot::Arg0 => builder.append_value(u),
+                    TcFindSlot::Arg1 => builder.append_value(v),
+                }
+            }
+            matched_seen += 1;
+            emitted += 1;
+            if emitted >= eff_limit {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        };
+
+        match (arg0, arg1) {
+            (TcArg::Var(v0), TcArg::Var(v1)) if v0 == v1 => {
+                tc.for_each_reflexive(deadline, |id| emit_pair(id, id))?;
+            }
+            (TcArg::Const(c0), TcArg::Var(_)) => {
+                if let Some(vis) = tc.forward_bfs_from_id(c0, deadline)? {
+                    for_each_set_bit(vis.as_slice(), |r| {
+                        emit_pair(c0, tc.rcsr.all_nodes[r as usize])
+                    });
+                }
+            }
+            (TcArg::Var(_), TcArg::Const(c1)) => {
+                if let Some(vis) = tc.backward_bfs_from_id(c1, deadline)? {
+                    for_each_set_bit(vis.as_slice(), |r| {
+                        emit_pair(tc.rcsr.all_nodes[r as usize], c1)
+                    });
+                }
+            }
+            (TcArg::Var(_), TcArg::Blank) => {
+                tc.for_each_source_with_step(deadline, |u| emit_pair(u, 0))?;
+            }
+            (TcArg::Blank, TcArg::Var(_)) => {
+                tc.for_each_target_with_step(deadline, |v| emit_pair(0, v))?;
+            }
+            (TcArg::Var(v0), TcArg::Var(v1)) => {
+                let need0 = find_uses_0 || query.with_vars.iter().any(|w| w.as_str() == v0);
+                let need1 = find_uses_1 || query.with_vars.iter().any(|w| w.as_str() == v1);
+                if need0 && !need1 {
+                    tc.for_each_source_with_step(deadline, |u| emit_pair(u, 0))?;
+                } else if !need0 && need1 {
+                    tc.for_each_target_with_step(deadline, |v| emit_pair(0, v))?;
+                } else {
+                    tc.for_each_all_pairs(deadline, emit_pair)?;
+                }
+            }
+            _ => {}
+        }
+
+        let columns: Vec<ArrayRef> = builders
+            .into_iter()
+            .map(|mut b| Arc::new(b.finish()) as ArrayRef)
+            .collect();
+        Ok(Some(self.finalize_output_batch(
+            query,
+            columns,
+            default_fields,
+        )?))
     }
 
     #[allow(clippy::type_complexity)]
@@ -5627,10 +6039,129 @@ impl<'a> QueryPlanner<'a> {
     // Cycle-Safe Semi-Naive Recursive Rule Engine (`RuleSet`)
     // =========================================================================
 
+    fn eval_tc_stratum(
+        &self,
+        rname: &str,
+        spec: &TransitiveClosureSpec,
+        rules_by_name: &AHashMap<String, Vec<&RuleDef>>,
+        outer_where: Option<&[WhereClause]>,
+        ctx: &ExecCtx<'_>,
+    ) -> Result<Vec<Vec<Value>>, MesoError> {
+        let db_ctx = ctx.db_env.get(spec.src.as_deref())?;
+        let csr = db_ctx.view().get_or_build_csr(spec.attr_id, spec.is_many)?;
+        let tc = TcGraphView::new(csr.rank_csr(), spec);
+
+        let referenced_by_other_rule = rules_by_name.iter().any(|(other_name, other_defs)| {
+            other_name != rname
+                && other_defs.iter().any(|def| {
+                    if clauses_contain_subquery(&def.body) {
+                        return true;
+                    }
+                    let mut refs = Vec::new();
+                    collect_referenced_rules(&def.body, &mut refs);
+                    refs.iter().any(|r| r == rname)
+                })
+        });
+
+        if !referenced_by_other_rule && let Some(clauses) = outer_where {
+            let mut sites: Vec<&[Term]> = Vec::new();
+            if collect_rule_call_sites(clauses, rname, &mut sites) {
+                if sites.is_empty() {
+                    return Ok(Vec::new());
+                }
+
+                let all_both_const = sites.iter().all(|args| {
+                    args.len() == 2
+                        && matches!(
+                            (&args[0], &args[1]),
+                            (Term::Integer(a), Term::Integer(b)) if *a >= 0 && *b >= 0
+                        )
+                });
+                if all_both_const {
+                    let mut pairs: BTreeSet<(u64, u64)> = BTreeSet::new();
+                    for args in &sites {
+                        if let (Term::Integer(a), Term::Integer(b)) = (&args[0], &args[1]) {
+                            pairs.insert((*a as u64, *b as u64));
+                        }
+                    }
+                    let mut rows = Vec::with_capacity(pairs.len());
+                    for (c0, c1) in pairs {
+                        if tc.is_reachable_id(c0, c1, ctx.deadline)? {
+                            rows.push(vec![Value::Ref(c0), Value::Ref(c1)]);
+                        }
+                    }
+                    return Ok(rows);
+                }
+
+                let all_arg0_const = sites
+                    .iter()
+                    .all(|args| args.len() == 2 && matches!(&args[0], Term::Integer(a) if *a >= 0));
+                if all_arg0_const {
+                    let mut consts: BTreeSet<u64> = BTreeSet::new();
+                    for args in &sites {
+                        if let Term::Integer(a) = &args[0] {
+                            consts.insert(*a as u64);
+                        }
+                    }
+                    if consts.len() <= 16 {
+                        let mut rows = Vec::new();
+                        for c0 in consts {
+                            if let Some(vis) = tc.forward_bfs_from_id(c0, ctx.deadline)? {
+                                for_each_set_bit(vis.as_slice(), |r| {
+                                    rows.push(vec![
+                                        Value::Ref(c0),
+                                        Value::Ref(tc.rcsr.all_nodes[r as usize]),
+                                    ]);
+                                    std::ops::ControlFlow::Continue(())
+                                });
+                            }
+                        }
+                        return Ok(rows);
+                    }
+                }
+
+                let all_arg1_const = sites
+                    .iter()
+                    .all(|args| args.len() == 2 && matches!(&args[1], Term::Integer(b) if *b >= 0));
+                if all_arg1_const {
+                    let mut consts: BTreeSet<u64> = BTreeSet::new();
+                    for args in &sites {
+                        if let Term::Integer(b) = &args[1] {
+                            consts.insert(*b as u64);
+                        }
+                    }
+                    if consts.len() <= 16 {
+                        let mut rows = Vec::new();
+                        for c1 in consts {
+                            if let Some(vis) = tc.backward_bfs_from_id(c1, ctx.deadline)? {
+                                for_each_set_bit(vis.as_slice(), |r| {
+                                    rows.push(vec![
+                                        Value::Ref(tc.rcsr.all_nodes[r as usize]),
+                                        Value::Ref(c1),
+                                    ]);
+                                    std::ops::ControlFlow::Continue(())
+                                });
+                            }
+                        }
+                        return Ok(rows);
+                    }
+                }
+            }
+        }
+
+        let mut rows = Vec::new();
+        tc.for_each_all_pairs(ctx.deadline, |u, v| {
+            rows.push(vec![Value::Ref(u), Value::Ref(v)]);
+            std::ops::ControlFlow::Continue(())
+        })?;
+        Ok(rows)
+    }
+
     fn evaluate_ruleset(
         &self,
         ruleset: &RuleSet,
         ctx: &ExecCtx<'_>,
+        outer_where: Option<&[WhereClause]>,
     ) -> Result<RuleStore, MesoError> {
         let mut rules_by_name: AHashMap<String, Vec<&RuleDef>> = AHashMap::new();
         let mut rule_order: Vec<String> = Vec::new();
@@ -5669,10 +6200,25 @@ impl<'a> QueryPlanner<'a> {
         // Compute topological SCC strata so non-recursive / lower-stratum rules complete
         // before higher strata (including stratified `not` over rules).
         let strata = compute_rule_strata(&rule_order, &rules_by_name);
-
         let mut completed_store: RuleStore = AHashMap::with_capacity(rules_by_name.len());
 
         for stratum in strata {
+            if ctx.use_now_indexes
+                && stratum.len() == 1
+                && let Some(rname) = stratum.first()
+                && let Some(defs) = rules_by_name.get(rname)
+                && let Some(spec) = detect_transitive_closure_rule(rname, defs, |src_opt| {
+                    ctx.db_env
+                        .get(src_opt)
+                        .ok()
+                        .map(|db| db.active_schema.as_ref())
+                })
+            {
+                let rows = self.eval_tc_stratum(rname, &spec, &rules_by_name, outer_where, ctx)?;
+                completed_store.insert(rname.clone(), CompiledRuleTable { arity: 2, rows });
+                continue;
+            }
+
             let stratum_set: AHashSet<&str> = stratum.iter().map(String::as_str).collect();
 
             let mut total_sets: AHashMap<String, AHashSet<Vec<Value>>> = AHashMap::new();
@@ -7885,6 +8431,7 @@ impl GroupedUnboxedAgg {
                     break;
                 }
             }
+
             if all_present {
                 out.push((gval, finalized));
             }
@@ -7894,5 +8441,854 @@ impl GroupedUnboxedAgg {
 }
 
 // =============================================================================
-// Phase 6B Verification Gate Unit Tests (Spec §5)
+// Binary `Ref` Transitive-Closure Detector & 1+-Hop `RankCsr` BFS Kernels (Phase 6C)
 // =============================================================================
+
+#[derive(Debug, Clone)]
+struct TransitiveClosureSpec {
+    src: Option<String>,
+    attr_id: AttributeId,
+    is_many: bool,
+    reverse_edge: bool,
+    from_bounds: (EntityId, EntityId),
+    to_bounds: (EntityId, EntityId),
+}
+
+fn extract_tc_step_bounds(
+    clauses: &[WhereClause],
+    step_from: &str,
+    step_to: &str,
+) -> Option<((EntityId, EntityId), (EntityId, EntityId))> {
+    let mut from_list: Vec<RangeBound> = Vec::new();
+    let mut to_list: Vec<RangeBound> = Vec::new();
+
+    for clause in clauses {
+        match clause {
+            WhereClause::DataPattern { .. } | WhereClause::RuleExpr { .. } => {}
+            WhereClause::Function {
+                fn_name,
+                args,
+                binding: None,
+            } => {
+                if args.len() != 2 {
+                    return None;
+                }
+                let (vname, op, lit): (&str, &'static str, i64) = match (&args[0], &args[1]) {
+                    (Term::Variable(v), Term::Integer(i)) => {
+                        let op = match fn_name.as_str() {
+                            "<" => "<",
+                            "<=" => "<=",
+                            ">" => ">",
+                            ">=" => ">=",
+                            _ => return None,
+                        };
+                        (v.as_str(), op, *i)
+                    }
+                    (Term::Integer(i), Term::Variable(v)) => {
+                        let op = match fn_name.as_str() {
+                            "<" => ">",
+                            "<=" => ">=",
+                            ">" => "<",
+                            ">=" => "<=",
+                            _ => return None,
+                        };
+                        (v.as_str(), op, *i)
+                    }
+                    _ => return None,
+                };
+                let rb = RangeBound {
+                    op,
+                    val: Value::Int64(lit),
+                };
+                if vname == step_from {
+                    from_list.push(rb);
+                } else if vname == step_to {
+                    to_list.push(rb);
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    let normalize = |b: Option<(EntityId, EntityId)>| -> (EntityId, EntityId) {
+        match b {
+            Some((lo, hi)) if lo > hi => (1, 0),
+            Some(pair) => pair,
+            None => (0, u64::MAX),
+        }
+    };
+
+    Some((
+        normalize(compute_entity_id_bounds(&from_list)),
+        normalize(compute_entity_id_bounds(&to_list)),
+    ))
+}
+
+fn detect_transitive_closure_rule<'a, F>(
+    rule_name: &str,
+    defs: &[&RuleDef],
+    resolve_schema: F,
+) -> Option<TransitiveClosureSpec>
+where
+    F: Fn(Option<&str>) -> Option<&'a SchemaMap>,
+{
+    if defs.len() != 2 {
+        return None;
+    }
+    for def in defs {
+        if def.head.name != rule_name
+            || def.head.args.len() != 2
+            || def.head.args[0] == def.head.args[1]
+        {
+            return None;
+        }
+    }
+
+    let count_kind = |body: &[WhereClause]| -> Option<(usize, usize)> {
+        let mut pats = 0usize;
+        let mut calls = 0usize;
+        for c in body {
+            match c {
+                WhereClause::DataPattern { .. } => pats += 1,
+                WhereClause::RuleExpr { .. } => calls += 1,
+                WhereClause::Function { binding: None, .. } => {}
+                _ => return None,
+            }
+        }
+        Some((pats, calls))
+    };
+
+    let (p0, c0) = count_kind(&defs[0].body)?;
+    let (p1, c1) = count_kind(&defs[1].body)?;
+    if p0 != 1 || p1 != 1 {
+        return None;
+    }
+
+    let (base_def, rec_def) = match (c0, c1) {
+        (0, 1) => (defs[0], defs[1]),
+        (1, 0) => (defs[1], defs[0]),
+        _ => return None,
+    };
+
+    // Inspect base rule DataPattern.
+    let base_pat = base_def
+        .body
+        .iter()
+        .find(|c| matches!(c, WhereClause::DataPattern { .. }))?;
+    let WhereClause::DataPattern {
+        src: base_src,
+        e: Term::Variable(be),
+        a: Term::Keyword(base_akw),
+        v: Term::Variable(bv),
+        tx: None,
+        op: None,
+    } = base_pat
+    else {
+        return None;
+    };
+
+    let schema = resolve_schema(base_src.as_deref())?;
+    let attr_id = schema.get_id(base_akw)?;
+    let attr = schema.get_by_id(attr_id)?;
+    if attr.value_type != ValueType::Ref {
+        return None;
+    }
+
+    let bh0 = base_def.head.args[0].as_str();
+    let bh1 = base_def.head.args[1].as_str();
+    let (reverse_edge, base_step_from, base_step_to) = if be == bh0 && bv == bh1 {
+        (false, be.as_str(), bv.as_str())
+    } else if bv == bh0 && be == bh1 {
+        (true, bv.as_str(), be.as_str())
+    } else {
+        return None;
+    };
+
+    // Inspect recursive rule DataPattern and RuleExpr.
+    let rec_pat = rec_def
+        .body
+        .iter()
+        .find(|c| matches!(c, WhereClause::DataPattern { .. }))?;
+    let WhereClause::DataPattern {
+        src: rec_src,
+        e: Term::Variable(re),
+        a: Term::Keyword(rec_akw),
+        v: Term::Variable(rv),
+        tx: None,
+        op: None,
+    } = rec_pat
+    else {
+        return None;
+    };
+    if rec_src != base_src || schema.get_id(rec_akw) != Some(attr_id) {
+        return None;
+    }
+
+    let rec_call = rec_def
+        .body
+        .iter()
+        .find(|c| matches!(c, WhereClause::RuleExpr { .. }))?;
+    let WhereClause::RuleExpr {
+        rule_name: call_name,
+        args: call_args,
+    } = rec_call
+    else {
+        return None;
+    };
+    if call_name != rule_name || call_args.len() != 2 {
+        return None;
+    }
+    let (Term::Variable(ra0), Term::Variable(ra1)) = (&call_args[0], &call_args[1]) else {
+        return None;
+    };
+    if ra0 == ra1 {
+        return None;
+    }
+
+    let rh0 = rec_def.head.args[0].as_str();
+    let rh1 = rec_def.head.args[1].as_str();
+    let (rec_step_from, rec_step_to) = if !reverse_edge {
+        (re.as_str(), rv.as_str())
+    } else {
+        (rv.as_str(), re.as_str())
+    };
+
+    let right_rec = rec_step_from == rh0
+        && ra0.as_str() == rec_step_to
+        && ra1.as_str() == rh1
+        && rec_step_to != rh0
+        && rec_step_to != rh1;
+    let left_rec = ra0.as_str() == rh0
+        && rec_step_from == ra1.as_str()
+        && rec_step_to == rh1
+        && rec_step_from != rh0
+        && rec_step_from != rh1;
+    if !right_rec && !left_rec {
+        return None;
+    }
+
+    let (base_from_bounds, base_to_bounds) =
+        extract_tc_step_bounds(&base_def.body, base_step_from, base_step_to)?;
+    let (rec_from_bounds, rec_to_bounds) =
+        extract_tc_step_bounds(&rec_def.body, rec_step_from, rec_step_to)?;
+    if base_from_bounds != rec_from_bounds || base_to_bounds != rec_to_bounds {
+        return None;
+    }
+
+    Some(TransitiveClosureSpec {
+        src: base_src.clone(),
+        attr_id,
+        is_many: attr.cardinality == Cardinality::Many,
+        reverse_edge,
+        from_bounds: base_from_bounds,
+        to_bounds: base_to_bounds,
+    })
+}
+
+fn clauses_contain_subquery(clauses: &[WhereClause]) -> bool {
+    for c in clauses {
+        match c {
+            WhereClause::Subquery { .. } => return true,
+            WhereClause::And(sub)
+            | WhereClause::Or { clauses: sub, .. }
+            | WhereClause::Not { clauses: sub, .. }
+                if clauses_contain_subquery(sub) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn collect_rule_call_sites<'a>(
+    clauses: &'a [WhereClause],
+    target_rule: &str,
+    out: &mut Vec<&'a [Term]>,
+) -> bool {
+    for clause in clauses {
+        match clause {
+            WhereClause::RuleExpr { rule_name, args } => {
+                if rule_name == target_rule {
+                    out.push(args.as_slice());
+                }
+            }
+            WhereClause::And(sub)
+            | WhereClause::Or { clauses: sub, .. }
+            | WhereClause::Not { clauses: sub, .. } => {
+                if !collect_rule_call_sites(sub, target_rule, out) {
+                    return false;
+                }
+            }
+            WhereClause::Subquery { .. } => return false,
+            WhereClause::DataPattern { .. } | WhereClause::Function { .. } => {}
+        }
+    }
+    true
+}
+
+#[inline]
+fn entity_bounds_to_rank_range(all_nodes: &[u64], bounds: (EntityId, EntityId)) -> (u32, u32) {
+    let (lo, hi) = bounds;
+    if lo > hi || all_nodes.is_empty() {
+        return (0, 0);
+    }
+    let min_r = if lo == 0 {
+        0
+    } else {
+        all_nodes.partition_point(|&id| id < lo)
+    };
+    let max_r = if hi == u64::MAX {
+        all_nodes.len()
+    } else {
+        all_nodes.partition_point(|&id| id <= hi)
+    };
+    if min_r >= max_r {
+        (0, 0)
+    } else {
+        (min_r as u32, max_r as u32)
+    }
+}
+
+#[inline]
+fn slice_from_min_rank(nbrs: &[u32], min_r: u32) -> &[u32] {
+    if min_r == 0 || nbrs.is_empty() || nbrs[0] >= min_r {
+        nbrs
+    } else {
+        let start = nbrs.partition_point(|&n| n < min_r);
+        &nbrs[start..]
+    }
+}
+
+#[inline]
+fn test_and_set_bit(words: &mut [u64], r: u32) -> bool {
+    let idx = (r as usize) >> 6;
+    let mask = 1u64 << (r & 63);
+    let prev = words[idx];
+    if (prev & mask) != 0 {
+        true
+    } else {
+        words[idx] = prev | mask;
+        false
+    }
+}
+
+#[inline]
+fn for_each_set_bit(words: &[u64], mut f: impl FnMut(u32) -> std::ops::ControlFlow<()>) {
+    for (w_idx, &word) in words.iter().enumerate() {
+        let mut w = word;
+        let base = (w_idx as u32) << 6;
+        while w != 0 {
+            let tz = w.trailing_zeros();
+            if f(base + tz).is_break() {
+                return;
+            }
+            w &= w - 1;
+        }
+    }
+}
+
+#[inline]
+fn count_set_bits(words: &[u64]) -> u64 {
+    let mut total = 0u64;
+    for &w in words {
+        total += u64::from(w.count_ones());
+    }
+    total
+}
+
+#[allow(clippy::large_enum_variant)]
+enum VisitBitset {
+    Stack([u64; 64], usize),
+    Heap(Vec<u64>),
+}
+
+impl VisitBitset {
+    #[inline]
+    fn new(num_vertices: usize) -> Self {
+        let words = num_vertices.div_ceil(64);
+        if num_vertices <= 4096 {
+            Self::Stack([0u64; 64], words)
+        } else {
+            Self::Heap(vec![0u64; words])
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Stack(arr, len) => &arr[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u64] {
+        match self {
+            Self::Stack(arr, len) => &mut arr[..*len],
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+}
+
+struct TcGraphView<'a> {
+    rcsr: &'a crate::wcoj::RankCsr,
+    reverse_edge: bool,
+    f_min_r: u32,
+    f_max_r: u32,
+    t_min_r: u32,
+    t_max_r: u32,
+}
+
+impl<'a> TcGraphView<'a> {
+    fn new(rcsr: &'a crate::wcoj::RankCsr, spec: &TransitiveClosureSpec) -> Self {
+        let (f_min_r, f_max_r) = entity_bounds_to_rank_range(&rcsr.all_nodes, spec.from_bounds);
+        let (t_min_r, t_max_r) = entity_bounds_to_rank_range(&rcsr.all_nodes, spec.to_bounds);
+        Self {
+            rcsr,
+            reverse_edge: spec.reverse_edge,
+            f_min_r,
+            f_max_r,
+            t_min_r,
+            t_max_r,
+        }
+    }
+
+    #[inline]
+    fn in_f(&self, r: u32) -> bool {
+        (self.f_min_r..self.f_max_r).contains(&r)
+    }
+
+    #[inline]
+    fn in_t(&self, r: u32) -> bool {
+        (self.t_min_r..self.t_max_r).contains(&r)
+    }
+
+    #[inline]
+    fn adj_fwd(&self, r: u32) -> &'a [u32] {
+        if !self.reverse_edge {
+            self.rcsr.fwd_neighbors(r)
+        } else {
+            self.rcsr.rev_neighbors(r)
+        }
+    }
+
+    #[inline]
+    fn adj_rev(&self, r: u32) -> &'a [u32] {
+        if !self.reverse_edge {
+            self.rcsr.rev_neighbors(r)
+        } else {
+            self.rcsr.fwd_neighbors(r)
+        }
+    }
+
+    #[inline]
+    fn has_fwd_in_t(&self, u_r: u32) -> bool {
+        let nbrs = slice_from_min_rank(self.adj_fwd(u_r), self.t_min_r);
+        !nbrs.is_empty() && nbrs[0] < self.t_max_r
+    }
+
+    #[inline]
+    fn has_rev_in_f(&self, v_r: u32) -> bool {
+        let nbrs = slice_from_min_rank(self.adj_rev(v_r), self.f_min_r);
+        !nbrs.is_empty() && nbrs[0] < self.f_max_r
+    }
+
+    fn count_sources_with_step(&self, deadline: Option<Instant>) -> Result<u64, MesoError> {
+        if self.f_min_r >= self.f_max_r || self.t_min_r >= self.t_max_r {
+            return Ok(0);
+        }
+        let mut count = 0u64;
+        for u_r in self.f_min_r..self.f_max_r {
+            if ((u_r - self.f_min_r) & 0x3FF) == 0 {
+                check_deadline(deadline)?;
+            }
+            if self.has_fwd_in_t(u_r) {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    fn count_targets_with_step(&self, deadline: Option<Instant>) -> Result<u64, MesoError> {
+        if self.f_min_r >= self.f_max_r || self.t_min_r >= self.t_max_r {
+            return Ok(0);
+        }
+        let mut count = 0u64;
+        for v_r in self.t_min_r..self.t_max_r {
+            if ((v_r - self.t_min_r) & 0x3FF) == 0 {
+                check_deadline(deadline)?;
+            }
+            if self.has_rev_in_f(v_r) {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    fn for_each_source_with_step(
+        &self,
+        deadline: Option<Instant>,
+        mut on_node: impl FnMut(u64) -> std::ops::ControlFlow<()>,
+    ) -> Result<(), MesoError> {
+        if self.f_min_r >= self.f_max_r || self.t_min_r >= self.t_max_r {
+            return Ok(());
+        }
+        for u_r in self.f_min_r..self.f_max_r {
+            if ((u_r - self.f_min_r) & 0x3FF) == 0 {
+                check_deadline(deadline)?;
+            }
+            if self.has_fwd_in_t(u_r) && on_node(self.rcsr.all_nodes[u_r as usize]).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn for_each_target_with_step(
+        &self,
+        deadline: Option<Instant>,
+        mut on_node: impl FnMut(u64) -> std::ops::ControlFlow<()>,
+    ) -> Result<(), MesoError> {
+        if self.f_min_r >= self.f_max_r || self.t_min_r >= self.t_max_r {
+            return Ok(());
+        }
+        for v_r in self.t_min_r..self.t_max_r {
+            if ((v_r - self.t_min_r) & 0x3FF) == 0 {
+                check_deadline(deadline)?;
+            }
+            if self.has_rev_in_f(v_r) && on_node(self.rcsr.all_nodes[v_r as usize]).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// 1+-hop Forward BFS from `src_id`: NEVER inserts `src_r` initially.
+    fn forward_bfs_from_id(
+        &self,
+        src_id: u64,
+        deadline: Option<Instant>,
+    ) -> Result<Option<VisitBitset>, MesoError> {
+        if self.f_min_r >= self.f_max_r || self.t_min_r >= self.t_max_r {
+            return Ok(None);
+        }
+        let Some(src_r) = self.rcsr.rank_of(src_id) else {
+            return Ok(None);
+        };
+        if !self.in_f(src_r) {
+            return Ok(None);
+        }
+        let first_nbrs = slice_from_min_rank(self.adj_fwd(src_r), self.t_min_r);
+        if first_nbrs.is_empty() || first_nbrs[0] >= self.t_max_r {
+            return Ok(None);
+        }
+
+        let mut visited = VisitBitset::new(self.rcsr.num_vertices());
+        let bits = visited.as_mut_slice();
+        let mut frontier: Vec<u32> = Vec::new();
+        let mut head = 0usize;
+
+        for &n in first_nbrs {
+            if n >= self.t_max_r {
+                break;
+            }
+            if !test_and_set_bit(bits, n) && self.in_f(n) {
+                frontier.push(n);
+            }
+        }
+
+        while head < frontier.len() {
+            if (head & 0xFFF) == 0 {
+                check_deadline(deadline)?;
+            }
+            let u = frontier[head];
+            head += 1;
+            for &w in slice_from_min_rank(self.adj_fwd(u), self.t_min_r) {
+                if w >= self.t_max_r {
+                    break;
+                }
+                if !test_and_set_bit(bits, w) && self.in_f(w) {
+                    frontier.push(w);
+                }
+            }
+        }
+
+        Ok(Some(visited))
+    }
+
+    /// 1+-hop Backward BFS from `dst_id`: NEVER inserts `dst_r` initially.
+    fn backward_bfs_from_id(
+        &self,
+        dst_id: u64,
+        deadline: Option<Instant>,
+    ) -> Result<Option<VisitBitset>, MesoError> {
+        if self.f_min_r >= self.f_max_r || self.t_min_r >= self.t_max_r {
+            return Ok(None);
+        }
+        let Some(dst_r) = self.rcsr.rank_of(dst_id) else {
+            return Ok(None);
+        };
+        if !self.in_t(dst_r) {
+            return Ok(None);
+        }
+        let first_preds = slice_from_min_rank(self.adj_rev(dst_r), self.f_min_r);
+        if first_preds.is_empty() || first_preds[0] >= self.f_max_r {
+            return Ok(None);
+        }
+
+        let mut visited = VisitBitset::new(self.rcsr.num_vertices());
+        let bits = visited.as_mut_slice();
+        let mut frontier: Vec<u32> = Vec::new();
+        let mut head = 0usize;
+
+        for &p in first_preds {
+            if p >= self.f_max_r {
+                break;
+            }
+            if !test_and_set_bit(bits, p) && self.in_t(p) {
+                frontier.push(p);
+            }
+        }
+
+        while head < frontier.len() {
+            if (head & 0xFFF) == 0 {
+                check_deadline(deadline)?;
+            }
+            let u = frontier[head];
+            head += 1;
+            for &p in slice_from_min_rank(self.adj_rev(u), self.f_min_r) {
+                if p >= self.f_max_r {
+                    break;
+                }
+                if !test_and_set_bit(bits, p) && self.in_t(p) {
+                    frontier.push(p);
+                }
+            }
+        }
+
+        Ok(Some(visited))
+    }
+
+    /// Early-exit 1+-hop reachability check `(src_id -> dst_id)`.
+    fn is_reachable_id(
+        &self,
+        src_id: u64,
+        dst_id: u64,
+        deadline: Option<Instant>,
+    ) -> Result<bool, MesoError> {
+        if self.f_min_r >= self.f_max_r || self.t_min_r >= self.t_max_r {
+            return Ok(false);
+        }
+        let (Some(src_r), Some(dst_r)) = (self.rcsr.rank_of(src_id), self.rcsr.rank_of(dst_id))
+        else {
+            return Ok(false);
+        };
+        if !self.in_f(src_r) || !self.in_t(dst_r) {
+            return Ok(false);
+        }
+        let first_nbrs = slice_from_min_rank(self.adj_fwd(src_r), self.t_min_r);
+        if first_nbrs.is_empty() || first_nbrs[0] >= self.t_max_r {
+            return Ok(false);
+        }
+
+        let mut visited = VisitBitset::new(self.rcsr.num_vertices());
+        let bits = visited.as_mut_slice();
+        let mut frontier: Vec<u32> = Vec::new();
+        let mut head = 0usize;
+
+        for &n in first_nbrs {
+            if n >= self.t_max_r {
+                break;
+            }
+            if n == dst_r {
+                return Ok(true);
+            }
+            if !test_and_set_bit(bits, n) && self.in_f(n) {
+                frontier.push(n);
+            }
+        }
+
+        while head < frontier.len() {
+            if (head & 0xFFF) == 0 {
+                check_deadline(deadline)?;
+            }
+            let u = frontier[head];
+            head += 1;
+            for &w in slice_from_min_rank(self.adj_fwd(u), self.t_min_r) {
+                if w >= self.t_max_r {
+                    break;
+                }
+                if w == dst_r {
+                    return Ok(true);
+                }
+                if !test_and_set_bit(bits, w) && self.in_f(w) {
+                    frontier.push(w);
+                }
+            }
+        }
+
+        Ok(false)
+    }
+
+    /// Reflexive single-var `(R ?x ?x)`: emits every `u` reachable from itself in >= 1 hops.
+    fn for_each_reflexive(
+        &self,
+        deadline: Option<Instant>,
+        mut on_node: impl FnMut(u64) -> std::ops::ControlFlow<()>,
+    ) -> Result<(), MesoError> {
+        let lo = self.f_min_r.max(self.t_min_r);
+        let hi = self.f_max_r.min(self.t_max_r);
+        if lo >= hi {
+            return Ok(());
+        }
+
+        let v = self.rcsr.num_vertices();
+        let mut visited_stamp = vec![0u32; v];
+        let mut frontier: Vec<u32> = Vec::with_capacity(v.min(1024));
+        let mut stamp_gen: u32 = 0;
+
+        for u_r in lo..hi {
+            if ((u_r - lo) & 0x3F) == 0 {
+                check_deadline(deadline)?;
+            }
+            let first_nbrs = slice_from_min_rank(self.adj_fwd(u_r), self.t_min_r);
+            if first_nbrs.is_empty() || first_nbrs[0] >= self.t_max_r {
+                continue;
+            }
+
+            stamp_gen = stamp_gen.wrapping_add(1);
+            if stamp_gen == 0 {
+                visited_stamp.fill(0);
+                stamp_gen = 1;
+            }
+            frontier.clear();
+            let mut head = 0usize;
+            let mut found = false;
+
+            // NEVER stamp `u_r` initially.
+            for &n in first_nbrs {
+                if n >= self.t_max_r {
+                    break;
+                }
+                if n == u_r {
+                    found = true;
+                    break;
+                }
+                if visited_stamp[n as usize] != stamp_gen {
+                    visited_stamp[n as usize] = stamp_gen;
+                    if self.in_f(n) {
+                        frontier.push(n);
+                    }
+                }
+            }
+
+            while !found && head < frontier.len() {
+                if (head & 0xFFF) == 0 {
+                    check_deadline(deadline)?;
+                }
+                let cur = frontier[head];
+                head += 1;
+                for &w in slice_from_min_rank(self.adj_fwd(cur), self.t_min_r) {
+                    if w >= self.t_max_r {
+                        break;
+                    }
+                    if w == u_r {
+                        found = true;
+                        break;
+                    }
+                    if visited_stamp[w as usize] != stamp_gen {
+                        visited_stamp[w as usize] = stamp_gen;
+                        if self.in_f(w) {
+                            frontier.push(w);
+                        }
+                    }
+                }
+            }
+
+            if found && on_node(self.rcsr.all_nodes[u_r as usize]).is_break() {
+                break;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// All-pairs 1+-hop BFS `(R ?src ?dst)` using a reusable generational `visited_stamp`.
+    fn for_each_all_pairs(
+        &self,
+        deadline: Option<Instant>,
+        mut on_pair: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
+    ) -> Result<(), MesoError> {
+        if self.f_min_r >= self.f_max_r || self.t_min_r >= self.t_max_r {
+            return Ok(());
+        }
+
+        let v = self.rcsr.num_vertices();
+        let mut visited_stamp = vec![0u32; v];
+        let mut frontier: Vec<u32> = Vec::with_capacity(v.min(1024));
+        let mut stamp_gen: u32 = 0;
+
+        for u_r in self.f_min_r..self.f_max_r {
+            if ((u_r - self.f_min_r) & 0x3F) == 0 {
+                check_deadline(deadline)?;
+            }
+            let first_nbrs = slice_from_min_rank(self.adj_fwd(u_r), self.t_min_r);
+            if first_nbrs.is_empty() || first_nbrs[0] >= self.t_max_r {
+                continue;
+            }
+
+            stamp_gen = stamp_gen.wrapping_add(1);
+            if stamp_gen == 0 {
+                visited_stamp.fill(0);
+                stamp_gen = 1;
+            }
+            frontier.clear();
+            let mut head = 0usize;
+            let u_id = self.rcsr.all_nodes[u_r as usize];
+
+            // NEVER stamp `u_r` initially.
+            for &n in first_nbrs {
+                if n >= self.t_max_r {
+                    break;
+                }
+                if visited_stamp[n as usize] != stamp_gen {
+                    visited_stamp[n as usize] = stamp_gen;
+                    if on_pair(u_id, self.rcsr.all_nodes[n as usize]).is_break() {
+                        return Ok(());
+                    }
+                    if self.in_f(n) {
+                        frontier.push(n);
+                    }
+                }
+            }
+
+            while head < frontier.len() {
+                if (head & 0xFFF) == 0 {
+                    check_deadline(deadline)?;
+                }
+                let cur = frontier[head];
+                head += 1;
+                for &w in slice_from_min_rank(self.adj_fwd(cur), self.t_min_r) {
+                    if w >= self.t_max_r {
+                        break;
+                    }
+                    if visited_stamp[w as usize] != stamp_gen {
+                        visited_stamp[w as usize] = stamp_gen;
+                        if on_pair(u_id, self.rcsr.all_nodes[w as usize]).is_break() {
+                            return Ok(());
+                        }
+                        if self.in_f(w) {
+                            frontier.push(w);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
