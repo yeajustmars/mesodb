@@ -92,6 +92,7 @@ where
         allow_jit_schema: false,
         compacted_meta: Arc::new(Vec::new()),
         volatile_meta: Arc::new(Vec::new()),
+        csr_cache: parking_lot::RwLock::new(AHashMap::new()),
     };
 
     TestFixture { _dir: dir, view }

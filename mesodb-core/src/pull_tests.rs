@@ -115,6 +115,7 @@ fn test_pull_engine_all_types_cardinality_many_and_cycles() {
         next_entity_id: crate::transactor::MIN_AUTO_ENTITY_ID,
         last_tx_time: 0,
         allow_jit_schema: false,
+        csr_cache: parking_lot::RwLock::new(AHashMap::new()),
     };
 
     // Build a 70-level deep PullPattern on `:person/best_friend` to exercise MAX_PULL_DEPTH = 64
@@ -313,6 +314,7 @@ fn test_pull_db_id_reverse_vaet_options_and_time_travel() {
         next_entity_id: crate::transactor::MIN_AUTO_ENTITY_ID,
         last_tx_time: 200,
         allow_jit_schema: false,
+        csr_cache: parking_lot::RwLock::new(AHashMap::new()),
     };
 
     // 1. :db/id, :as (keyword & string), :default (scalar & vector), :limit, reverse ref simple & map
@@ -538,6 +540,7 @@ fn test_pull_component_auto_expansion_and_recursion() {
         next_entity_id: crate::transactor::MIN_AUTO_ENTITY_ID,
         last_tx_time: 0,
         allow_jit_schema: false,
+        csr_cache: parking_lot::RwLock::new(AHashMap::new()),
     };
 
     let engine = PullEngine::new(&view, &schema, &OutputFormat::Json, None, None);
@@ -689,6 +692,7 @@ fn test_pull_db_id_json_and_edn_parity() {
         next_entity_id: crate::transactor::MIN_AUTO_ENTITY_ID,
         last_tx_time: 0,
         allow_jit_schema: false,
+        csr_cache: parking_lot::RwLock::new(AHashMap::new()),
     };
 
     let json_engine = PullEngine::new(&view, &schema, &OutputFormat::Json, None, None);

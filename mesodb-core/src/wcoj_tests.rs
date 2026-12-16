@@ -1,0 +1,361 @@
+// mesodb-core/src/wcoj_tests.rs
+
+use super::*;
+use crate::{
+    bitmap::BitmapStore,
+    btree::{AevtIndex, AvetIndex, EavtIndex, VaetIndex},
+    config::{Config, WalSyncMode},
+    datom::Datom,
+    db::MesoDb,
+    memtable::MemTable,
+    overlay::RamOverlay,
+    schema::{Cardinality, SchemaMap, SchemaTimeline, ValueType},
+    transactor::Fact,
+};
+use ahash::AHashMap;
+use parking_lot::RwLock;
+use std::sync::Arc;
+use tempfile::tempdir;
+
+#[test]
+fn test_intersect_sorted_u64_edge_cases_and_skewed() {
+    let mut out = vec![999];
+
+    // Empty slice list
+    intersect_sorted_u64(&[], &mut out);
+    assert!(out.is_empty());
+
+    // Single slice
+    let single = [1, 3, 7, 15];
+    intersect_sorted_u64(&[&single], &mut out);
+    assert_eq!(out, vec![1, 3, 7, 15]);
+
+    // Any empty slice -> empty result
+    intersect_sorted_u64(&[&single, &[]], &mut out);
+    assert!(out.is_empty());
+
+    // Disjoint ranges (O(1) early exit)
+    let lo = [1, 2, 3, 4];
+    let hi = [5, 6, 7, 8];
+    assert!(intersect_sorted_u64_vec(&[&lo, &hi]).is_empty());
+    assert!(intersect_sorted_u64_vec(&[&lo, &hi, &[10, 20]]).is_empty());
+
+    // Self-loop singletons
+    let s1 = [42];
+    let s2 = [42];
+    let s3 = [42];
+    assert_eq!(intersect_sorted_u64_vec(&[&s1, &s2]), vec![42]);
+    assert_eq!(intersect_sorted_u64_vec(&[&s1, &s2, &s3]), vec![42]);
+    assert!(intersect_sorted_u64_vec(&[&s1, &[43]]).is_empty());
+
+    // 2-way skewed: 5 elements vs 10,000 elements
+    let small = [0, 77, 5_000, 9_999, 12_000];
+    let large: Vec<u64> = (0..10_000).collect();
+    assert_eq!(
+        intersect_sorted_u64_vec(&[&small, &large]),
+        vec![0, 77, 5_000, 9_999]
+    );
+    assert_eq!(
+        intersect_sorted_u64_vec(&[&large, &small]),
+        vec![0, 77, 5_000, 9_999]
+    );
+
+    // 4-way intersection with mixed lengths
+    let a = [2, 5, 10, 20, 50, 100];
+    let b: Vec<u64> = (0..200).step_by(2).collect();
+    let c = [1, 2, 10, 11, 50, 99, 100, 101];
+    let d = [0, 2, 3, 10, 50, 60, 100, 500];
+    assert_eq!(
+        intersect_sorted_u64_vec(&[&a, &b, &c, &d]),
+        vec![2, 10, 50, 100]
+    );
+
+    // > 8 slices (exercises Vec fallback)
+    let base = [1, 5, 9, 13, 17];
+    let slices: Vec<&[u64]> = vec![
+        &base,
+        &[0, 1, 5, 17, 20],
+        &[1, 2, 5, 9, 17],
+        &[1, 5, 17],
+        &[1, 3, 5, 7, 17],
+        &[1, 5, 6, 17],
+        &[1, 4, 5, 17],
+        &[1, 5, 8, 17],
+        &[1, 5, 10, 17],
+        &[1, 5, 12, 17],
+    ];
+    assert_eq!(intersect_sorted_u64_vec(&slices), vec![1, 5, 17]);
+}
+
+fn verify_csr_and_rank_parity(csr: &CsrGraph, expected_edges: &[(u64, u64)]) {
+    let mut expected_sorted = expected_edges.to_vec();
+    expected_sorted.sort_unstable();
+    expected_sorted.dedup();
+    assert_eq!(csr.num_edges(), expected_sorted.len());
+
+    // Forward edges reconstructed from CSR match expected
+    let mut fwd_pairs = Vec::new();
+    for &src in &csr.nodes {
+        let nbrs = csr.neighbors(src);
+        assert!(!nbrs.is_empty());
+        assert!(nbrs.windows(2).all(|w| w[0] < w[1]));
+        for &dst in nbrs {
+            fwd_pairs.push((src, dst));
+        }
+    }
+    assert_eq!(fwd_pairs, expected_sorted);
+
+    // Reverse edges reconstructed from CSR match expected
+    let mut rev_pairs = Vec::new();
+    for &dst in &csr.rev_nodes {
+        let srcs = csr.rev_neighbors(dst);
+        assert!(!srcs.is_empty());
+        assert!(srcs.windows(2).all(|w| w[0] < w[1]));
+        for &src in srcs {
+            rev_pairs.push((src, dst));
+        }
+    }
+    rev_pairs.sort_unstable();
+    assert_eq!(rev_pairs, expected_sorted);
+
+    // RankCsr forward and reverse parity
+    let rank = csr.rank_csr();
+    assert_eq!(rank.fwd_offsets.len(), rank.num_vertices() + 1);
+    assert_eq!(rank.rev_offsets.len(), rank.num_vertices() + 1);
+    assert!(rank.all_nodes.windows(2).all(|w| w[0] < w[1]));
+
+    let mut rank_fwd_pairs = Vec::new();
+    for (u_rank, &u_id) in rank.all_nodes.iter().enumerate() {
+        assert_eq!(rank.rank_of(u_id), Some(u_rank as u32));
+        let nbr_ranks = rank.fwd_neighbors(u_rank as u32);
+        assert!(nbr_ranks.windows(2).all(|w| w[0] < w[1]));
+        for &v_rank in nbr_ranks {
+            rank_fwd_pairs.push((u_id, rank.all_nodes[v_rank as usize]));
+        }
+    }
+    assert_eq!(rank_fwd_pairs, expected_sorted);
+
+    let mut rank_rev_pairs = Vec::new();
+    for (v_rank, &v_id) in rank.all_nodes.iter().enumerate() {
+        let src_ranks = rank.rev_neighbors(v_rank as u32);
+        assert!(src_ranks.windows(2).all(|w| w[0] < w[1]));
+        for &u_rank in src_ranks {
+            rank_rev_pairs.push((rank.all_nodes[u_rank as usize], v_id));
+        }
+    }
+    rank_rev_pairs.sort_unstable();
+    assert_eq!(rank_rev_pairs, expected_sorted);
+}
+
+#[test]
+fn test_csr_rank_csr_and_world_view_cache_one_and_many() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+
+    let mut schema = SchemaMap::new();
+    let a_parent = schema
+        .add_attribute(":node/parent", ValueType::Ref, false)
+        .id;
+    let a_follows = schema
+        .add_attribute_with_cardinality(":user/follows", ValueType::Ref, false, Cardinality::Many)
+        .id;
+    let a_sparse = schema
+        .add_attribute_with_cardinality(":sparse/edge", ValueType::Ref, false, Cardinality::Many)
+        .id;
+    let a_empty = schema
+        .add_attribute(":node/empty", ValueType::Ref, false)
+        .id;
+
+    let mut eavt = EavtIndex::open(data_dir.join("eavt.idx")).unwrap();
+    let mut aevt = AevtIndex::open(data_dir.join("aevt.idx")).unwrap();
+    let avet = AvetIndex::open(data_dir.join("avet.idx")).unwrap();
+    let vaet = VaetIndex::open(data_dir.join("vaet.idx")).unwrap();
+    let bmp = BitmapStore::open(data_dir.join("bitmaps.idx")).unwrap();
+
+    // Disk Cardinality::One: 1->10, 2->10, 3->20, 4->30
+    for (src, dst) in [(1, 10), (2, 10), (3, 20), (4, 30)] {
+        eavt.put_one(src, a_parent, &Value::Ref(dst)).unwrap();
+        aevt.put_one(a_parent, src, &Value::Ref(dst)).unwrap();
+    }
+
+    // Disk Cardinality::Many: 1->{30,10,20}, 2->{10,20}, 3->{40}
+    for (src, dst) in [(1, 30), (1, 10), (1, 20), (2, 10), (2, 20), (3, 40)] {
+        eavt.put_many(src, a_follows, &Value::Ref(dst)).unwrap();
+        aevt.put_many(a_follows, src, &Value::Ref(dst)).unwrap();
+    }
+
+    // Sparse IDs exceeding DENSE_NODE_ID_CAP to verify binary-search & sparse reverse CSR paths
+    let big_a = DENSE_NODE_ID_CAP + 100;
+    let big_b = DENSE_NODE_ID_CAP + 500;
+    let big_c = DENSE_NODE_ID_CAP + 200;
+    for (src, dst) in [(big_a, big_b), (big_a, big_c), (big_c, big_b)] {
+        eavt.put_many(src, a_sparse, &Value::Ref(dst)).unwrap();
+        aevt.put_many(a_sparse, src, &Value::Ref(dst)).unwrap();
+    }
+
+    eavt.flush().unwrap();
+    aevt.flush().unwrap();
+
+    // Live RamOverlay deltas:
+    // - Card::One: overwrite 1->10 to 1->20; retract 3->20; add 5->10
+    // - Card::Many: add 1->5; re-assert 1->10; partial retract 2->10; full retract 3->40; add 4->20, 4->5, 4->4
+    let mut mt = MemTable::new(16);
+    mt.append(Datom::assert(1, a_parent, Value::Ref(20), 2, 200, 200));
+    mt.append(Datom::retract(3, a_parent, Value::Ref(20), 2, 200, 200));
+    mt.append(Datom::assert(5, a_parent, Value::Ref(10), 2, 200, 200));
+
+    mt.append(Datom::assert(1, a_follows, Value::Ref(5), 2, 200, 200));
+    mt.append(Datom::assert(1, a_follows, Value::Ref(10), 2, 200, 200));
+    mt.append(Datom::retract(2, a_follows, Value::Ref(10), 2, 200, 200));
+    mt.append(Datom::retract(3, a_follows, Value::Ref(40), 2, 200, 200));
+    mt.append(Datom::assert(4, a_follows, Value::Ref(20), 2, 200, 200));
+    mt.append(Datom::assert(4, a_follows, Value::Ref(5), 2, 200, 200));
+    mt.append(Datom::assert(4, a_follows, Value::Ref(4), 2, 200, 200));
+    let delta_batch = mt.finish().unwrap();
+
+    let mut overlay = RamOverlay::new();
+    overlay.apply_batch(&delta_batch, &schema, 200).unwrap();
+
+    let view = WorldView {
+        ram_batches: Arc::new(Vec::new()),
+        compacted_files: Arc::new(Vec::new()),
+        volatile_files: Arc::new(Vec::new()),
+        compacted_meta: Arc::new(Vec::new()),
+        volatile_meta: Arc::new(Vec::new()),
+        data_dir,
+        schema: Arc::new(schema),
+        timeline: Arc::new(SchemaTimeline::new()),
+        eavt_index: Arc::new(eavt.snapshot()),
+        aevt_index: Arc::new(aevt.snapshot()),
+        avet_index: Arc::new(avet.snapshot()),
+        vaet_index: Arc::new(vaet.snapshot()),
+        bitmap_index: Arc::new(bmp.snapshot()),
+        ram_overlay: Arc::new(overlay),
+        dirty_entities: Arc::new(AHashMap::new()),
+        persisted_now_vt: Arc::default(),
+        next_tx_id: 3,
+        next_entity_id: crate::transactor::MIN_AUTO_ENTITY_ID,
+        last_tx_time: 200,
+        allow_jit_schema: false,
+        csr_cache: RwLock::new(AHashMap::new()),
+    };
+
+    assert!(view.get_cached_csr(a_parent).is_none());
+
+    // 1. Cardinality::One verification & cache hit
+    let csr_one = view.get_or_build_csr(a_parent, false).unwrap();
+    let csr_one_cached = view.get_or_build_csr(a_parent, false).unwrap();
+    assert!(Arc::ptr_eq(&csr_one, &csr_one_cached));
+    assert!(Arc::ptr_eq(
+        &csr_one,
+        &view.get_cached_csr(a_parent).unwrap()
+    ));
+    assert!(!csr_one.dense_fwd.is_empty());
+    assert!(!csr_one.dense_rev.is_empty());
+    assert!(csr_one.neighbors(3).is_empty());
+    assert!(csr_one.neighbors(999).is_empty());
+    verify_csr_and_rank_parity(&csr_one, &[(1, 20), (2, 10), (4, 30), (5, 10)]);
+
+    // 2. Cardinality::Many verification (sorting, dedup, partial & full retractions, self-loop)
+    let csr_many = view.get_or_build_csr(a_follows, true).unwrap();
+    let csr_many_cached = view.get_or_build_csr(a_follows, true).unwrap();
+    assert!(Arc::ptr_eq(&csr_many, &csr_many_cached));
+    assert!(csr_many.neighbors(3).is_empty());
+    assert!(csr_many.rev_neighbors(40).is_empty());
+    verify_csr_and_rank_parity(
+        &csr_many,
+        &[
+            (1, 5),
+            (1, 10),
+            (1, 20),
+            (1, 30),
+            (2, 20),
+            (4, 4),
+            (4, 5),
+            (4, 20),
+        ],
+    );
+
+    // 3. Sparse (> DENSE_NODE_ID_CAP) verification
+    let csr_sparse = view.get_or_build_csr(a_sparse, true).unwrap();
+    assert!(csr_sparse.dense_fwd.is_empty());
+    assert!(csr_sparse.dense_rev.is_empty());
+    verify_csr_and_rank_parity(
+        &csr_sparse,
+        &[(big_a, big_b), (big_a, big_c), (big_c, big_b)],
+    );
+
+    // 4. Empty attribute graph
+    let csr_empty = view.get_or_build_csr(a_empty, false).unwrap();
+    assert_eq!(csr_empty.offsets, vec![0]);
+    assert_eq!(csr_empty.rev_offsets, vec![0]);
+    assert_eq!(csr_empty.num_edges(), 0);
+    assert_eq!(csr_empty.rank_csr().num_vertices(), 0);
+}
+
+#[tokio::test]
+async fn test_csr_cache_invalidation_on_mvcc_commit_and_flush() {
+    let dir = tempdir().unwrap();
+    let mut schema = SchemaMap::new();
+    let a_edge = schema
+        .add_attribute_with_cardinality(":g/edge", ValueType::Ref, false, Cardinality::Many)
+        .id;
+
+    let mut cfg = Config::default();
+    cfg.storage.wal_sync_mode = WalSyncMode::Background;
+    cfg.storage.memtable_max_rows = 1_000_000;
+
+    let db = MesoDb::open(dir.path().join("csr_mvcc.db"), schema, cfg).unwrap();
+
+    db.transact(vec![Fact {
+        e: 1,
+        ident: ":g/edge".into(),
+        v: Value::Ref(2),
+        op: true,
+        cas_old_v: None,
+        valid_time: None,
+    }])
+    .await
+    .unwrap();
+
+    let csr_v1 = db.world_view().get_or_build_csr(a_edge, true).unwrap();
+    assert_eq!(csr_v1.neighbors(1), &[2]);
+
+    // Temporary Arc<WorldView> drops at the semicolon (WorldView strong_count == 1),
+    // while `csr_v1` stays alive on the stack so its heap address cannot be recycled.
+    let wv_ptr_before = Arc::as_ptr(&db.world_view());
+
+    db.transact(vec![Fact {
+        e: 1,
+        ident: ":g/edge".into(),
+        v: Value::Ref(3),
+        op: true,
+        cas_old_v: None,
+        valid_time: None,
+    }])
+    .await
+    .unwrap();
+
+    // 1. Prove `publish_committed_tx` mutated WorldView in-place (did NOT Clone).
+    let wv_ptr_after = Arc::as_ptr(&db.world_view());
+    assert_eq!(wv_ptr_before, wv_ptr_after);
+
+    // 2. Prove in-place `Arc::make_mut` cleared `csr_cache`.
+    assert!(db.world_view().get_cached_csr(a_edge).is_none());
+
+    // 3. Because `csr_v1` is still live, `!Arc::ptr_eq` is 100% immune to allocator ABA,
+    //    and `csr_v1` retains MVCC snapshot isolation (`&[2]`) while `csr_v2` sees `&[2, 3]`.
+    let csr_v2 = db.world_view().get_or_build_csr(a_edge, true).unwrap();
+    assert!(!Arc::ptr_eq(&csr_v1, &csr_v2));
+    assert_eq!(csr_v1.neighbors(1), &[2]);
+    assert_eq!(csr_v2.neighbors(1), &[2, 3]);
+
+    // 4. Flush also clears `csr_cache` and preserves parity on disk-only Fast Path A.
+    db.flush().await.unwrap();
+    assert!(db.world_view().get_cached_csr(a_edge).is_none());
+    let csr_flushed = db.world_view().get_or_build_csr(a_edge, true).unwrap();
+    assert!(!Arc::ptr_eq(&csr_v2, &csr_flushed));
+    assert_eq!(csr_flushed.neighbors(1), &[2, 3]);
+
+    db.shutdown().await.unwrap();
+}

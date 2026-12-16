@@ -45,6 +45,7 @@ use crate::{
         plan_ops,
     },
     types::{AttributeId, EntityId, Result, Value, decode_decimal_bytes},
+    wcoj::{CsrGraph, build_csr_from_view},
 };
 
 #[cfg(test)]
@@ -973,6 +974,7 @@ impl MesoDb {
             next_entity_id: initial_next_entity_id,
             last_tx_time: initial_last_tx_time,
             allow_jit_schema,
+            csr_cache: RwLock::new(AHashMap::new()),
         })));
 
         let channel_cap = config.compactor.backpressure_threshold.max(1);
@@ -1190,6 +1192,8 @@ impl MesoDb {
                                 let remaining_dirty = Self::rebuild_dirty_entities(ram_vec_mut);
                                 world_view_mut.ram_overlay = Arc::new(next_overlay);
                                 world_view_mut.dirty_entities = Arc::new(remaining_dirty);
+                                world_view_mut.csr_cache = RwLock::new(AHashMap::new());
+
                                 return Ok(());
                             }
 
@@ -1255,6 +1259,7 @@ impl MesoDb {
                                 world_view_mut.avet_index = new_avet_snap.clone();
                                 world_view_mut.vaet_index = new_vaet_snap.clone();
                                 world_view_mut.bitmap_index = new_bitmap_snap;
+                                world_view_mut.csr_cache = RwLock::new(AHashMap::new());
                             }
 
                             flushed_snaps =
@@ -1411,6 +1416,7 @@ impl MesoDb {
                                     if let Some(ref new_vt) = next_now_vt_opt {
                                         world_view_mut.persisted_now_vt = new_vt.clone();
                                     }
+                                    world_view_mut.csr_cache = RwLock::new(AHashMap::new());
                                 }
                                 if let Some(new_vt) = next_now_vt_opt {
                                     persisted_now_vt = new_vt;
@@ -1667,9 +1673,11 @@ impl MesoDb {
                                 world_view_mut.avet_index = new_avet_snap.clone();
                                 world_view_mut.vaet_index = new_vaet_snap.clone();
                                 world_view_mut.bitmap_index = new_bitmap_snap;
+                                world_view_mut.csr_cache = RwLock::new(AHashMap::new());
                             }
 
                             persisted_now_vt = new_now_vt.clone();
+
                             tx_guard.persisted_eavt = Some(new_eavt_snap);
                             tx_guard.persisted_avet = Some(new_avet_snap);
                             tx_guard.persisted_vaet = Some(new_vaet_snap);
@@ -2070,6 +2078,7 @@ impl MesoDb {
                     world_view_mut.ram_overlay = Arc::new(next_overlay);
                     world_view_mut.dirty_entities =
                         Arc::new(Self::rebuild_dirty_entities(ram_vec_mut));
+                    world_view_mut.csr_cache = RwLock::new(AHashMap::new());
                 }
             }
 
@@ -2560,7 +2569,6 @@ impl SpeculativeDb {
     }
 }
 
-#[derive(Clone)]
 pub struct WorldView {
     pub ram_batches: Arc<Vec<(u64, RecordBatch)>>,
     pub compacted_files: Arc<Vec<PathBuf>>,
@@ -2582,9 +2590,52 @@ pub struct WorldView {
     pub next_entity_id: u64,
     pub last_tx_time: i64,
     pub allow_jit_schema: bool,
+    pub csr_cache: RwLock<AHashMap<AttributeId, Arc<CsrGraph>>>,
+}
+
+impl Clone for WorldView {
+    fn clone(&self) -> Self {
+        Self {
+            ram_batches: Arc::clone(&self.ram_batches),
+            compacted_files: Arc::clone(&self.compacted_files),
+            volatile_files: Arc::clone(&self.volatile_files),
+            compacted_meta: Arc::clone(&self.compacted_meta),
+            volatile_meta: Arc::clone(&self.volatile_meta),
+            data_dir: self.data_dir.clone(),
+            schema: Arc::clone(&self.schema),
+            timeline: Arc::clone(&self.timeline),
+            eavt_index: Arc::clone(&self.eavt_index),
+            aevt_index: Arc::clone(&self.aevt_index),
+            avet_index: Arc::clone(&self.avet_index),
+            vaet_index: Arc::clone(&self.vaet_index),
+            bitmap_index: Arc::clone(&self.bitmap_index),
+            ram_overlay: Arc::clone(&self.ram_overlay),
+            dirty_entities: Arc::clone(&self.dirty_entities),
+            persisted_now_vt: Arc::clone(&self.persisted_now_vt),
+            next_tx_id: self.next_tx_id,
+            next_entity_id: self.next_entity_id,
+            last_tx_time: self.last_tx_time,
+            allow_jit_schema: self.allow_jit_schema,
+            csr_cache: RwLock::new(AHashMap::new()),
+        }
+    }
 }
 
 impl WorldView {
+    #[inline]
+    pub fn get_cached_csr(&self, a: AttributeId) -> Option<Arc<CsrGraph>> {
+        self.csr_cache.read().get(&a).cloned()
+    }
+
+    pub fn get_or_build_csr(&self, a: AttributeId, is_many: bool) -> Result<Arc<CsrGraph>> {
+        if let Some(cached) = self.csr_cache.read().get(&a) {
+            return Ok(Arc::clone(cached));
+        }
+        let built = Arc::new(build_csr_from_view(self, a, is_many)?);
+        let mut guard = self.csr_cache.write();
+        Ok(Arc::clone(guard.entry(a).or_insert(built)))
+    }
+
     #[inline]
     fn is_card_many(&self, a: AttributeId) -> bool {
         self.schema
@@ -2671,10 +2722,42 @@ impl WorldView {
         }
 
         if !is_many {
-            for (&(_, e, _), opt_val) in self
+            if !treemap.is_empty() {
+                if treemap.len() <= (self.ram_overlay.eavt.len() as u64) {
+                    let to_remove: Vec<EntityId> = treemap
+                        .iter()
+                        .filter(|&e| {
+                            self.ram_overlay
+                                .eavt
+                                .get(&(e, a, 0))
+                                .is_some_and(|opt| opt.as_ref() != Some(v))
+                        })
+                        .collect();
+                    for e in to_remove {
+                        treemap.remove(e);
+                    }
+                } else {
+                    for (&(_, e, _), opt_val) in self
+                        .ram_overlay
+                        .aevt
+                        .range((a, 0, 0)..=(a, u64::MAX, u128::MAX))
+                    {
+                        if opt_val.as_ref() == Some(v) {
+                            treemap.insert(e);
+                        } else {
+                            treemap.remove(e);
+                        }
+                    }
+                    return Ok(treemap);
+                }
+            }
+
+            let v_sort = encode_value_sort_key(v);
+            let v_tie = hash_value(v) as u64;
+            for (&(_, _, _, e), opt_val) in self
                 .ram_overlay
-                .aevt
-                .range((a, 0, 0)..=(a, u64::MAX, u128::MAX))
+                .avet
+                .range((a, v_sort, v_tie, 0)..=(a, v_sort, v_tie, u64::MAX))
             {
                 if opt_val.as_ref() == Some(v) {
                     treemap.insert(e);
@@ -2806,40 +2889,71 @@ impl WorldView {
     }
 
     pub fn now_get_avet_exact(&self, a: AttributeId, v: &Value) -> Result<Vec<EntityId>> {
+        let mut disk_vec = self.avet_index.get_exact(a, v)?;
         if self.ram_overlay.avet.is_empty() && self.ram_overlay.eavt.is_empty() {
-            return self.avet_index.get_exact(a, v);
-        }
-        let mut entities: BTreeSet<EntityId> =
-            self.avet_index.get_exact(a, v)?.into_iter().collect();
-
-        let v_sort = encode_value_sort_key(v);
-        let v_tie = hash_value(v) as u64;
-
-        for (&(_, _, _, e), opt_v) in self
-            .ram_overlay
-            .avet
-            .range((a, v_sort, v_tie, 0)..=(a, v_sort, v_tie, u64::MAX))
-        {
-            match opt_v {
-                Some(ov_val) if ov_val == v => {
-                    entities.insert(e);
-                }
-                Some(_) | None => {
-                    entities.remove(&e);
-                }
-            }
+            return Ok(disk_vec);
         }
 
-        // Guard against Cardinality::One disk values shadowed in RAM by an overwrite/retraction
-        if !self.is_card_many(a) {
-            entities.retain(|&e| match self.ram_overlay.eavt.get(&(e, a, 0)) {
+        // Guard only disk-sourced Cardinality::One values shadowed in RAM.
+        if !disk_vec.is_empty() && !self.is_card_many(a) && !self.ram_overlay.eavt.is_empty() {
+            disk_vec.retain(|&e| match self.ram_overlay.eavt.get(&(e, a, 0)) {
                 Some(Some(ram_v)) => ram_v == v,
                 Some(None) => false,
                 None => true,
             });
         }
 
-        Ok(entities.into_iter().collect())
+        let v_sort = encode_value_sort_key(v);
+        let v_tie = hash_value(v) as u64;
+        let mut ram_iter = self
+            .ram_overlay
+            .avet
+            .range((a, v_sort, v_tie, 0)..=(a, v_sort, v_tie, u64::MAX))
+            .peekable();
+
+        if ram_iter.peek().is_none() {
+            return Ok(disk_vec);
+        }
+
+        let mut out = Vec::with_capacity(disk_vec.len());
+        let mut di = 0usize;
+        while di < disk_vec.len() {
+            let de = disk_vec[di];
+            match ram_iter.peek() {
+                Some(&(&(_, _, _, re), opt_v)) => {
+                    let is_match = opt_v.as_ref() == Some(v);
+                    match de.cmp(&re) {
+                        std::cmp::Ordering::Less => {
+                            out.push(de);
+                            di += 1;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            if is_match {
+                                out.push(re);
+                            }
+                            di += 1;
+                            ram_iter.next();
+                        }
+                        std::cmp::Ordering::Greater => {
+                            if is_match {
+                                out.push(re);
+                            }
+                            ram_iter.next();
+                        }
+                    }
+                }
+                None => {
+                    out.extend_from_slice(&disk_vec[di..]);
+                    return Ok(out);
+                }
+            }
+        }
+        for (&(_, _, _, re), opt_v) in ram_iter {
+            if opt_v.as_ref() == Some(v) {
+                out.push(re);
+            }
+        }
+        Ok(out)
     }
 
     pub fn now_range_scan_avet(
@@ -2890,34 +3004,26 @@ impl WorldView {
         Ok(merged.into_iter().map(|((_, _, e), v)| (e, v)).collect())
     }
 
-    pub fn now_get_reverse_refs(
+    pub fn now_fill_reverse_refs(
         &self,
         target_e: EntityId,
         a: AttributeId,
-    ) -> Result<Vec<EntityId>> {
+        out: &mut Vec<EntityId>,
+    ) -> Result<()> {
+        out.clear();
+        let mut disk_vec = self.vaet_index.get_reverse_refs(target_e, a)?;
         if self.ram_overlay.vaet.is_empty() && self.ram_overlay.eavt.is_empty() {
-            return self.vaet_index.get_reverse_refs(target_e, a);
-        }
-        let mut sources: BTreeSet<EntityId> = self
-            .vaet_index
-            .get_reverse_refs(target_e, a)?
-            .into_iter()
-            .collect();
-
-        for (&(_, _, source_e), &is_live) in self
-            .ram_overlay
-            .vaet
-            .range((target_e, a, 0)..=(target_e, a, u64::MAX))
-        {
-            if is_live {
-                sources.insert(source_e);
+            if out.capacity() < disk_vec.len() {
+                *out = disk_vec;
             } else {
-                sources.remove(&source_e);
+                out.extend_from_slice(&disk_vec);
             }
+            return Ok(());
         }
 
-        if !self.is_card_many(a) && !self.ram_overlay.eavt.is_empty() {
-            sources.retain(
+        // Guard only disk-sourced Cardinality::One values shadowed in RAM.
+        if !disk_vec.is_empty() && !self.is_card_many(a) && !self.ram_overlay.eavt.is_empty() {
+            disk_vec.retain(
                 |&source_e| match self.ram_overlay.eavt.get(&(source_e, a, 0)) {
                     Some(Some(Value::Ref(curr_target))) => *curr_target == target_e,
                     Some(_) => false,
@@ -2926,7 +3032,66 @@ impl WorldView {
             );
         }
 
-        Ok(sources.into_iter().collect())
+        let mut ram_iter = self
+            .ram_overlay
+            .vaet
+            .range((target_e, a, 0)..=(target_e, a, u64::MAX))
+            .peekable();
+
+        if ram_iter.peek().is_none() {
+            if out.capacity() < disk_vec.len() {
+                *out = disk_vec;
+            } else {
+                out.extend_from_slice(&disk_vec);
+            }
+            return Ok(());
+        }
+
+        let mut di = 0usize;
+        while di < disk_vec.len() {
+            let de = disk_vec[di];
+            match ram_iter.peek() {
+                Some(&(&(_, _, re), &is_live)) => match de.cmp(&re) {
+                    std::cmp::Ordering::Less => {
+                        out.push(de);
+                        di += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if is_live {
+                            out.push(re);
+                        }
+                        di += 1;
+                        ram_iter.next();
+                    }
+                    std::cmp::Ordering::Greater => {
+                        if is_live {
+                            out.push(re);
+                        }
+                        ram_iter.next();
+                    }
+                },
+                None => {
+                    out.extend_from_slice(&disk_vec[di..]);
+                    return Ok(());
+                }
+            }
+        }
+        for (&(_, _, re), &is_live) in ram_iter {
+            if is_live {
+                out.push(re);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn now_get_reverse_refs(
+        &self,
+        target_e: EntityId,
+        a: AttributeId,
+    ) -> Result<Vec<EntityId>> {
+        let mut out = Vec::new();
+        self.now_fill_reverse_refs(target_e, a, &mut out)?;
+        Ok(out)
     }
 
     /// Returns all `(source_e, attr_id)` incoming references pointing to `target_e`

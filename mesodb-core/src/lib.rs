@@ -25,6 +25,7 @@ pub mod temporal;
 pub mod transactor;
 pub mod types;
 pub mod wal;
+pub mod wcoj;
 pub mod wire;
 
 pub use crate::{
