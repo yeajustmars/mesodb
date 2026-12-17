@@ -3,9 +3,11 @@ resolver = "2"
 members = [
     "mesodb-bench",
     "mesodb-doc",
+    "mesodb-edn-macros",
+    "mesodb-edn-macros-impl",
+    "mesodb-cli",
     "mesodb-core",
     "mesodb-server",
-    "mesodb-cli"
 ]
 
 [workspace.package]
@@ -17,6 +19,7 @@ license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 mesodb-core = { path = "mesodb-core", version = "0.2.2" }
+mesodb-edn-macros-impl = { path = "mesodb-edn-macros-impl", version = "0.2.2" }
 mesodb-server = { path = "mesodb-server", version = "0.2.2" }
 
 # Core system (core, server, CLI, ...)
