@@ -1,0 +1,681 @@
+    Checking mesodb-core v0.2.2 (/Users/mars/dev/mesodb/mesodb-core)
+   Compiling mesodb-edn-macros-impl v0.2.2 (/Users/mars/dev/mesodb/mesodb-edn-macros-impl)
+    Checking mesodb-doc v0.2.2 (/Users/mars/dev/mesodb/mesodb-doc)
+mesodb-edn-macros-impl/src/datalog.rs:17:5: warning: this could be rewritten as `let...else`
+mesodb-edn-macros-impl/src/parser.rs:111:19: warning: this argument is passed by value, but not consumed in the function body
+mesodb-edn-macros-impl/src/parser.rs:198:25: warning: this could be rewritten as `let...else`: help: consider writing: `let Some(TokenTree::Punct(next_p)) = iter.next() else { unreachable!() };`
+warning: `mesodb-edn-macros-impl` (lib) generated 3 warnings
+mesodb-doc/src/lib.rs:30:9: warning: case-sensitive file extension comparison
+warning: `mesodb-edn-macros-impl` (lib test) generated 3 warnings (3 duplicates)
+warning: `mesodb-doc` (lib test) generated 1 warning (1 duplicate)
+warning: `mesodb-doc` (lib) generated 1 warning
+mesodb-core/src/overlay.rs:195:17: warning: binding's name is too similar to existing binding
+mesodb-core/src/parser.rs:77:25: warning: binding's name is too similar to existing binding
+mesodb-core/src/planner.rs:2862:17: warning: binding's name is too similar to existing binding
+mesodb-core/src/planner.rs:2871:17: warning: binding's name is too similar to existing binding
+mesodb-core/src/planner.rs:3895:43: warning: binding's name is too similar to existing binding
+mesodb-core/src/planner.rs:4315:21: warning: binding's name is too similar to existing binding
+mesodb-core/src/planner.rs:6633:17: warning: binding's name is too similar to existing binding
+mesodb-core/src/planner.rs:6634:17: warning: binding's name is too similar to existing binding
+mesodb-core/src/planner.rs:6636:17: warning: binding's name is too similar to existing binding
+mesodb-core/src/temporal.rs:102:13: warning: binding's name is too similar to existing binding
+mesodb-core/src/temporal.rs:2710:13: warning: 5 bindings with single-character names in scope
+mesodb-core/src/temporal.rs:2869:5: warning: binding's name is too similar to existing binding
+mesodb-core/src/temporal.rs:3023:9: warning: binding's name is too similar to existing binding
+mesodb-core/src/temporal.rs:3810:33: warning: binding's name is too similar to existing binding
+mesodb-core/src/temporal.rs:3811:33: warning: binding's name is too similar to existing binding
+mesodb-core/src/temporal.rs:3832:33: warning: binding's name is too similar to existing binding
+mesodb-core/src/temporal.rs:3833:33: warning: binding's name is too similar to existing binding
+mesodb-core/src/temporal.rs:3854:33: warning: binding's name is too similar to existing binding
+mesodb-core/src/temporal.rs:3855:33: warning: binding's name is too similar to existing binding
+mesodb-core/src/temporal.rs:3876:33: warning: binding's name is too similar to existing binding
+mesodb-core/src/temporal.rs:3878:33: warning: binding's name is too similar to existing binding
+mesodb-core/src/temporal.rs:3899:33: warning: binding's name is too similar to existing binding
+mesodb-core/src/config_tests.rs:48:20: warning: unnecessary hashes around raw string literal
+mesodb-core/src/db_tests.rs:683:17: warning: unnecessary hashes around raw string literal
+mesodb-core/src/db_tests.rs:786:9: warning: binding's name is too similar to existing binding
+mesodb-core/src/db_tests.rs:1519:24: warning: unnecessary hashes around raw string literal
+mesodb-core/src/db_tests.rs:1575:9: warning: unnecessary hashes around raw string literal
+mesodb-core/src/db_tests.rs:1586:9: warning: unnecessary hashes around raw string literal
+mesodb-core/src/db_tests.rs:1621:21: warning: unnecessary hashes around raw string literal
+mesodb-core/src/edn_tests.rs:48:41: warning: long literal lacking separators: help: consider: `145_000`
+mesodb-core/src/edn_tests.rs:149:17: warning: unnecessary hashes around raw string literal
+mesodb-core/src/edn_tests.rs:186:17: warning: unnecessary hashes around raw string literal
+mesodb-core/src/edn_tests.rs:235:23: warning: unnecessary hashes around raw string literal
+mesodb-core/src/edn_tests.rs:267:35: warning: unnecessary hashes around raw string literal
+mesodb-core/src/edn_tests.rs:268:35: warning: unnecessary hashes around raw string literal
+mesodb-core/src/edn_tests.rs:332:35: warning: unnecessary hashes around raw string literal
+mesodb-core/src/edn_tests.rs:333:35: warning: unnecessary hashes around raw string literal
+mesodb-core/src/edn_tests.rs:335:35: warning: unnecessary hashes around raw string literal
+mesodb-core/src/edn_tests.rs:336:35: warning: unnecessary hashes around raw string literal
+mesodb-core/src/edn_tests.rs:447:35: warning: unnecessary hashes around raw string literal
+mesodb-core/src/edn_tests.rs:500:35: warning: unnecessary hashes around raw string literal
+mesodb-core/src/edn_tests.rs:501:35: warning: unnecessary hashes around raw string literal
+mesodb-core/src/edn_tests.rs:502:35: warning: unnecessary hashes around raw string literal
+mesodb-core/src/edn_tests.rs:504:35: warning: unnecessary hashes around raw string literal
+mesodb-core/src/edn_tests.rs:601:31: warning: unnecessary hashes around raw string literal
+mesodb-core/src/edn_tests.rs:602:31: warning: unnecessary hashes around raw string literal
+mesodb-core/src/parser_tests.rs:7:13: warning: unnecessary hashes around raw string literal
+mesodb-core/src/parser_tests.rs:15:13: warning: unnecessary hashes around raw string literal
+mesodb-core/src/parser_tests.rs:28:13: warning: unnecessary hashes around raw string literal
+mesodb-core/src/parser_tests.rs:46:13: warning: unnecessary hashes around raw string literal
+mesodb-core/src/parser_tests.rs:100:17: warning: unnecessary hashes around raw string literal
+mesodb-core/src/parser_tests.rs:173:13: warning: unnecessary hashes around raw string literal
+mesodb-core/src/parser_tests.rs:299:13: warning: unnecessary hashes around raw string literal
+mesodb-core/src/parser_tests.rs:471:25: warning: unnecessary hashes around raw string literal
+mesodb-core/src/parser_tests.rs:472:25: warning: unnecessary hashes around raw string literal
+mesodb-core/src/parser_tests.rs:473:25: warning: unnecessary hashes around raw string literal
+mesodb-core/src/parser_tests.rs:475:21: warning: unnecessary hashes around raw string literal
+mesodb-core/src/parser_tests.rs:478:21: warning: unnecessary hashes around raw string literal
+mesodb-core/src/planner_tests.rs:174:21: warning: unnecessary hashes around raw string literal
+mesodb-core/src/planner_tests.rs:1391:9: warning: binding's name is too similar to existing binding
+mesodb-core/src/planner_tests.rs:2195:13: warning: binding's name is too similar to existing binding
+mesodb-core/src/planner_tests.rs:2199:13: warning: binding's name is too similar to existing binding
+mesodb-core/src/planner_tests.rs:2825:13: warning: binding's name is too similar to existing binding
+mesodb-core/src/planner_tests.rs:2924:13: warning: binding's name is too similar to existing binding
+mesodb-core/src/planner_tests.rs:2730:23: warning: unnecessary hashes around raw string literal
+mesodb-core/src/planner_tests.rs:2734:26: warning: unnecessary hashes around raw string literal
+mesodb-core/src/planner_tests.rs:2738:21: warning: unnecessary hashes around raw string literal
+mesodb-core/src/planner_tests.rs:2977:23: warning: unnecessary hashes around raw string literal
+mesodb-core/src/pull_tests.rs:357:34: warning: unnecessary hashes around raw string literal
+mesodb-core/src/pull_tests.rs:398:9: warning: unnecessary hashes around raw string literal
+mesodb-core/src/pull_tests.rs:550:45: warning: unnecessary hashes around raw string literal
+mesodb-core/src/pull_tests.rs:576:9: warning: unnecessary hashes around raw string literal
+mesodb-core/src/pull_tests.rs:596:9: warning: unnecessary hashes around raw string literal
+mesodb-core/src/pull_tests.rs:607:9: warning: unnecessary hashes around raw string literal
+mesodb-core/src/pull_tests.rs:631:9: warning: unnecessary hashes around raw string literal
+mesodb-core/src/pull_tests.rs:751:9: warning: binding's name is too similar to existing binding
+mesodb-core/src/pull_tests.rs:702:41: warning: unnecessary hashes around raw string literal
+mesodb-core/src/pull_tests.rs:716:34: warning: unnecessary hashes around raw string literal
+mesodb-core/src/pull_tests.rs:730:9: warning: unnecessary hashes around raw string literal
+mesodb-core/src/pull_tests.rs:772:9: warning: unnecessary hashes around raw string literal
+mesodb-core/src/pull_tests.rs:783:9: warning: unnecessary hashes around raw string literal
+mesodb-core/src/transactor_tests.rs:382:21: warning: long literal lacking separators: help: consider: `1_500_000_000_000`
+mesodb-core/src/transactor_tests.rs:414:23: warning: long literal lacking separators: help: consider: `2_500_000_000_000`
+mesodb-core/src/wire_tests.rs:24:26: warning: long literal lacking separators: help: consider: `1_500_000_000`
+mesodb-core/src/wire_tests.rs:52:50: warning: long literal lacking separators: help: consider: `1_500_000_000`
+mesodb-core/src/wire_tests.rs:104:33: warning: long literal lacking separators: help: consider: `1_700_000_000`
+warning: `mesodb-edn-macros-impl` (lib) generated 3 warnings (3 duplicates)
+    Checking mesodb-edn-macros v0.2.2 (/Users/mars/dev/mesodb/mesodb-edn-macros)
+mesodb-core/src/bitmap.rs:42:1: warning: you have declared `#[inline(always)]` on `fnv1a_update`. This is usually a bad idea
+mesodb-core/src/bitmap.rs:51:1: warning: you have declared `#[inline(always)]` on `mix64`. This is usually a bad idea
+mesodb-core/src/bitmap.rs:269:5: warning: you have declared `#[inline(always)]` on `cardinality`. This is usually a bad idea
+mesodb-core/src/bitmap.rs:291:5: warning: you have declared `#[inline(always)]` on `get`. This is usually a bad idea
+mesodb-core/src/btree.rs:232:29: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/btree.rs:249:30: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/btree.rs:609:31: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/btree.rs:702:29: warning: casting `usize` to `u8` may truncate the value
+mesodb-core/src/btree.rs:758:14: warning: redundant else block
+mesodb-core/src/btree.rs:864:47: warning: casting `usize` to `u16` may truncate the value
+mesodb-core/src/btree.rs:868:45: warning: casting `usize` to `u16` may truncate the value
+mesodb-core/src/btree.rs:934:51: warning: casting `usize` to `u16` may truncate the value
+mesodb-core/src/btree.rs:938:49: warning: casting `usize` to `u16` may truncate the value
+mesodb-core/src/btree.rs:1119:14: warning: redundant else block
+mesodb-core/src/btree.rs:1854:21: warning: casting `u128` to `u64` may truncate the value
+mesodb-core/src/db.rs:89:24: warning: casting `u128` to `i64` may truncate the value
+mesodb-core/src/db.rs:515:20: warning: case-sensitive file extension comparison
+mesodb-core/src/db.rs:650:23: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/db.rs:658:13: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/db.rs:1035:17: warning: this argument is passed by value, but not consumed in the function body
+mesodb-core/src/db.rs:2772:25: warning: casting `u128` to `u64` may truncate the value
+mesodb-core/src/db.rs:2904:21: warning: casting `u128` to `u64` may truncate the value
+mesodb-core/src/db.rs:2969:25: warning: casting `u128` to `u64` may truncate the value
+mesodb-core/src/db.rs:3170:13: warning: these match arms have identical bodies
+mesodb-core/src/db.rs:3221:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+mesodb-core/src/db.rs:3226:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+mesodb-core/src/db.rs:3231:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+mesodb-core/src/db.rs:3236:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+mesodb-core/src/edn.rs:172:9: warning: this could be rewritten as `let...else`: help: consider writing: `let Some(&c) = self.peek_char() else { return Ok(None) };`
+mesodb-core/src/edn.rs:305:24: warning: this argument is passed by value, but not consumed in the function body
+mesodb-core/src/edn.rs:331:56: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `i.cast_unsigned()`
+mesodb-core/src/edn.rs:374:31: warning: this argument is passed by value, but not consumed in the function body
+mesodb-core/src/edn.rs:502:5: warning: this could be rewritten as `let...else`
+mesodb-core/src/edn.rs:660:17: warning: this could be rewritten as `let...else`
+mesodb-core/src/executor.rs:142:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+mesodb-core/src/executor.rs:206:44: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*i).cast_unsigned()`
+mesodb-core/src/executor.rs:216:24: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*i).cast_unsigned()`
+mesodb-core/src/executor.rs:234:65: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*i).cast_unsigned()`
+mesodb-core/src/executor.rs:259:16: warning: strict comparison of `f32` or `f64`: help: consider comparing them within some margin of error: `(canonicalize_f64(*a) - canonicalize_f64(*b)).abs() < error_margin`
+mesodb-core/src/executor.rs:278:9: warning: these match arms have identical bodies
+mesodb-core/src/executor.rs:300:9: warning: these match arms have identical bodies
+mesodb-core/src/executor.rs:283:49: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:284:64: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:285:47: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:286:62: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:313:5: warning: casting `i128` to `f64` may cause a loss of precision (`i128` is 128 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:439:20: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `iter_count.trailing_zeros() >= 8`
+mesodb-core/src/executor.rs:478:20: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `br.trailing_zeros() >= 8`
+mesodb-core/src/executor.rs:482:52: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/executor.rs:489:20: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `pr.trailing_zeros() >= 8`
+mesodb-core/src/executor.rs:498:24: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `emit_count.trailing_zeros() >= 8`
+mesodb-core/src/executor.rs:524:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `lr.trailing_zeros() >= 8`
+mesodb-core/src/executor.rs:533:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `rr.trailing_zeros() >= 8`
+mesodb-core/src/executor.rs:540:24: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `emit_count.trailing_zeros() >= 8`
+mesodb-core/src/executor.rs:556:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `rr.trailing_zeros() >= 8`
+mesodb-core/src/executor.rs:565:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `lr.trailing_zeros() >= 8`
+mesodb-core/src/executor.rs:572:24: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `emit_count.trailing_zeros() >= 8`
+mesodb-core/src/executor.rs:633:12: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `ir.trailing_zeros() >= 8`
+mesodb-core/src/executor.rs:641:12: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `orow.trailing_zeros() >= 8`
+mesodb-core/src/executor.rs:1198:51: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+mesodb-core/src/executor.rs:1199:52: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+mesodb-core/src/executor.rs:1200:50: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+mesodb-core/src/executor.rs:1201:53: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+mesodb-core/src/executor.rs:1325:27: warning: casting `f64` to `i64` may truncate the value
+mesodb-core/src/executor.rs:1337:32: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:1375:67: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:1376:71: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:1584:1: warning: this function's return value is unnecessarily wrapped by `Result`
+mesodb-core/src/executor.rs:1601:23: warning: casting `i64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/executor.rs:1601:23: warning: casting `i64` to `usize` may lose the sign of the value
+mesodb-core/src/executor.rs:1650:23: warning: casting `i64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/executor.rs:1650:23: warning: casting `i64` to `usize` may lose the sign of the value
+mesodb-core/src/executor.rs:1753:33: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:1754:31: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:1871:45: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:1886:45: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:1886:61: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:1895:45: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:1895:61: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:1898:80: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:1899:87: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:1900:85: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:1932:72: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:1946:45: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:2003:38: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:2040:29: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/executor.rs:2067:13: warning: these match arms have identical bodies
+mesodb-core/src/executor.rs:2052:69: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+mesodb-core/src/executor.rs:2064:65: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:2097:34: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/executor.rs:2278:5: warning: adding items after statements is confusing, since items exist from the start of the scope
+mesodb-core/src/executor.rs:2458:28: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `idx.trailing_zeros() >= 8`
+mesodb-core/src/executor.rs:2470:28: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `idx.trailing_zeros() >= 8`
+mesodb-core/src/executor.rs:2483:28: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `idx.trailing_zeros() >= 8`
+mesodb-core/src/executor.rs:2497:28: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `idx.trailing_zeros() >= 8`
+mesodb-core/src/executor.rs:2688:12: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `r.trailing_zeros() >= 8`
+mesodb-core/src/executor.rs:2835:66: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/index.rs:34:5: warning: you have declared `#[inline(always)]` on `insert_timeline`. This is usually a bad idea
+mesodb-core/src/overlay.rs:195:25: warning: casting `u128` to `u64` may truncate the value
+mesodb-core/src/overlay.rs:240:40: warning: casting `u128` to `u64` may truncate the value
+mesodb-core/src/page.rs:75:5: warning: field marked as public but also inferred as unused because it's prefixed with `_`
+mesodb-core/src/page.rs:122:5: warning: you have declared `#[inline(always)]` on `unit`. This is usually a bad idea
+mesodb-core/src/page.rs:131:5: warning: you have declared `#[inline(always)]` on `tombstone`. This is usually a bad idea
+mesodb-core/src/page.rs:140:5: warning: you have declared `#[inline(always)]` on `child_ptr`. This is usually a bad idea
+mesodb-core/src/page.rs:155:5: warning: you have declared `#[inline(always)]` on `child_page_id`. This is usually a bad idea
+mesodb-core/src/page.rs:177:5: warning: you have declared `#[inline(always)]` on `overflow_ptr`. This is usually a bad idea
+mesodb-core/src/page.rs:189:5: warning: you have declared `#[inline(always)]` on `overflow_meta`. This is usually a bad idea
+mesodb-core/src/page.rs:221:5: warning: field marked as public but also inferred as unused because it's prefixed with `_`
+mesodb-core/src/page.rs:230:5: warning: field marked as public but also inferred as unused because it's prefixed with `_`
+mesodb-core/src/page.rs:240:5: warning: field marked as public but also inferred as unused because it's prefixed with `_`
+mesodb-core/src/page.rs:251:5: warning: field marked as public but also inferred as unused because it's prefixed with `_`
+mesodb-core/src/page.rs:253:5: warning: field marked as public but also inferred as unused because it's prefixed with `_`
+mesodb-core/src/page.rs:271:5: warning: you have declared `#[inline(always)]` on `one`. This is usually a bad idea
+mesodb-core/src/page.rs:282:5: warning: you have declared `#[inline(always)]` on `many`. This is usually a bad idea
+mesodb-core/src/page.rs:290:19: warning: casting `u128` to `u64` may truncate the value
+mesodb-core/src/page.rs:296:5: warning: you have declared `#[inline(always)]` on `one`. This is usually a bad idea
+mesodb-core/src/page.rs:307:5: warning: you have declared `#[inline(always)]` on `many`. This is usually a bad idea
+mesodb-core/src/page.rs:315:19: warning: casting `u128` to `u64` may truncate the value
+mesodb-core/src/page.rs:321:5: warning: you have declared `#[inline(always)]` on `new`. This is usually a bad idea
+mesodb-core/src/page.rs:324:21: warning: casting `u128` to `u64` may truncate the value
+mesodb-core/src/page.rs:336:5: warning: you have declared `#[inline(always)]` on `new`. This is usually a bad idea
+mesodb-core/src/page.rs:360:5: warning: field marked as public but also inferred as unused because it's prefixed with `_`
+mesodb-core/src/page.rs:387:5: warning: field marked as public but also inferred as unused because it's prefixed with `_`
+mesodb-core/src/page.rs:409:5: warning: field marked as public but also inferred as unused because it's prefixed with `_`
+mesodb-core/src/page.rs:460:1: warning: you have declared `#[inline(always)]` on `encode_i64`. This is usually a bad idea
+mesodb-core/src/page.rs:462:5: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `v.cast_unsigned()`
+mesodb-core/src/page.rs:465:1: warning: you have declared `#[inline(always)]` on `decode_i64`. This is usually a bad idea
+mesodb-core/src/page.rs:467:5: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `(v ^ 0x8000_0000_0000_0000).cast_signed()`
+mesodb-core/src/page.rs:472:1: warning: you have declared `#[inline(always)]` on `encode_f64`. This is usually a bad idea
+mesodb-core/src/page.rs:482:1: warning: you have declared `#[inline(always)]` on `decode_f64`. This is usually a bad idea
+mesodb-core/src/page.rs:494:1: warning: you have declared `#[inline(always)]` on `encode_bytes_prefix`. This is usually a bad idea
+mesodb-core/src/page.rs:508:16: warning: casting `i128` to `f64` may cause a loss of precision (`i128` is 128 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/parser.rs:17:27: warning: this argument is passed by value, but not consumed in the function body
+mesodb-core/src/parser.rs:247:41: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `raw.cast_unsigned()`
+mesodb-core/src/parser.rs:264:11: warning: this argument is passed by value, but not consumed in the function body
+mesodb-core/src/parser.rs:330:29: warning: this argument is passed by value, but not consumed in the function body
+mesodb-core/src/planner.rs:247:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+mesodb-core/src/planner.rs:252:5: warning: unused `async` for async trait impl function with no `.await` statements
+mesodb-core/src/planner.rs:1017:9: warning: unused `self` argument
+mesodb-core/src/planner.rs:1118:9: warning: unused `self` argument
+mesodb-core/src/planner.rs:1315:20: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `iter_count.trailing_zeros() >= 10`
+mesodb-core/src/planner.rs:1346:20: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `iter_count.trailing_zeros() >= 10`
+mesodb-core/src/planner.rs:1357:20: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `iter_count.trailing_zeros() >= 10`
+mesodb-core/src/planner.rs:1368:20: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `iter_count.trailing_zeros() >= 10`
+mesodb-core/src/planner.rs:1500:9: warning: adding items after statements is confusing, since items exist from the start of the scope
+mesodb-core/src/planner.rs:1711:24: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `iters.trailing_zeros() >= 10`
+mesodb-core/src/planner.rs:1746:24: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `iters.trailing_zeros() >= 10`
+mesodb-core/src/planner.rs:1756:35: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/planner.rs:1774:28: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `iters.trailing_zeros() >= 10`
+mesodb-core/src/planner.rs:1790:50: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/planner.rs:1857:70: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/planner.rs:1940:27: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*id).cast_unsigned()`
+mesodb-core/src/planner.rs:1970:27: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*id).cast_unsigned()`
+mesodb-core/src/planner.rs:2088:64: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `count.cast_signed()`
+mesodb-core/src/planner.rs:2437:9: warning: adding items after statements is confusing, since items exist from the start of the scope
+mesodb-core/src/planner.rs:2354:64: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `count.cast_signed()`
+mesodb-core/src/planner.rs:2511:19: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/planner.rs:2532:20: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `iter_idx.trailing_zeros() >= 8`
+mesodb-core/src/planner.rs:2654:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `iter_idx.trailing_zeros() >= 8`
+mesodb-core/src/planner.rs:3145:9: warning: adding items after statements is confusing, since items exist from the start of the scope
+mesodb-core/src/planner.rs:3129:19: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/planner.rs:3222:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `seed_idx.trailing_zeros() >= 8`
+mesodb-core/src/planner.rs:3253:20: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `nbr_idx.trailing_zeros() >= 8`
+mesodb-core/src/planner.rs:3445:9: warning: adding items after statements is confusing, since items exist from the start of the scope
+mesodb-core/src/planner.rs:3458:43: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*i).cast_unsigned()`
+mesodb-core/src/planner.rs:3630:64: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `count.cast_signed()`
+mesodb-core/src/planner.rs:4154:9: warning: unused `self` argument
+mesodb-core/src/planner.rs:4776:31: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*id).cast_unsigned()`
+mesodb-core/src/planner.rs:4806:41: warning: casting `i64` to `u32` may truncate the value
+mesodb-core/src/planner.rs:4806:41: warning: casting `i64` to `u32` may lose the sign of the value
+mesodb-core/src/planner.rs:4830:31: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*id).cast_unsigned()`
+mesodb-core/src/planner.rs:5135:20: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `r.trailing_zeros() >= 8`
+mesodb-core/src/planner.rs:5292:58: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*id).cast_unsigned()`
+mesodb-core/src/planner.rs:5368:32: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `r.trailing_zeros() >= 8`
+mesodb-core/src/planner.rs:5421:32: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `r.trailing_zeros() >= 8`
+mesodb-core/src/planner.rs:5515:24: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `r.trailing_zeros() >= 8`
+mesodb-core/src/planner.rs:5603:32: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `r.trailing_zeros() >= 8`
+mesodb-core/src/planner.rs:5687:32: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `r.trailing_zeros() >= 8`
+mesodb-core/src/planner.rs:5864:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `r.trailing_zeros() >= 8`
+mesodb-core/src/planner.rs:6099:9: warning: unused `self` argument
+mesodb-core/src/planner.rs:6139:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `r.trailing_zeros() >= 8`
+mesodb-core/src/planner.rs:6438:24: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `idx.trailing_zeros() >= 8`
+mesodb-core/src/planner.rs:6454:20: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `idx.trailing_zeros() >= 8`
+mesodb-core/src/planner.rs:6467:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `idx.trailing_zeros() >= 8`
+mesodb-core/src/planner.rs:6600:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `idx.trailing_zeros() >= 8`
+mesodb-core/src/planner.rs:6683:9: warning: unused `self` argument
+mesodb-core/src/planner.rs:6724:43: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*a).cast_unsigned()`
+mesodb-core/src/planner.rs:6724:54: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*b).cast_unsigned()`
+mesodb-core/src/planner.rs:6743:43: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*a).cast_unsigned()`
+mesodb-core/src/planner.rs:6770:43: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*b).cast_unsigned()`
+mesodb-core/src/planner.rs:7347:39: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*id).cast_unsigned()`
+mesodb-core/src/planner.rs:7379:87: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/planner.rs:7382:73: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*i).cast_unsigned()`
+mesodb-core/src/planner.rs:7429:88: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/planner.rs:7431:74: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*i).cast_unsigned()`
+mesodb-core/src/planner.rs:7453:49: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*i).cast_unsigned()`
+mesodb-core/src/planner.rs:8048:33: warning: casting `i128` to `u64` may truncate the value
+mesodb-core/src/planner.rs:8048:33: warning: casting `i128` to `u64` may lose the sign of the value
+mesodb-core/src/planner.rs:8056:33: warning: casting `i128` to `u64` may truncate the value
+mesodb-core/src/planner.rs:8056:33: warning: casting `i128` to `u64` may lose the sign of the value
+mesodb-core/src/planner.rs:8064:33: warning: casting `i128` to `u64` may truncate the value
+mesodb-core/src/planner.rs:8064:33: warning: casting `i128` to `u64` may lose the sign of the value
+mesodb-core/src/planner.rs:8072:33: warning: casting `i128` to `u64` may truncate the value
+mesodb-core/src/planner.rs:8072:33: warning: casting `i128` to `u64` may lose the sign of the value
+mesodb-core/src/planner.rs:8091:74: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/planner.rs:8097:77: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*i).cast_unsigned()`
+mesodb-core/src/planner.rs:8364:5: warning: adding items after statements is confusing, since items exist from the start of the scope
+mesodb-core/src/planner.rs:8326:13: warning: these match arms have identical bodies
+mesodb-core/src/planner.rs:8497:48: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*i).cast_unsigned()`
+mesodb-core/src/planner.rs:8796:13: warning: these match arms have identical bodies
+mesodb-core/src/planner.rs:8819:9: warning: these match arms have identical bodies
+mesodb-core/src/planner.rs:8920:1: warning: this function's return value is unnecessarily wrapped by `Result`
+mesodb-core/src/planner.rs:9001:22: warning: casting `usize` to `u8` may truncate the value
+mesodb-core/src/planner.rs:9007:22: warning: casting `usize` to `u8` may truncate the value
+mesodb-core/src/planner.rs:9013:22: warning: casting `usize` to `u8` may truncate the value
+mesodb-core/src/planner.rs:9187:17: warning: these match arms have identical bodies
+mesodb-core/src/planner.rs:9651:10: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/planner.rs:9651:24: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/planner.rs:9682:20: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/planner.rs:9805:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `(u_r - self.f_min_r).trailing_zeros() >= 10`
+mesodb-core/src/planner.rs:9821:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `(v_r - self.t_min_r).trailing_zeros() >= 10`
+mesodb-core/src/planner.rs:9840:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `(u_r - self.f_min_r).trailing_zeros() >= 10`
+mesodb-core/src/planner.rs:9859:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `(v_r - self.t_min_r).trailing_zeros() >= 10`
+mesodb-core/src/planner.rs:9904:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `head.trailing_zeros() >= 12`
+mesodb-core/src/planner.rs:9957:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `head.trailing_zeros() >= 12`
+mesodb-core/src/planner.rs:10015:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `head.trailing_zeros() >= 12`
+mesodb-core/src/planner.rs:10054:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `(u_r - lo).trailing_zeros() >= 6`
+mesodb-core/src/planner.rs:10089:20: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `head.trailing_zeros() >= 12`
+mesodb-core/src/planner.rs:10135:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `(u_r - self.f_min_r).trailing_zeros() >= 6`
+mesodb-core/src/planner.rs:10169:20: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `head.trailing_zeros() >= 12`
+mesodb-core/src/pull.rs:68:5: warning: unused `async` for async trait impl function with no `.await` statements
+mesodb-core/src/pull.rs:957:9: warning: adding items after statements is confusing, since items exist from the start of the scope
+mesodb-core/src/pull.rs:948:19: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(z - era * 146_097).cast_unsigned()`
+mesodb-core/src/pull.rs:950:17: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `yoe.cast_signed()`
+mesodb-core/src/schema.rs:246:13: warning: these match arms have identical bodies
+mesodb-core/src/storage.rs:395:25: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `min_i.cast_unsigned()`
+mesodb-core/src/storage.rs:396:25: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `max_i.cast_unsigned()`
+mesodb-core/src/storage.rs:816:43: warning: this argument is passed by value, but not consumed in the function body
+mesodb-core/src/storage.rs:972:5: warning: unused `async` for async trait impl function with no `.await` statements
+mesodb-core/src/temporal.rs:113:48: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `rows.cast_unsigned()`
+mesodb-core/src/temporal.rs:120:26: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `lo_i.cast_unsigned()`
+mesodb-core/src/temporal.rs:121:26: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `hi_i.cast_unsigned()`
+mesodb-core/src/temporal.rs:138:26: warning: casting `i32` to `u32` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `lo_i.cast_unsigned()`
+mesodb-core/src/temporal.rs:139:26: warning: casting `i32` to `u32` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `hi_i.cast_unsigned()`
+mesodb-core/src/temporal.rs:156:26: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `lo_i.cast_unsigned()`
+mesodb-core/src/temporal.rs:157:26: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `hi_i.cast_unsigned()`
+mesodb-core/src/temporal.rs:417:1: warning: all fields have the same prefix: `local`
+mesodb-core/src/temporal.rs:849:25: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `min_i.cast_unsigned()`
+mesodb-core/src/temporal.rs:850:25: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `max_i.cast_unsigned()`
+mesodb-core/src/temporal.rs:871:29: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `target_e.cast_signed()`
+mesodb-core/src/temporal.rs:883:29: warning: casting `i32` to `u32` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `min_i.cast_unsigned()`
+mesodb-core/src/temporal.rs:884:29: warning: casting `i32` to `u32` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `max_i.cast_unsigned()`
+mesodb-core/src/temporal.rs:897:33: warning: casting `u32` to `i32` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `target_a.cast_signed()`
+mesodb-core/src/temporal.rs:909:25: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `min_i.cast_unsigned()`
+mesodb-core/src/temporal.rs:910:28: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `max_i.cast_unsigned()`
+mesodb-core/src/temporal.rs:1529:21: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `min_i.cast_unsigned()`
+mesodb-core/src/temporal.rs:1530:21: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `max_i.cast_unsigned()`
+mesodb-core/src/temporal.rs:2080:13: warning: these match arms have identical bodies
+mesodb-core/src/temporal.rs:2082:13: warning: these match arms have identical bodies
+mesodb-core/src/temporal.rs:2089:13: warning: these match arms have identical bodies
+mesodb-core/src/temporal.rs:2258:1: warning: all fields have the same prefix: `local`
+mesodb-core/src/temporal.rs:2270:5: warning: more than 3 bools in function parameters
+mesodb-core/src/temporal.rs:2333:5: warning: more than 3 bools in function parameters
+mesodb-core/src/temporal.rs:2454:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `i.trailing_zeros() >= 10`
+mesodb-core/src/temporal.rs:2514:20: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `i.trailing_zeros() >= 10`
+mesodb-core/src/temporal.rs:2568:20: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `i.trailing_zeros() >= 10`
+mesodb-core/src/temporal.rs:2632:14: warning: this argument is passed by value, but not consumed in the function body
+mesodb-core/src/temporal.rs:2754:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `i.trailing_zeros() >= 10`
+mesodb-core/src/temporal.rs:2863:1: warning: more than 3 bools in function parameters
+mesodb-core/src/temporal.rs:3115:9: warning: these match arms have identical bodies
+mesodb-core/src/temporal.rs:3244:27: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/temporal.rs:3248:39: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/temporal.rs:3248:59: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/temporal.rs:3253:25: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/temporal.rs:3262:25: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/temporal.rs:3283:27: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/temporal.rs:3289:39: warning: casting `i64` to `f64` may cause a loss of precision (`i64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/temporal.rs:3289:59: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/temporal.rs:3294:25: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/temporal.rs:3303:25: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/temporal.rs:3356:13: warning: these match arms have identical bodies
+mesodb-core/src/temporal.rs:3355:62: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+mesodb-core/src/temporal.rs:3356:62: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+mesodb-core/src/temporal.rs:3357:62: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+mesodb-core/src/temporal.rs:3383:77: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+mesodb-core/src/temporal.rs:3407:5: warning: more than 3 bools in function parameters
+mesodb-core/src/temporal.rs:3492:13: warning: these match arms have identical bodies: the wildcard arm
+mesodb-core/src/temporal.rs:3517:13: warning: these match arms have identical bodies: the wildcard arm
+mesodb-core/src/temporal.rs:3542:13: warning: these match arms have identical bodies: the wildcard arm
+mesodb-core/src/temporal.rs:3567:13: warning: these match arms have identical bodies: the wildcard arm
+mesodb-core/src/temporal.rs:3671:24: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `i.trailing_zeros() >= 10`
+mesodb-core/src/temporal.rs:3696:16: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `i.trailing_zeros() >= 10`
+mesodb-core/src/temporal.rs:3795:32: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `i.trailing_zeros() >= 10`
+mesodb-core/src/temporal.rs:3813:36: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `i.trailing_zeros() >= 10`
+mesodb-core/src/temporal.rs:3835:36: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `i.trailing_zeros() >= 10`
+mesodb-core/src/temporal.rs:3857:36: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `i.trailing_zeros() >= 10`
+mesodb-core/src/temporal.rs:3880:36: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `i.trailing_zeros() >= 10`
+mesodb-core/src/temporal.rs:3901:36: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `i.trailing_zeros() >= 10`
+mesodb-core/src/temporal.rs:3978:20: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `idx.trailing_zeros() >= 10`
+mesodb-core/src/transactor.rs:550:9: warning: these match arms have identical bodies
+mesodb-core/src/transactor.rs:567:22: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `i.cast_unsigned()`
+mesodb-core/src/transactor.rs:624:26: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*i).cast_unsigned()`
+mesodb-core/src/transactor.rs:763:42: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*i).cast_unsigned()`
+mesodb-core/src/transactor.rs:863:67: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*pos).cast_unsigned()`
+mesodb-core/src/transactor.rs:884:63: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*pos).cast_unsigned()`
+mesodb-core/src/transactor.rs:1967:28: warning: casting `u128` to `i64` may truncate the value
+mesodb-core/src/transactor.rs:2258:37: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `i.cast_unsigned()`
+mesodb-core/src/types.rs:20:1: warning: you have declared `#[inline(always)]` on `canonicalize_f64`. This is usually a bad idea
+mesodb-core/src/types.rs:100:9: warning: these match arms have identical bodies
+mesodb-core/src/types.rs:102:9: warning: these match arms have identical bodies
+mesodb-core/src/types.rs:192:13: warning: these match arms have identical bodies
+mesodb-core/src/types.rs:196:13: warning: these match arms have identical bodies
+mesodb-core/src/types.rs:224:13: warning: these match arms have identical bodies
+mesodb-core/src/types.rs:228:13: warning: these match arms have identical bodies
+mesodb-core/src/wal.rs:111:15: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/wcoj.rs:36:12: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/wcoj.rs:46:32: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/wcoj.rs:48:30: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/wcoj.rs:48:15: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/wcoj.rs:100:42: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/wcoj.rs:102:36: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/wcoj.rs:102:21: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/wcoj.rs:111:17: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/wcoj.rs:115:28: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/wcoj.rs:132:30: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/wcoj.rs:148:30: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/wcoj.rs:167:56: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/wcoj.rs:483:29: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/wcoj.rs:486:24: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/wcoj.rs:501:36: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/wcoj.rs:510:48: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/wcoj.rs:541:42: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/wcoj.rs:553:34: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/wcoj.rs:1248:12: warning: bit mask could be simplified with a call to `trailing_zeros`: help: try: `iter_steps.trailing_zeros() >= 12`
+mesodb-core/src/planner.rs:252:5: warning: unused `async` for function with no await statements
+mesodb-core/src/pull.rs:68:5: warning: unused `async` for function with no await statements
+mesodb-core/src/storage.rs:972:5: warning: unused `async` for function with no await statements
+warning: `mesodb-core` (lib) generated 359 warnings
+    Checking mesodb-server v0.2.2 (/Users/mars/dev/mesodb/mesodb-server)
+    Checking mesodb-cli v0.2.2 (/Users/mars/dev/mesodb/mesodb-cli)
+mesodb-server/src/handlers.rs:964:14: warning: binding's name is too similar to existing binding
+mesodb-server/src/handlers.rs:977:14: warning: binding's name is too similar to existing binding
+mesodb-server/src/handlers.rs:977:25: warning: binding's name is too similar to existing binding
+mesodb-server/src/handlers.rs:977:34: warning: binding's name is too similar to existing binding
+mesodb-server/src/handlers.rs:991:14: warning: binding's name is too similar to existing binding
+mesodb-server/src/handlers.rs:1057:14: warning: binding's name is too similar to existing binding
+mesodb-server/src/handlers.rs:1057:25: warning: binding's name is too similar to existing binding
+mesodb-cli/src/edn.rs:148:26: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*i).cast_unsigned()`
+mesodb-cli/src/main.rs:64:13: warning: wildcard matches only a single variant and will also match any future added variants: help: try: `SessionState::Disconnected`
+mesodb-cli/src/main.rs:148:17: warning: this `continue` expression is redundant
+warning: `mesodb-cli` (bin "mesodb-cli") generated 3 warnings
+warning: `mesodb-cli` (bin "mesodb-cli" test) generated 3 warnings (3 duplicates)
+mesodb-core/src/bitmap_tests.rs:233:5: warning: variables can be used directly in the `format!` string
+mesodb-core/src/bitmap_tests.rs:345:43: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(i + 1).cast_unsigned()`
+mesodb-core/src/bitmap_tests.rs:394:29: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(i + 1).cast_unsigned()`
+mesodb-core/src/btree_tests.rs:512:41: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/btree_tests.rs:515:42: warning: variables can be used directly in the `format!` string
+mesodb-core/src/btree_tests.rs:525:41: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/btree_tests.rs:532:28: warning: variables can be used directly in the `format!` string
+mesodb-core/src/btree_tests.rs:541:28: warning: variables can be used directly in the `format!` string
+mesodb-core/src/btree_tests.rs:549:41: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/btree_tests.rs:552:42: warning: variables can be used directly in the `format!` string
+mesodb-core/src/btree_tests.rs:561:45: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `(round * 1_000 + e).cast_signed()`
+mesodb-core/src/btree_tests.rs:568:32: warning: variables can be used directly in the `format!` string
+mesodb-core/src/btree_tests.rs:583:5: warning: used `assert!` to check that a value is not empty
+mesodb-core/src/btree_tests.rs:591:28: warning: variables can be used directly in the `format!` string
+mesodb-core/src/btree_tests.rs:615:41: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/btree_tests.rs:637:41: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/btree_tests.rs:782:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/btree_tests.rs:798:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/btree_tests.rs:799:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/btree_tests.rs:810:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/btree_tests.rs:834:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/btree_tests.rs:844:21: warning: called `map(<f>).unwrap_or(<a>)` on a `Result` value
+mesodb-core/src/btree_tests.rs:894:58: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/btree_tests.rs:946:62: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/btree_tests.rs:964:26: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `expected_e.cast_signed()`
+mesodb-core/src/btree_tests.rs:1049:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/btree_tests.rs:1061:21: warning: called `map(<f>).unwrap_or(<a>)` on a `Result` value
+mesodb-core/src/btree_tests.rs:1129:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/btree_tests.rs:1141:58: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/btree_tests.rs:1148:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/btree_tests.rs:1162:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/btree_tests.rs:1167:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/btree_tests.rs:1172:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/btree_tests.rs:1207:58: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `i.cast_signed()`
+mesodb-core/src/btree_tests.rs:1214:27: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/btree_tests.rs:1250:62: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/btree_tests.rs:1264:27: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/btree_tests.rs:1270:26: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `expected_e.cast_signed()`
+mesodb-core/src/btree_tests.rs:1294:41: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `(leaf_idx * 20 + 10).cast_signed()`
+mesodb-core/src/btree_tests.rs:1298:41: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `(leaf_idx * 20 + 20).cast_signed()`
+mesodb-core/src/btree_tests.rs:1401:58: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/btree_tests.rs:1448:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/btree_tests.rs:1464:58: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/btree_tests.rs:1475:62: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `(e * 10).cast_signed()`
+mesodb-core/src/btree_tests.rs:1480:58: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/btree_tests.rs:1491:58: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/btree_tests.rs:1521:58: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/btree_tests.rs:1697:27: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `(next_rand() % 1_000_000).cast_signed()`
+mesodb-core/src/btree_tests.rs:1746:9: warning: `format!(..)` appended to existing `String`
+mesodb-core/src/btree_tests.rs:1854:58: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/btree_tests.rs:1898:9: warning: used `assert!` to check that a value is empty
+mesodb-core/src/btree_tests.rs:1925:22: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+mesodb-core/src/btree_tests.rs:1973:17: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(n + 1_000).cast_unsigned()`
+mesodb-core/src/btree_tests.rs:2053:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/btree_tests.rs:2069:41: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/btree_tests.rs:2091:41: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/btree_tests.rs:2170:31: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/db_tests.rs:147:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/db_tests.rs:152:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/db_tests.rs:192:15: warning: casting `u128` to `i64` may truncate the value
+mesodb-core/src/db_tests.rs:355:5: warning: variables can be used directly in the `format!` string
+mesodb-core/src/db_tests.rs:501:5: warning: variables can be used directly in the `format!` string
+mesodb-core/src/db_tests.rs:517:5: warning: variables can be used directly in the `format!` string
+mesodb-core/src/db_tests.rs:707:13: warning: variables can be used directly in the `format!` string
+mesodb-core/src/db_tests.rs:1055:9: warning: used `assert!` to check that a value is empty
+mesodb-core/src/db_tests.rs:1494:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/db_tests.rs:1495:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/db_tests.rs:1496:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/db_tests.rs:1533:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/db_tests.rs:1625:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/db_tests.rs:1704:5: warning: used `assert!` to check that a value is not empty
+mesodb-core/src/db_tests.rs:1856:9: warning: used `assert!` to check that a value is empty
+mesodb-core/src/db_tests.rs:1862:9: warning: used `assert!` to check that a value is empty
+mesodb-core/src/db_tests.rs:1868:9: warning: used `assert!` to check that a value is empty
+mesodb-core/src/db_tests.rs:1876:9: warning: used `assert!` to check that a value is empty
+mesodb-core/src/db_tests.rs:1884:9: warning: used `assert!` to check that a value is empty
+mesodb-core/src/db_tests.rs:1890:9: warning: used `assert!` to check that a value is empty
+mesodb-core/src/db_tests.rs:1948:21: warning: variables can be used directly in the `format!` string
+mesodb-core/src/db_tests.rs:1949:21: warning: variables can be used directly in the `format!` string
+mesodb-core/src/db_tests.rs:1972:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/db_tests.rs:1979:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/db_tests.rs:2028:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/db_tests.rs:2104:9: warning: variables can be used directly in the `format!` string
+mesodb-core/src/db_tests.rs:2127:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/edn_tests.rs:139:9: warning: variables can be used directly in the `format!` string
+mesodb-core/src/edn_tests.rs:179:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/edn_tests.rs:369:18: warning: variables can be used directly in the `format!` string
+mesodb-core/src/edn_tests.rs:441:18: warning: variables can be used directly in the `format!` string
+mesodb-core/src/formatter_tests.rs:23:5: warning: variables can be used directly in the `format!` string
+mesodb-core/src/index_tests.rs:160:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/index_tests.rs:183:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/index_tests.rs:220:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/index_tests.rs:221:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/overlay_tests.rs:48:13: warning: casting `u128` to `u64` may truncate the value
+mesodb-core/src/planner_tests.rs:111:10: warning: this argument is passed by value, but not consumed in the function body
+mesodb-core/src/planner_tests.rs:202:13: warning: variables can be used directly in the `format!` string
+mesodb-core/src/planner_tests.rs:301:22: warning: variables can be used directly in the `format!` string
+mesodb-core/src/planner_tests.rs:588:22: warning: variables can be used directly in the `format!` string
+mesodb-core/src/planner_tests.rs:638:22: warning: variables can be used directly in the `format!` string
+mesodb-core/src/planner_tests.rs:2006:18: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/planner_tests.rs:2007:18: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/planner_tests.rs:2019:26: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/planner_tests.rs:2029:26: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/planner_tests.rs:2507:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/planner_tests.rs:2688:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/planner_tests.rs:2783:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/planner_tests.rs:2791:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/planner_tests.rs:3100:5: warning: used `assert!` to check that a value is not empty
+mesodb-core/src/planner_tests.rs:3145:5: warning: used `assert!` to check that a value is not empty
+mesodb-core/src/planner_tests.rs:3314:64: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/planner_tests.rs:3316:64: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `id.cast_signed()`
+mesodb-core/src/planner_tests.rs:3322:65: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/planner_tests.rs:3326:30: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `id.cast_signed()`
+mesodb-core/src/planner_tests.rs:3330:54: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `(id * 10).cast_signed()`
+mesodb-core/src/planner_tests.rs:3334:33: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/planner_tests.rs:3387:29: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `id.cast_signed()`
+mesodb-core/src/planner_tests.rs:3395:29: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `(id * 2).cast_signed()`
+mesodb-core/src/planner_tests.rs:3468:26: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `(*e).cast_signed()`
+mesodb-core/src/planner_tests.rs:3468:47: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `(*e).cast_signed()`
+mesodb-core/src/storage_tests.rs:327:18: warning: variables can be used directly in the `format!` string
+mesodb-core/src/storage_tests.rs:369:18: warning: variables can be used directly in the `format!` string
+mesodb-core/src/storage_tests.rs:393:18: warning: variables can be used directly in the `format!` string
+mesodb-core/src/storage_tests.rs:465:18: warning: variables can be used directly in the `format!` string
+mesodb-core/src/storage_tests.rs:484:18: warning: variables can be used directly in the `format!` string
+mesodb-core/src/storage_tests.rs:494:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/temporal_tests.rs:43:39: warning: redundant closure: help: replace the closure with the method itself: `arrow::array::RecordBatch::num_rows`
+mesodb-core/src/temporal_tests.rs:60:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/temporal_tests.rs:65:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/temporal_tests.rs:372:36: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-core/src/temporal_tests.rs:377:30: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-core/src/temporal_tests.rs:402:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/temporal_tests.rs:404:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/temporal_tests.rs:413:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/transactor_tests.rs:514:5: warning: variables can be used directly in the `format!` string
+mesodb-server/src/dto.rs:268:17: warning: casting `usize` to `u8` may truncate the value
+mesodb-server/src/dto.rs:1460:42: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*i).cast_unsigned()`
+mesodb-core/src/wal_tests.rs:258:9: warning: wildcard matches only a single variant and will also match any future added variants: help: try: `WalEntry::DataBatch(_)`
+mesodb-core/src/wal_tests.rs:263:9: warning: wildcard matches only a single variant and will also match any future added variants: help: try: `WalEntry::SchemaMutation(_)`
+mesodb-server/src/flight.rs:450:54: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+mesodb-core/src/wal_tests.rs:277:26: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `i.cast_signed()`
+mesodb-core/src/wal_tests.rs:279:20: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `i.cast_signed()`
+mesodb-core/src/wal_tests.rs:280:20: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `i.cast_signed()`
+mesodb-core/src/wal_tests.rs:414:9: warning: wildcard matches only a single variant and will also match any future added variants: help: try: `other @ WalEntry::SchemaMutation(_)`
+mesodb-core/src/wal_tests.rs:414:18: warning: variables can be used directly in the `format!` string
+mesodb-core/src/wcoj_tests.rs:26:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/wcoj_tests.rs:35:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/wcoj_tests.rs:40:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/wcoj_tests.rs:41:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/wcoj_tests.rs:49:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/wcoj_tests.rs:100:9: warning: used `assert!` to check that a value is not empty
+mesodb-core/src/wcoj_tests.rs:112:9: warning: used `assert!` to check that a value is not empty
+mesodb-core/src/wcoj_tests.rs:129:45: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/wcoj_tests.rs:130:44: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/wcoj_tests.rs:140:44: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/wcoj_tests.rs:253:5: warning: used `assert!` to check that a value is not empty
+mesodb-core/src/wcoj_tests.rs:254:5: warning: used `assert!` to check that a value is not empty
+mesodb-core/src/wcoj_tests.rs:255:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/wcoj_tests.rs:256:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/wcoj_tests.rs:263:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/wcoj_tests.rs:264:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/wcoj_tests.rs:281:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/wcoj_tests.rs:282:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/wcoj_tests.rs:392:34: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-core/src/wcoj_tests.rs:404:26: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+mesodb-server/src/flight.rs:466:27: warning: calling `Bytes::default()` is more clear than this expression: help: try: `Bytes::default()`
+mesodb-server/src/flight.rs:476:27: warning: calling `Bytes::default()` is more clear than this expression: help: try: `Bytes::default()`
+mesodb-server/src/handlers.rs:794:5: warning: this could be rewritten as `let...else`
+mesodb-server/src/negotiate.rs:259:36: warning: strict comparison of `f32` or `f64`: help: consider comparing them within some margin of error: `(q - best_q).abs() < error_margin`
+mesodb-core/src/wire_tests.rs:156:9: warning: variables can be used directly in the `format!` string
+mesodb-core/src/wire_tests.rs:180:5: warning: used `assert!` to check that a value is empty
+mesodb-core/src/wire_tests.rs:235:16: warning: casting `i32` to `u64` may lose the sign of the value
+mesodb-core/src/wire_tests.rs:237:29: warning: casts from `i32` to `i64` can be expressed infallibly using `From`
+mesodb-core/src/wire_tests.rs:246:34: warning: casting `i32` to `usize` may lose the sign of the value
+mesodb-core/src/wire_tests.rs:249:31: warning: casting `i32` to `usize` may lose the sign of the value
+mesodb-core/src/wire_tests.rs:271:32: warning: variables can be used directly in the `format!` string
+mesodb-core/src/transactor_tests.rs:5:1: warning: unused `async` for function with no await statements
+mesodb-core/src/transactor_tests.rs:643:1: warning: unused `async` for function with no await statements
+warning: `mesodb-server` (lib) generated 7 warnings
+    Checking mesodb-bench v0.2.2 (/Users/mars/dev/mesodb/mesodb-bench)
+warning: `mesodb-core` (lib test) generated 593 warnings (359 duplicates) (run `cargo clippy --fix --lib -p mesodb-core --tests -- ` to apply 153 suggestions)
+mesodb-server/src/flight.rs:716:21: warning: calling `Option::default()` is more clear than this expression: help: try: `Option::default()`
+mesodb-server/src/flight.rs:803:21: warning: calling `Option::default()` is more clear than this expression: help: try: `Option::default()`
+mesodb-server/src/flight.rs:849:21: warning: calling `Option::default()` is more clear than this expression: help: try: `Option::default()`
+mesodb-server/src/flight.rs:891:21: warning: calling `Option::default()` is more clear than this expression: help: try: `Option::default()`
+mesodb-server/src/flight.rs:930:37: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `(i * 10).cast_signed()`
+mesodb-server/src/flight.rs:1177:37: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `i.cast_signed()`
+mesodb-server/src/handlers.rs:827:5: warning: unused `async` for function with no await statements
+warning: `mesodb-server` (lib test) generated 21 warnings (7 duplicates)
+mesodb-server/tests/flight_v1_integration.rs:251:9: warning: binding's name is too similar to existing binding
+mesodb-server/tests/flight_v1_integration.rs:388:33: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `eid.cast_signed()`
+mesodb-server/tests/http_v1_integration.rs:115:9: warning: `format!(..)` appended to existing `String`
+mesodb-server/tests/http_v1_integration.rs:118:9: warning: `format!(..)` appended to existing `String`
+warning: `mesodb-server` (test "flight_v1_integration") generated 2 warnings
+warning: `mesodb-server` (test "http_v1_integration") generated 2 warnings
+mesodb-bench/benches/compiler.rs:13:9: warning: `format!(..)` appended to existing `String`
+mesodb-bench/benches/compiler.rs:16:21: warning: casting `usize` to `f64` may cause a loss of precision (`usize` can be up to 64 bits wide depending on the target architecture, but `f64`'s mantissa is only 52 bits wide)
+warning: `mesodb-bench` (bench "compiler") generated 2 warnings
+mesodb-bench/benches/query.rs:30:22: warning: casting `i32` to `u64` may lose the sign of the value
+mesodb-bench/benches/query.rs:31:23: warning: casting `i32` to `u64` may lose the sign of the value
+warning: `mesodb-bench` (bench "query") generated 2 warnings
+mesodb-bench/benches/flight.rs:84:28: warning: casting `i32` to `u64` may lose the sign of the value
+mesodb-bench/benches/flight.rs:117:24: warning: casting `i32` to `u64` may lose the sign of the value
+mesodb-bench/benches/flight.rs:146:17: warning: calling `Option::default()` is more clear than this expression: help: try: `Option::default()`
+warning: `mesodb-bench` (bench "flight") generated 3 warnings
+mesodb-bench/benches/velocity_sentinel.rs:42:29: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+mesodb-bench/benches/fast_path.rs:45:34: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+warning: `mesodb-bench` (bench "velocity_sentinel") generated 1 warning
+warning: `mesodb-bench` (bench "fast_path") generated 1 warning
+mesodb-bench/tests/volatile_shadowing.rs:22:29: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `i.cast_signed()`
+mesodb-bench/benches/htap_competitive.rs:45:44: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+mesodb-bench/benches/htap_competitive.rs:184:48: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `(e % 100).cast_signed()`
+mesodb-bench/benches/htap_competitive.rs:203:38: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `(e % 100).cast_signed()`
+mesodb-bench/benches/htap_competitive.rs:292:38: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `(i % 60).cast_signed()`
+mesodb-bench/tests/differential_fuzzer.rs:1129:28: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*i).cast_unsigned()`
+mesodb-bench/tests/differential_fuzzer.rs:1136:68: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(*i).cast_unsigned()`
+mesodb-bench/tests/differential_fuzzer.rs:1137:59: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `(*u).cast_signed()`
+warning: `mesodb-bench` (test "volatile_shadowing") generated 1 warning
+mesodb-bench/tests/differential_fuzzer.rs:1185:13: warning: these match arms have identical bodies: the wildcard arm
+warning: `mesodb-bench` (bench "htap_competitive") generated 4 warnings
+mesodb-bench/tests/differential_fuzzer.rs:2255:23: warning: this argument is passed by value, but not consumed in the function body: help: consider changing the type to: `&[SimpleWrite]`
+mesodb-bench/tests/differential_fuzzer.rs:2257:24: warning: this argument is passed by value, but not consumed in the function body: help: consider changing the type to: `&[SimpleWrite]`
+mesodb-bench/tests/differential_fuzzer.rs:2258:17: warning: this argument is passed by value, but not consumed in the function body
+warning: `mesodb-bench` (test "differential_fuzzer") generated 7 warnings
+mesodb-bench/benches/ingestion.rs:32:17: warning: casting `i64` to `u64` may lose the sign of the value: help: if this is intentional, use `cast_unsigned()` instead: `(start_id + i as i64).cast_unsigned()`
+mesodb-bench/benches/ingestion.rs:32:29: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+mesodb-bench/benches/ingestion.rs:36:29: warning: casting `u64` to `i64` may wrap around the value: help: if this is intentional, use `cast_signed()` instead: `e.cast_signed()`
+mesodb-bench/benches/ingestion.rs:44:39: warning: casting `usize` to `f64` may cause a loss of precision (`usize` can be up to 64 bits wide depending on the target architecture, but `f64`'s mantissa is only 52 bits wide)
+mesodb-bench/benches/ingestion.rs:115:24: warning: casting `i32` to `u64` may lose the sign of the value
+warning: `mesodb-bench` (bench "ingestion") generated 5 warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.88s

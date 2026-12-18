@@ -45,10 +45,10 @@ fn test_parse_toml_config() {
 
 #[test]
 fn test_partial_toml_config_uses_defaults() {
-    let toml_str = r#"
+    let toml_str = r"
         [compactor]
         worker_threads = 8
-        "#;
+        ";
 
     let config = Config::from_toml(toml_str).unwrap();
 

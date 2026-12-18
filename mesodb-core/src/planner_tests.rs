@@ -171,13 +171,13 @@ fn test_1_cyclic_recursive_rule_termination() {
         );
     });
 
-    let rules_str = r#"
+    let rules_str = r"
         [[(reachable ?a ?b)
           [?a :edge/to ?b]]
          [(reachable ?a ?b)
           [?a :edge/to ?mid]
           (reachable ?mid ?b)]]
-        "#;
+        ";
     let ruleset = parser::parse_ruleset(rules_str).unwrap();
     let query = parser::parse_query("[:find ?a ?b :where (reachable ?a ?b)]").unwrap();
 
@@ -199,7 +199,7 @@ fn test_1_cyclic_recursive_rule_termination() {
     let mut pairs = BTreeSet::new();
     for row in rows {
         let (Some(Value::Ref(a)), Some(Value::Ref(b))) = (row.get("a"), row.get("b")) else {
-            panic!("Expected Ref pairs, got {:?}", row);
+            panic!("Expected Ref pairs, got {row:?}");
         };
         assert!(pairs.insert((*a, *b)));
     }
@@ -298,7 +298,7 @@ fn test_2_index_driven_join_and_vaet_reverse_ref() {
         .into_iter()
         .map(|r| match r.get("o") {
             Some(Value::Ref(id)) => *id,
-            other => panic!("Expected Ref, got {:?}", other),
+            other => panic!("Expected Ref, got {other:?}"),
         })
         .collect();
     assert_eq!(got, BTreeSet::from([1001, 1002]));
@@ -585,7 +585,7 @@ fn test_4_aggregations_or_join_not_join_and_in_bindings() {
         .into_iter()
         .map(|mut r| match r.remove("name") {
             Some(Value::String(s)) => s,
-            other => panic!("Expected String, got {:?}", other),
+            other => panic!("Expected String, got {other:?}"),
         })
         .collect();
     assert_eq!(
@@ -635,7 +635,7 @@ fn test_4_aggregations_or_join_not_join_and_in_bindings() {
         .into_iter()
         .map(|mut r| match r.remove("name") {
             Some(Value::String(s)) => s,
-            other => panic!("Unexpected {:?}", other),
+            other => panic!("Unexpected {other:?}"),
         })
         .collect();
     assert_eq!(
@@ -2727,18 +2727,18 @@ fn test_phase6c_dag_vs_cycle_1plus_hop_reflexivity_and_variants() {
             .collect()
     };
 
-    let reach_rules = r#"
+    let reach_rules = r"
         [[(reachable ?x ?y) [?x :edge/to ?y]]
          [(reachable ?x ?z) [?x :edge/to ?y] (reachable ?y ?z)]]
-    "#;
-    let left_rec_rules = r#"
+    ";
+    let left_rec_rules = r"
         [[(reach_l ?x ?y) [?x :edge/to ?y]]
          [(reach_l ?x ?z) (reach_l ?x ?y) [?y :edge/to ?z]]]
-    "#;
-    let anc_rules = r#"
+    ";
+    let anc_rules = r"
         [[(anc ?x ?y) [?y :parent ?x]]
          [(anc ?x ?z) [?y :parent ?x] (anc ?y ?z)]]
-    "#;
+    ";
 
     // --- 1. DAG `1 -> 2 -> 3` (and reverse `:parent` `2 -> 1`, `3 -> 2`) ---
     let dag_fx = build_fixture(|schema, eavt, aevt, avet, vaet, bmp| {
@@ -2974,10 +2974,10 @@ fn test_phase6c_dag_vs_cycle_1plus_hop_reflexivity_and_variants() {
             insert_datom(schema, eavt, aevt, avet, vaet, bmp, u, a_to, Value::Ref(v));
         }
     });
-    let guard_rules = r#"
+    let guard_rules = r"
         [[(reach_100 ?x ?y) [?x :edge/to ?y] [(<= ?y 100)]]
          [(reach_100 ?x ?z) [?x :edge/to ?y] [(<= ?y 100)] (reach_100 ?y ?z)]]
-    "#;
+    ";
     let (_, b_guard) = run_rules(
         &guard_fx.view,
         guard_rules,

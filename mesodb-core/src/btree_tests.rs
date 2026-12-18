@@ -512,7 +512,7 @@ fn test_7_zero_leak_cow_reclamation_and_snapshot_isolation() {
         idx.put_one(e, 1, &Value::Int64(e as i64)).unwrap();
     }
     for e in 1001..=1015 {
-        idx.put_one(e, 2, &Value::String(format!("init_{}_{}", e, base_large)))
+        idx.put_one(e, 2, &Value::String(format!("init_{e}_{base_large}")))
             .unwrap();
     }
     idx.flush().unwrap();
@@ -529,7 +529,7 @@ fn test_7_zero_leak_cow_reclamation_and_snapshot_isolation() {
         idx.put_one(
             e,
             2,
-            &Value::String(format!("pinned_round_{}_{}", e, base_large)),
+            &Value::String(format!("pinned_round_{e}_{base_large}")),
         )
         .unwrap();
     }
@@ -538,7 +538,7 @@ fn test_7_zero_leak_cow_reclamation_and_snapshot_isolation() {
     assert_eq!(pinned_snap.get_one(40, 1).unwrap(), Some(Value::Int64(40)));
     assert_eq!(
         pinned_snap.get_one(1005, 2).unwrap(),
-        Some(Value::String(format!("init_1005_{}", base_large)))
+        Some(Value::String(format!("init_1005_{base_large}")))
     );
 
     // Drop the pinned snapshot so retired generations become eligible for reclamation
@@ -549,7 +549,7 @@ fn test_7_zero_leak_cow_reclamation_and_snapshot_isolation() {
         idx.put_one(e, 1, &Value::Int64(e as i64)).unwrap();
     }
     for e in 1001..=1015 {
-        idx.put_one(e, 2, &Value::String(format!("r0_{}_{}", e, base_large)))
+        idx.put_one(e, 2, &Value::String(format!("r0_{e}_{base_large}")))
             .unwrap();
     }
     idx.flush().unwrap();
@@ -565,7 +565,7 @@ fn test_7_zero_leak_cow_reclamation_and_snapshot_isolation() {
             idx.put_one(
                 e,
                 2,
-                &Value::String(format!("r{:02}_{}_{}", round, e, base_large)),
+                &Value::String(format!("r{round:02}_{e}_{base_large}")),
             )
             .unwrap();
         }
@@ -588,7 +588,7 @@ fn test_7_zero_leak_cow_reclamation_and_snapshot_isolation() {
     );
     assert_eq!(
         final_snap.get_one(1010, 2).unwrap(),
-        Some(Value::String(format!("r25_1010_{}", base_large)))
+        Some(Value::String(format!("r25_1010_{base_large}")))
     );
 
     // Confirm no reserved metapages (0 or 1) ever entered free_pages
@@ -843,8 +843,7 @@ impl TempTestDir {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_nanos());
         let dir = std::env::temp_dir().join(format!(
             "mesodb_cow_scan_{}_{}_{}_{}",
             prefix,
@@ -1060,8 +1059,7 @@ impl CowAdvTestDir {
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_nanos());
         let dir = std::env::temp_dir().join(format!(
             "mesodb_cow_adv_{}_{}_{}_{}",
             prefix,

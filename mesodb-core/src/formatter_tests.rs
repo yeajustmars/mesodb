@@ -20,7 +20,7 @@ fn test_formatter_timestamp_json_and_edn() {
     .unwrap();
 
     let json = to_json_string(std::slice::from_ref(&batch), &[]);
-    assert_eq!(json, format!("[{{\"ts\":{}}}]", ts_us));
+    assert_eq!(json, format!("[{{\"ts\":{ts_us}}}]"));
     let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed[0]["ts"].as_i64(), Some(ts_us));
 

@@ -354,7 +354,7 @@ fn test_pull_db_id_reverse_vaet_options_and_time_travel() {
 
     // 3. Reverse ref on a non-Ref attribute errors cleanly
     let bad_rev =
-        parse_first_pull_pattern(r#"[:find (pull ?e [:emp/_name]) :where [?e :emp/name ?n]]"#);
+        parse_first_pull_pattern(r"[:find (pull ?e [:emp/_name]) :where [?e :emp/name ?n]]");
     assert!(matches!(
         json_engine.execute_pull_sync(&[1], &bad_rev),
         Err(MesoError::InvalidQuery(_))
@@ -395,7 +395,7 @@ fn test_pull_db_id_reverse_vaet_options_and_time_travel() {
     tt_view.ram_batches = Arc::new(vec![(2, tt_mt.finish().unwrap())]);
 
     let rev_pat = parse_first_pull_pattern(
-        r#"[:find (pull ?e [:db/id {:emp/_manager [:emp/name]}]) :where [?e :emp/name ?n]]"#,
+        r"[:find (pull ?e [:db/id {:emp/_manager [:emp/name]}]) :where [?e :emp/name ?n]]",
     );
 
     let tt_t150 = PullEngine::new(&tt_view, &schema, &OutputFormat::Json, Some(150), None);
@@ -547,7 +547,7 @@ fn test_pull_component_auto_expansion_and_recursion() {
 
     // Test A: `[*]` auto-expands `:order/items` & `:item/meta`, terminates component cycle with `{"db/id": 11}`,
     // and leaves non-component `:order/owner` as bare integer `99`.
-    let star_pat = parse_first_pull_pattern(r#"[:find (pull ?e [*]) :where [?e :node/name ?n]]"#);
+    let star_pat = parse_first_pull_pattern(r"[:find (pull ?e [*]) :where [?e :node/name ?n]]");
     let comp_json: serde_json::Value =
         serde_json::from_str(engine.execute_pull_sync(&[10], &star_pat).unwrap().value(0)).unwrap();
     assert_eq!(comp_json["db/id"], serde_json::json!(10));
@@ -573,7 +573,7 @@ fn test_pull_component_auto_expansion_and_recursion() {
 
     // Test B: Bounded(2) stops at depth 0 emitting `{"db/id": 4}`
     let bounded_2 = parse_first_pull_pattern(
-        r#"[:find (pull ?e [:node/name {:node/parent 2}]) :where [?e :node/name ?n]]"#,
+        r"[:find (pull ?e [:node/name {:node/parent 2}]) :where [?e :node/name ?n]]",
     );
     let b2: serde_json::Value =
         serde_json::from_str(engine.execute_pull_sync(&[1], &bounded_2).unwrap().value(0)).unwrap();
@@ -593,7 +593,7 @@ fn test_pull_component_auto_expansion_and_recursion() {
 
     // Test C: Bounded(0) immediately stops with `{"db/id": 2}`
     let bounded_0 = parse_first_pull_pattern(
-        r#"[:find (pull ?e [:node/name {:node/parent 0}]) :where [?e :node/name ?n]]"#,
+        r"[:find (pull ?e [:node/name {:node/parent 0}]) :where [?e :node/name ?n]]",
     );
     let b0: serde_json::Value =
         serde_json::from_str(engine.execute_pull_sync(&[1], &bounded_0).unwrap().value(0)).unwrap();
@@ -604,7 +604,7 @@ fn test_pull_component_auto_expansion_and_recursion() {
 
     // Test D: Unbounded `...` terminates cycles cleanly with `{"db/id": 20}`
     let unbounded = parse_first_pull_pattern(
-        r#"[:find (pull ?e [:db/id :node/name {:node/parent ...}]) :where [?e :node/name ?n]]"#,
+        r"[:find (pull ?e [:db/id :node/name {:node/parent ...}]) :where [?e :node/name ?n]]",
     );
     let cyc: serde_json::Value = serde_json::from_str(
         engine
@@ -628,7 +628,7 @@ fn test_pull_component_auto_expansion_and_recursion() {
 
     // Test E: Unbounded `...` expands diamond DAGs completely on both branches
     let dag_pat = parse_first_pull_pattern(
-        r#"[:find (pull ?e [:node/name {:node/links ...}]) :where [?e :node/name ?n]]"#,
+        r"[:find (pull ?e [:node/name {:node/links ...}]) :where [?e :node/name ?n]]",
     );
     let dag: serde_json::Value =
         serde_json::from_str(engine.execute_pull_sync(&[30], &dag_pat).unwrap().value(0)).unwrap();
@@ -699,7 +699,7 @@ fn test_pull_db_id_json_and_edn_parity() {
     let edn_engine = PullEngine::new(&view, &schema, &OutputFormat::Edn, None, None);
 
     // 1. Wildcard `[*]` emits `"db/id"` (JSON) and `:db/id` (EDN)
-    let star = parse_first_pull_pattern(r#"[:find (pull ?e [*]) :where [?e :node/name ?n]]"#);
+    let star = parse_first_pull_pattern(r"[:find (pull ?e [*]) :where [?e :node/name ?n]]");
     let star_json: serde_json::Value =
         serde_json::from_str(json_engine.execute_pull_sync(&[1], &star).unwrap().value(0)).unwrap();
     assert_eq!(
@@ -713,7 +713,7 @@ fn test_pull_db_id_json_and_edn_parity() {
 
     // 2. Non-existent entity with `[*]` and explicit `[:db/id]`
     let explicit_id =
-        parse_first_pull_pattern(r#"[:find (pull ?e [:db/id]) :where [?e :node/name ?n]]"#);
+        parse_first_pull_pattern(r"[:find (pull ?e [:db/id]) :where [?e :node/name ?n]]");
     for pat in [&star, &explicit_id] {
         let j: serde_json::Value =
             serde_json::from_str(json_engine.execute_pull_sync(&[999], pat).unwrap().value(0))
@@ -727,7 +727,7 @@ fn test_pull_db_id_json_and_edn_parity() {
 
     // 3. Aliased `:db/id` (keyword and string aliases) in JSON & EDN
     let aliased_kw = parse_first_pull_pattern(
-        r#"[:find (pull ?e [[:db/id :as :id] :node/name]) :where [?e :node/name ?n]]"#,
+        r"[:find (pull ?e [[:db/id :as :id] :node/name]) :where [?e :node/name ?n]]",
     );
     let kw_json: serde_json::Value = serde_json::from_str(
         json_engine
@@ -769,7 +769,7 @@ fn test_pull_db_id_json_and_edn_parity() {
 
     // 4. Recursion stubs (`Bounded(0)` and `Unbounded` cycle) in EDN mode
     let bounded_0 = parse_first_pull_pattern(
-        r#"[:find (pull ?e [:node/name {:node/parent 0}]) :where [?e :node/name ?n]]"#,
+        r"[:find (pull ?e [:node/name {:node/parent 0}]) :where [?e :node/name ?n]]",
     );
     assert_eq!(
         edn_engine
@@ -780,7 +780,7 @@ fn test_pull_db_id_json_and_edn_parity() {
     );
 
     let unbounded = parse_first_pull_pattern(
-        r#"[:find (pull ?e [:db/id :node/name {:node/parent ...}]) :where [?e :node/name ?n]]"#,
+        r"[:find (pull ?e [:db/id :node/name {:node/parent ...}]) :where [?e :node/name ?n]]",
     );
     assert_eq!(
         edn_engine

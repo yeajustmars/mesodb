@@ -357,8 +357,7 @@ async fn test_post_checkpoint_restart_amnesia_regression() {
             dup_err,
             Err(MesoError::UniqueConstraintViolation { owner: 1, .. })
         ),
-        "Expected UniqueConstraintViolation owned by Entity 1, got {:?}",
-        dup_err
+        "Expected UniqueConstraintViolation owned by Entity 1, got {dup_err:?}"
     );
 
     // (b) CAS update on Entity 1 with wrong old value FAILS, and with right old value SUCCEEDS
@@ -500,8 +499,7 @@ async fn test_compaction_no_zombie_resurrection_across_generations() {
         .unwrap();
     assert!(
         alice_now.is_empty(),
-        "Alice resurrected in Now query: {:?}",
-        alice_now
+        "Alice resurrected in Now query: {alice_now:?}"
     );
 
     let alice_parquet = db
@@ -516,8 +514,7 @@ async fn test_compaction_no_zombie_resurrection_across_generations() {
         .unwrap();
     assert!(
         alice_parquet.is_empty(),
-        "Alice resurrected from Generation 1 compacted Parquet: {:?}",
-        alice_parquet
+        "Alice resurrected from Generation 1 compacted Parquet: {alice_parquet:?}"
     );
 
     // Generation 3: Overwrite Bob -> Bob-v2 -> compact
@@ -680,13 +677,13 @@ async fn test_cyclic_recursive_rules_end_to_end() {
     .await
     .unwrap();
 
-    let rules = r#"
+    let rules = r"
         [[(path ?x ?y)
           [?x :node/edge ?y]]
          [(path ?x ?y)
           [?x :node/edge ?z]
           (path ?z ?y)]]
-        "#;
+        ";
 
     let rows = db
         .query_native_with_options(
@@ -704,7 +701,7 @@ async fn test_cyclic_recursive_rules_end_to_end() {
     let mut pairs = BTreeSet::new();
     for row in rows {
         let (Some(Value::Ref(x)), Some(Value::Ref(y))) = (row.get("x"), row.get("y")) else {
-            panic!("Expected Ref pairs, got {:?}", row);
+            panic!("Expected Ref pairs, got {row:?}");
         };
         assert!(pairs.insert((*x, *y)));
     }
@@ -1516,7 +1513,7 @@ async fn test_phase5a_transact_edn_at_retract_range_and_zero_datom_allocator_syn
     db.transact_edn_at(r#"[[:db/add 1 :user/status "active"]]"#, 1_000)
         .await
         .unwrap();
-    db.transact_edn_at(r#"[[:db/retractRange 1 :user/status 1500 2500]]"#, 3_000)
+    db.transact_edn_at(r"[[:db/retractRange 1 :user/status 1500 2500]]", 3_000)
         .await
         .unwrap();
 
@@ -1572,10 +1569,10 @@ async fn test_phase5a_now_get_all_reverse_refs_merges_disk_and_ram() {
 
     // Seed two incoming refs on disk (10 -friend-> 50, 11 -address-> 50)
     db.transact_edn(
-        r#"[
+        r"[
             [:db/add 10 :user/friend 50]
             [:db/add 11 :user/address 50]
-        ]"#,
+        ]",
     )
     .await
     .unwrap();
@@ -1583,10 +1580,10 @@ async fn test_phase5a_now_get_all_reverse_refs_merges_disk_and_ram() {
 
     // In RAM: retract 10 -friend-> 50, add 12 -friend-> 50
     db.transact_edn(
-        r#"[
+        r"[
             [:db/retract 10 :user/friend 50]
             [:db/add 12 :user/friend 50]
-        ]"#,
+        ]",
     )
     .await
     .unwrap();
@@ -1618,7 +1615,7 @@ async fn test_phase5a_persisted_vaet_wired_after_reopen_for_retract_entity() {
 
     // Reopen cleanly (WAL checkpointed -> incoming ref exists on persisted VAET)
     let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::default()).unwrap();
-    db.transact_edn(r#"[[:db/retractEntity 1]]"#).await.unwrap();
+    db.transact_edn(r"[[:db/retractEntity 1]]").await.unwrap();
 
     let a_friend = db.world_view().schema.get_id(":user/friend").unwrap();
     assert_eq!(db.world_view().now_get_one(2, a_friend).unwrap(), None);
@@ -1945,8 +1942,8 @@ async fn test_phase5a_gdpr_evict_full_cross_tier_erasure_and_reopen() {
             if p.extension().and_then(|s| s.to_str()) == Some("parquet") {
                 let (rows, retracts) = crate::storage::read_parquet_with_sidecar(&p).unwrap();
                 for r in rows.into_iter().chain(retracts.unwrap_or_default()) {
-                    assert_ne!(r.e, 99, "Entity 99 survived in {:?}", p);
-                    assert_ne!(r.v, Value::Ref(99), "Ref(99) survived in {:?}", p);
+                    assert_ne!(r.e, 99, "Entity 99 survived in {p:?}");
+                    assert_ne!(r.v, Value::Ref(99), "Ref(99) survived in {p:?}");
                 }
             }
         }
@@ -2103,8 +2100,7 @@ async fn test_phase5a_scan_manifest_gcs_older_generations_and_open_cleans_tmp_fi
     for f in &stale_files {
         assert!(
             !f.exists(),
-            "Stale tmp file {:?} must be cleaned on open",
-            f
+            "Stale tmp file {f:?} must be cleaned on open"
         );
     }
     db.shutdown().await.unwrap();

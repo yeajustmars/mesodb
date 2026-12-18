@@ -324,7 +324,7 @@ fn test_evict_parquet_zonemap_prunes_out_of_range_and_handles_high_bit_u64() {
             assert_eq!(remaining_rows, 1);
             new_path
         }
-        other => panic!("Expected Replaced, got {:?}", other),
+        other => panic!("Expected Replaced, got {other:?}"),
     };
 
     let rows = read_all_rows(&new_path);
@@ -366,7 +366,7 @@ fn test_evict_parquet_zonemap_catches_v_ref_even_when_e_out_of_range() {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].e, 1);
         }
-        other => panic!("Expected Replaced, got {:?}", other),
+        other => panic!("Expected Replaced, got {other:?}"),
     }
 }
 
@@ -390,7 +390,7 @@ fn test_evict_parquet_multi_generation_replacement_and_emptied_skips_write() {
             assert!(new_path.to_string_lossy().ends_with("_g1.parquet"));
             new_path
         }
-        other => panic!("Expected Replaced, got {:?}", other),
+        other => panic!("Expected Replaced, got {other:?}"),
     };
     assert!(
         p0.exists(),
@@ -462,7 +462,7 @@ async fn test_evict_parquet_compacted_scrubs_and_drops_retraction_sidecar() {
     // Step 1: Evict entity 1 -> produces _g1 compacted + _g1 sidecar (containing only entity 3)
     let g1 = match evict_entity_from_parquet(&compacted, 1).unwrap() {
         ParquetEvictOutcome::Replaced { new_path, .. } => new_path,
-        other => panic!("Expected Replaced, got {:?}", other),
+        other => panic!("Expected Replaced, got {other:?}"),
     };
     let g1_sidecar = retraction_sidecar_path(&g1).unwrap();
     assert!(g1_sidecar.exists());
@@ -481,7 +481,7 @@ async fn test_evict_parquet_compacted_scrubs_and_drops_retraction_sidecar() {
             assert_eq!(remaining_rows, 1);
             new_path
         }
-        other => panic!("Expected Replaced, got {:?}", other),
+        other => panic!("Expected Replaced, got {other:?}"),
     };
     let g2_sidecar = retraction_sidecar_path(&g2).unwrap();
     assert!(

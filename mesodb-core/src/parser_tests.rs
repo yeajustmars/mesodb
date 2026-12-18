@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn test_parse_basic_id_0() {
-    let q = r#"[:find ?name :where [?e :user/name ?name]]"#;
+    let q = r"[:find ?name :where [?e :user/name ?name]]";
     let ast = parse_query(q).unwrap();
     assert_eq!(ast.find, vec![FindSpec::Variable("?name".into())]);
     assert_eq!(ast.where_clauses.len(), 1);
@@ -12,7 +12,7 @@ fn test_parse_basic_id_0() {
 
 #[test]
 fn test_parse_basic_id_1() {
-    let q = r#"[:find ?e :where [?e :meso/id 1001]]"#;
+    let q = r"[:find ?e :where [?e :meso/id 1001]]";
     let ast = parse_query(q).unwrap();
     assert_eq!(ast.find.len(), 1);
     if let WhereClause::DataPattern { a, v, .. } = &ast.where_clauses[0] {
@@ -25,7 +25,7 @@ fn test_parse_basic_id_1() {
 
 #[test]
 fn test_parse_basic_id_2_with_in() {
-    let q = r#"[:find ?e :in $ ?id :where [?e :meso/id ?id]]"#;
+    let q = r"[:find ?e :in $ ?id :where [?e :meso/id ?id]]";
     let ast = parse_query(q).unwrap();
     let in_vars = ast.in_vars.as_ref().unwrap();
     assert_eq!(in_vars[0], InSpec::DataSource("$".into()));
@@ -43,7 +43,7 @@ fn test_parse_predicate_string() {
 
 #[test]
 fn test_parse_pull_simple() {
-    let q = r#"[:find (pull ?e [:user/name :user/email]) :where [?e :meso/id 1]]"#;
+    let q = r"[:find (pull ?e [:user/name :user/email]) :where [?e :meso/id 1]]";
     let ast = parse_query(q).unwrap();
     if let FindSpec::Pull(var, pat) = &ast.find[0] {
         assert_eq!(var, "?e");
@@ -97,7 +97,7 @@ fn test_parse_datomic_pull_syntax() {
 
 #[test]
 fn test_parse_ruleset() {
-    let rules = r#"
+    let rules = r"
         [
             [(ancestor ?child ?parent)
              [?child :person/parent ?parent]]
@@ -106,7 +106,7 @@ fn test_parse_ruleset() {
              [?child :person/parent ?parent]
              (ancestor ?parent ?ancestor)]
         ]
-        "#;
+        ";
     let ruleset = parse_ruleset(rules).unwrap();
     assert_eq!(ruleset.rules.len(), 2);
     assert_eq!(ruleset.rules[0].head.name, "ancestor");
@@ -170,7 +170,7 @@ fn test_parse_find_shapes_and_parametric_aggregates() {
 
 #[test]
 fn test_parse_clauses_keys_with_modifiers() {
-    let q = r#"
+    let q = r"
         [:find ?name ?age
          :keys name age
          :with ?e
@@ -182,7 +182,7 @@ fn test_parse_clauses_keys_with_modifiers() {
          :limit 10
          :offset 5
          :timeout 2500]
-    "#;
+    ";
     let ast = parse_query(q).unwrap();
     assert_eq!(
         ast.return_keys,
@@ -296,13 +296,13 @@ fn test_parse_literals_lookup_refs_and_logic() {
 
 #[test]
 fn test_parse_nested_subquery_and_multi_db_numbered() {
-    let q = r#"
+    let q = r"
         [:find ?dept ?max_s
          :in $1 $2
          :where
          [$1 ?e :emp/dept ?dept]
          [(q [:find (max ?s) :in $ ?d :where [?p :emp/dept ?d] [?p :emp/salary ?s]] $2 ?dept) [[?max_s]]]]
-    "#;
+    ";
     let ast = parse_query(q).unwrap();
     assert_eq!(
         ast.in_vars,
@@ -468,13 +468,13 @@ fn test_parse_pull_reverse_options_and_recursion() {
     );
 
     // Error cases
-    assert!(parse_query(r#"[:find (pull ?e [:u/_]) :where [?e :a 1]]"#).is_err());
-    assert!(parse_query(r#"[:find (pull ?e [[:u/tag :limit -1]]) :where [?e :a 1]]"#).is_err());
-    assert!(parse_query(r#"[:find (pull ?e [{:u/parent -2}]) :where [?e :a 1]]"#).is_err());
+    assert!(parse_query(r"[:find (pull ?e [:u/_]) :where [?e :a 1]]").is_err());
+    assert!(parse_query(r"[:find (pull ?e [[:u/tag :limit -1]]) :where [?e :a 1]]").is_err());
+    assert!(parse_query(r"[:find (pull ?e [{:u/parent -2}]) :where [?e :a 1]]").is_err());
     assert!(
-        parse_query(r#"[:find (pull ?e [[:u/name :as :a :as :b]]) :where [?e :a 1]]"#).is_err()
+        parse_query(r"[:find (pull ?e [[:u/name :as :a :as :b]]) :where [?e :a 1]]").is_err()
     );
     assert!(
-        parse_query(r#"[:find (pull ?e [:u/name :as :n :u/email]) :where [?e :a 1]]"#).is_err()
+        parse_query(r"[:find (pull ?e [:u/name :as :n :u/email]) :where [?e :a 1]]").is_err()
     );
 }

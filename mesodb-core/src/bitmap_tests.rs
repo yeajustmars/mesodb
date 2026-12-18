@@ -232,9 +232,7 @@ fn test_bitmap_store_compact_shrinks_file_and_preserves_membership() {
 
     assert!(
         size_after < size_before,
-        "Compaction must shrink file size (before={}, after={})",
-        size_before,
-        size_after
+        "Compaction must shrink file size (before={size_before}, after={size_after})"
     );
 
     let snap = store.snapshot();

@@ -411,7 +411,7 @@ async fn test_wal_evict_entity_scrubs_subject_and_incoming_refs_preserving_schem
             assert_eq!(datoms[0].e, 1);
             assert_eq!(datoms[0].v, Value::String("keep_me".into()));
         }
-        other => panic!("Expected filtered DataBatch, got {:?}", other),
+        other => panic!("Expected filtered DataBatch, got {other:?}"),
     }
 }
 

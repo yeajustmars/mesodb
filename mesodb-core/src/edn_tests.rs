@@ -138,18 +138,17 @@ fn test_lexer_unterminated_escapes() {
     if let Err(e) = result {
         assert!(
             e.to_string().contains("Unterminated string literal"),
-            "Expected unterminated string error, got: {}",
-            e
+            "Expected unterminated string error, got: {e}"
         );
     }
 }
 
 #[test]
 fn test_parse_transaction_with_booleans() {
-    let input = r#"[
+    let input = r"[
             [:db/add 200 :user/active true]
             [:db/add 201 :user/active false]
-        ]"#;
+        ]";
 
     let facts = parse_transaction(input).expect("Failed to parse boolean transaction");
     assert_eq!(facts.len(), 2);
@@ -183,7 +182,7 @@ fn test_parse_empty_transaction() {
 fn test_edn_commas_as_whitespace() {
     // In EDN, commas are treated entirely as whitespace.
     // We must ensure the lexer strips them safely without breaking token alignment.
-    let input = r#"[ , [ , :db/add , 100 , :system/config , true , ] , ]"#;
+    let input = r"[ , [ , :db/add , 100 , :system/config , true , ] , ]";
 
     let facts = parse_transaction(input).expect("Failed to parse transaction with commas");
     assert_eq!(facts.len(), 1);
@@ -232,7 +231,7 @@ fn test_invalid_operation_keyword() {
 fn test_fact_argument_count_boundaries() {
     // Facts require exactly 4 or 5 arguments: [op e a v] or [op e a v valid_time]
     // Testing too few arguments (3).
-    let input_short = r#"[ [:db/add 100 :user/name] ]"#;
+    let input_short = r"[ [:db/add 100 :user/name] ]";
     let err_short = parse_transaction(input_short).unwrap_err();
     assert!(
         err_short
@@ -264,8 +263,8 @@ fn test_parse_uuid_multibyte_utf8_no_panic_and_invalid_hex() {
 
 #[test]
 fn test_parse_transaction_ops_trailing_tokens_rejected_comments_allowed() {
-    assert!(parse_transaction_ops(r#"[[:db/add 1 :a 2]] :trailing"#).is_err());
-    assert!(parse_transaction_ops(r#"[] []"#).is_err());
+    assert!(parse_transaction_ops(r"[[:db/add 1 :a 2]] :trailing").is_err());
+    assert!(parse_transaction_ops(r"[] []").is_err());
 
     let with_trailing_comment = "[[:db/add 1 :a 2]] ; trailing comment\n  ";
     let ops = parse_transaction_ops(with_trailing_comment).unwrap();
@@ -329,11 +328,11 @@ fn test_parse_ops_entity_refs_tempids_and_lookup_refs() {
 
 #[test]
 fn test_parse_ops_malformed_lookup_refs_and_entity_refs() {
-    assert!(parse_transaction_ops(r#"[[:db/add [:only-attr] :a 1]]"#).is_err());
-    assert!(parse_transaction_ops(r#"[[:db/add [:a 1 2] :b 3]]"#).is_err());
+    assert!(parse_transaction_ops(r"[[:db/add [:only-attr] :a 1]]").is_err());
+    assert!(parse_transaction_ops(r"[[:db/add [:a 1 2] :b 3]]").is_err());
     assert!(parse_transaction_ops(r#"[[:db/add ["not-kw" 1] :b 3]]"#).is_err());
-    assert!(parse_transaction_ops(r#"[[:db/add true :b 3]]"#).is_err());
-    assert!(parse_transaction_ops(r#"[[:db/add 3.14 :b 3]]"#).is_err());
+    assert!(parse_transaction_ops(r"[[:db/add true :b 3]]").is_err());
+    assert!(parse_transaction_ops(r"[[:db/add 3.14 :b 3]]").is_err());
 }
 
 #[test]
@@ -366,7 +365,7 @@ fn test_parse_ops_add_nested_map_value_emits_child_before_parent_with_inst() {
             assert_eq!(v, &TxValue::Ref(EntityRef::TempId("__anon_0".into())));
             assert!(valid_time.is_some());
         }
-        other => panic!("Expected Add, got {:?}", other),
+        other => panic!("Expected Add, got {other:?}"),
     }
 
     // Extra 6th argument after #inst must fail
@@ -438,13 +437,13 @@ fn test_parse_ops_cas_nil_concrete_and_valid_time() {
             assert_eq!(new_v, &Value::String("next".into()));
             assert!(valid_time.is_some());
         }
-        other => panic!("Expected Cas, got {:?}", other),
+        other => panic!("Expected Cas, got {other:?}"),
     }
 }
 
 #[test]
 fn test_parse_ops_cas_malformed_inputs_rejected() {
-    assert!(parse_transaction_ops(r#"[[:db/cas 1 :a nil]]"#).is_err());
+    assert!(parse_transaction_ops(r"[[:db/cas 1 :a nil]]").is_err());
     assert!(parse_transaction_ops(r#"[[:db/cas 1 "not-kw" nil "x"]]"#).is_err());
     assert!(parse_transaction_ops(r#"[[:db/cas 1 :a "old" nil]]"#).is_err());
     assert!(parse_transaction_ops(r#"[[:db/cas 1 :a nil "x" 999]]"#).is_err());
@@ -497,11 +496,11 @@ fn test_parse_ops_retract_entity_and_retract_range_valid() {
 
 #[test]
 fn test_parse_ops_retract_entity_and_range_malformed_errors() {
-    assert!(parse_transaction_ops(r#"[[:db/retractEntity]]"#).is_err());
-    assert!(parse_transaction_ops(r#"[[:db/retractEntity 1 :extra]]"#).is_err());
-    assert!(parse_transaction_ops(r#"[[:db/retractRange 1 :price 100]]"#).is_err());
+    assert!(parse_transaction_ops(r"[[:db/retractEntity]]").is_err());
+    assert!(parse_transaction_ops(r"[[:db/retractEntity 1 :extra]]").is_err());
+    assert!(parse_transaction_ops(r"[[:db/retractRange 1 :price 100]]").is_err());
     assert!(parse_transaction_ops(r#"[[:db/retractRange 1 :price "bad" 200]]"#).is_err());
-    assert!(parse_transaction_ops(r#"[[:db/retractRange 1 :price 100 200 300]]"#).is_err());
+    assert!(parse_transaction_ops(r"[[:db/retractRange 1 :price 100 200 300]]").is_err());
 }
 
 #[test]
@@ -598,8 +597,8 @@ fn test_parse_ops_entity_map_set_of_nested_maps_and_unterminated_set() {
 #[test]
 fn test_legacy_parse_transaction_rejects_extended_ops() {
     assert!(parse_transaction(r#"[[:db/cas 1 :a nil "x"]]"#).is_err());
-    assert!(parse_transaction(r#"[[:db/retractEntity 1]]"#).is_err());
-    assert!(parse_transaction(r#"[[:db/retractRange 1 :a 10 20]]"#).is_err());
+    assert!(parse_transaction(r"[[:db/retractEntity 1]]").is_err());
+    assert!(parse_transaction(r"[[:db/retractRange 1 :a 10 20]]").is_err());
 }
 
 #[test]

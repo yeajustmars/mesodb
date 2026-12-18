@@ -513,10 +513,7 @@ async fn test_bitemporal_mixed_valid_times_batch() {
     let implicit_now = from_col.value(2);
     assert!(
         implicit_now > past_2 && implicit_now < future_2,
-        "Implicit fallback ({}) should reflect current system time and sit between {} and {}",
-        implicit_now,
-        past_2,
-        future_2
+        "Implicit fallback ({implicit_now}) should reflect current system time and sit between {past_2} and {future_2}"
     );
 }
 

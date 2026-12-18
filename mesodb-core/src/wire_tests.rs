@@ -155,8 +155,7 @@ fn test_wire_batch_all_value_variants() {
         assert_eq!(decoded[i].ident, original.ident);
         assert_eq!(
             decoded[i].v, original.v,
-            "Mismatch on value variant index {}",
-            i
+            "Mismatch on value variant index {i}"
         );
         assert_eq!(decoded[i].cas_old_v, original.cas_old_v);
     }
@@ -234,7 +233,7 @@ fn test_wire_batch_auto_expansion() {
         let fact = Fact {
             e: i as u64,
             ident: ":sys/scale".into(),
-            v: Value::Int64(i as i64),
+            v: Value::Int64(i64::from(i)),
             op: true,
             cas_old_v: None,
             valid_time: None,
@@ -268,7 +267,7 @@ fn test_wire_batch_malformed_column_type_no_panic() {
     let mut fields = Vec::with_capacity(WIRE_COL_COUNT);
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(WIRE_COL_COUNT);
     for i in 0..WIRE_COL_COUNT {
-        fields.push(Field::new(format!("c{}", i), DataType::Int64, true));
+        fields.push(Field::new(format!("c{i}"), DataType::Int64, true));
         cols.push(Arc::new(Int64Array::from(vec![Some(1i64)])));
     }
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap();
