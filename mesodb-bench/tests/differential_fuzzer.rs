@@ -1126,15 +1126,15 @@ fn row_get<'a>(row: &'a HashMap<String, Value>, var: &str) -> Option<&'a Value> 
 fn value_as_u64(v: &Value) -> u64 {
     match v {
         Value::Ref(id) => *id,
-        Value::Int64(i) => *i as u64,
+        Value::Int64(i) => (*i).cast_unsigned(),
         other => panic!("Expected u64/Ref/Int64 value, got {other:?}"),
     }
 }
 
 fn normalize_value(v: &Value, expected_type: &ValueType) -> Value {
     match (expected_type, v) {
-        (ValueType::Ref, Value::Int64(i)) if *i >= 0 => Value::Ref(*i as u64),
-        (ValueType::Int64, Value::Ref(u)) => Value::Int64(*u as i64),
+        (ValueType::Ref, Value::Int64(i)) if *i >= 0 => Value::Ref((*i).cast_unsigned()),
+        (ValueType::Int64, Value::Ref(u)) => Value::Int64((*u).cast_signed()),
         _ => v.clone(),
     }
 }
@@ -1182,7 +1182,6 @@ fn pull_map_get<'a>(
 fn extract_pull_entity_map(json: &JsonValue) -> Option<serde_json::Map<String, JsonValue>> {
     let unwrap_val = |v: &JsonValue| -> Option<serde_json::Map<String, JsonValue>> {
         match v {
-            JsonValue::Null => None,
             JsonValue::String(s) => serde_json::from_str::<JsonValue>(s)
                 .ok()
                 .and_then(|parsed| parsed.as_object().cloned()),
@@ -2252,10 +2251,10 @@ fn apply_wal_corruption(wal_path: &Path, corruption: &WalCorruption) {
 }
 
 fn run_torn_tail_survival(
-    pre_flush_writes: Vec<SimpleWrite>,
+    pre_flush_writes: &[SimpleWrite],
     do_mid_flush: bool,
-    post_flush_writes: Vec<SimpleWrite>,
-    corruption: WalCorruption,
+    post_flush_writes: &[SimpleWrite],
+    corruption: &WalCorruption,
 ) {
     let dir = tempdir().expect("failed to create tempdir");
     let wal_path = dir.path().join("wal");
@@ -2293,7 +2292,7 @@ fn run_torn_tail_survival(
         let mut wrote_any_post_flush_datom = false;
 
         // 2. Post-flush unflushed transactions (remain in WAL only)
-        for w in &post_flush_writes {
+        for w in post_flush_writes {
             let fact = w.to_fact();
             let cur_ts = tx_time;
             tx_time += 100;
@@ -2345,7 +2344,7 @@ fn run_torn_tail_survival(
     drop(rt1);
 
     // 3. Inject WAL tail corruption while the database is closed
-    apply_wal_corruption(&wal_path, &corruption);
+    apply_wal_corruption(&wal_path, corruption);
 
     // 4. Reopen in a fresh runtime: MUST succeed without panicking
     let rt2 = tokio::runtime::Builder::new_current_thread()
@@ -2419,6 +2418,6 @@ proptest! {
         post_flush in prop::collection::vec(arb_simple_write(), 1..=3),
         corruption in arb_wal_corruption(),
     ) {
-        run_torn_tail_survival(pre_flush, do_mid_flush, post_flush, corruption);
+         run_torn_tail_survival(&pre_flush, do_mid_flush, &post_flush, &corruption);
     }
 }

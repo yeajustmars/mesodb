@@ -42,7 +42,7 @@ fn setup_fast_path_db(dir: &TempDir, num_entities: usize) -> Arc<MesoDb> {
         facts.push(Fact {
             e,
             ident: ":user/age".into(),
-            v: Value::Int64(20 + (i % 60) as i64),
+            v: Value::Int64(20 + i64::try_from(i % 60).unwrap()),
             op: true,
             cas_old_v: None,
             valid_time: None,

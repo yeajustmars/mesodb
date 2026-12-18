@@ -29,19 +29,21 @@ fn setup_db(dir: &TempDir, sync_mode: WalSyncMode) -> MesoDb {
 fn generate_facts(batch_size: usize, start_id: i64) -> Vec<Fact> {
     let mut facts = Vec::with_capacity(batch_size * 2);
     for i in 0..batch_size {
-        let e = (start_id + i as i64) as u64;
+        let e = (start_id + i64::try_from(i).unwrap()).cast_unsigned();
         facts.push(Fact {
             e,
             ident: ":sensor/id".into(),
-            v: Value::Int64(e as i64),
+            v: Value::Int64(e.cast_signed()),
             op: true,
             cas_old_v: None,
             valid_time: None,
         });
+        #[allow(clippy::cast_precision_loss, reason = "benchmark synthetic reading")]
+        let reading = 42.5 + (i as f64 * 0.1);
         facts.push(Fact {
             e,
             ident: ":sensor/reading".into(),
-            v: Value::Float64(42.5 + (i as f64 * 0.1)),
+            v: Value::Float64(reading),
             op: true,
             cas_old_v: None,
             valid_time: None,
@@ -110,9 +112,9 @@ fn bench_ingestion(c: &mut Criterion) {
             // Re-asserting updates onto the existing 1,000 entities.
             // This isolates history timeline slicing performance.
             let mut update_facts = Vec::with_capacity(1000);
-            for i in 0..1000 {
+            for i in 0u32..1000 {
                 update_facts.push(Fact {
-                    e: i as u64,
+                    e: u64::from(i),
                     ident: ":sensor/reading".into(),
                     v: Value::Float64(50.0 + loop_counter + (f64::from(i) * 0.1)),
                     op: true,
@@ -140,8 +142,8 @@ fn bench_ingestion(c: &mut Criterion) {
         let mut reader_handles = Vec::new();
 
         for _ in 0..10 {
-            let db_clone = db.clone();
-            let running_clone = keep_running.clone();
+            let db_clone = std::sync::Arc::clone(&db);
+            let running_clone = std::sync::Arc::clone(&keep_running);
             reader_handles.push(rt.spawn(async move {
                 let query = r"[:find (count ?e) :where [?e :sensor/id ?id]]";
                 while running_clone.load(std::sync::atomic::Ordering::Relaxed) {
@@ -154,7 +156,7 @@ fn bench_ingestion(c: &mut Criterion) {
         b.to_async(&rt).iter(|| {
             let facts = generate_facts(100, tx_counter * 100);
             tx_counter += 1;
-            let db_ref = db.clone();
+            let db_ref = std::sync::Arc::clone(&db);
             async move {
                 db_ref.transact(facts).await.unwrap();
             }

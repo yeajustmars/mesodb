@@ -7,7 +7,6 @@ use reqwest::Client;
 use mesodb_doc::print_doc_to_terminal;
 
 mod commands;
-mod edn;
 mod repl;
 
 #[derive(Parser, Debug)]
@@ -61,7 +60,9 @@ async fn main() -> color_eyre::Result<()> {
             SessionState::Connected { uri, client } => {
                 let _ = commands::query::execute(client, uri, &q, None).await;
             }
-            _ => eprintln!("Error: Cannot execute shell query without a connection URI."),
+            SessionState::Disconnected => {
+                eprintln!("Error: Cannot execute shell query without a connection URI.");
+            }
         }
         return Ok(());
     }
@@ -145,7 +146,6 @@ async fn main() -> color_eyre::Result<()> {
             }
             Ok(Signal::CtrlC) => {
                 println!("^C");
-                continue;
             }
             Ok(Signal::CtrlD) => {
                 println!("Graceful exit requested (EOF).");

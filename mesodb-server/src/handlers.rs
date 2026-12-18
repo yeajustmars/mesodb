@@ -791,12 +791,9 @@ pub async fn handle_evict_entity(
         Err(msg) => return ApiError::BadRequest(msg).into_response_with_format(err_fmt),
     };
 
-    let entity_id = match raw_id.trim().parse::<u64>() {
-        Ok(id) => id,
-        Err(_) => {
-            return ApiError::BadRequest(format!("Invalid entity ID: '{raw_id}'"))
-                .into_response_with_format(resp_fmt);
-        }
+    let Ok(entity_id) = raw_id.trim().parse::<u64>() else {
+        return ApiError::BadRequest(format!("Invalid entity ID: '{raw_id}'"))
+            .into_response_with_format(resp_fmt);
     };
 
     match state.propose_evict(entity_id).await {
@@ -824,7 +821,7 @@ mod tests {
 
     use super::*;
 
-    async fn setup_test_state() -> (TempDir, Arc<AppState>) {
+    fn setup_test_state() -> (TempDir, Arc<AppState>) {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("server_test.db");
         let db = Arc::new(MesoDb::open(db_path, SchemaMap::new(), Config::embedded()).unwrap());
@@ -872,11 +869,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_server_handlers_end_to_end() {
-        let (_dir, state) = setup_test_state().await;
+        let (_dir, state) = setup_test_state();
 
         // 1. HEALTH & READY PROBES (Default EDN + Accept: application/json)
         let (h_status, h_hdrs, h_edn) =
-            extract_text(handle_health(State(state.clone()), HeaderMap::new()).await).await;
+            extract_text(handle_health(State(Arc::clone(&state)), HeaderMap::new()).await).await;
         assert_eq!(h_status, StatusCode::OK, "Health failed: {h_edn}");
         assert_eq!(h_hdrs.get(header::CONTENT_TYPE).unwrap(), "application/edn");
         assert_eq!(h_edn, r#"{:status "ok" :last-tx-id 0 :attribute-count 0}"#);
@@ -884,7 +881,7 @@ mod tests {
         let mut accept_json = HeaderMap::new();
         accept_json.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
         let (r_status, r_json) =
-            extract_json(handle_ready(State(state.clone()), accept_json.clone()).await).await;
+            extract_json(handle_ready(State(Arc::clone(&state)), accept_json.clone()).await).await;
         assert_eq!(r_status, StatusCode::OK, "Ready failed: {r_json}");
         assert_eq!(r_json["status"], "ok");
         assert_eq!(r_json["last_tx_id"], 0);
@@ -900,9 +897,10 @@ mod tests {
                 ]
             }"#,
         );
-        let (s_status, s_json) =
-            extract_json(handle_schema(State(state.clone()), json_headers(), schema_body).await)
-                .await;
+        let (s_status, s_json) = extract_json(
+            handle_schema(State(Arc::clone(&state)), json_headers(), schema_body).await,
+        )
+        .await;
         assert_eq!(s_status, StatusCode::OK, "JSON schema failed: {s_json}");
         assert_eq!(s_json["status"], "success");
         assert_eq!(s_json["attributes_added"], 3);
@@ -910,9 +908,10 @@ mod tests {
         let edn_schema_body = Bytes::from_static(
             br"[{:db/ident :user/tag :db/valueType :db.type/keyword :db/cardinality :db.cardinality/many}]",
         );
-        let (es_status, _, es_edn) =
-            extract_text(handle_schema(State(state.clone()), edn_headers(), edn_schema_body).await)
-                .await;
+        let (es_status, _, es_edn) = extract_text(
+            handle_schema(State(Arc::clone(&state)), edn_headers(), edn_schema_body).await,
+        )
+        .await;
         assert_eq!(es_status, StatusCode::OK, "EDN schema failed: {es_edn}");
         assert_eq!(es_edn, r#"{:status "success" :attributes-added 1}"#);
 
@@ -926,9 +925,10 @@ mod tests {
                 ]
             }"#,
         );
-        let (tx_status, tx_json) =
-            extract_json(handle_transact(State(state.clone()), json_headers(), tx_ops_body).await)
-                .await;
+        let (tx_status, tx_json) = extract_json(
+            handle_transact(State(Arc::clone(&state)), json_headers(), tx_ops_body).await,
+        )
+        .await;
         assert_eq!(tx_status, StatusCode::OK, "JSON transact failed: {tx_json}");
         assert_eq!(tx_json["datom_count"], 3);
         assert_eq!(tx_json["datoms_written"], 3);
@@ -938,9 +938,10 @@ mod tests {
         let edn_tx_body = Bytes::from_static(
             br#"[{:db/id 2 :user/email "bob@example.com" :user/name "Bob" :user/age 40}]"#,
         );
-        let (etx_status, _, etx_edn) =
-            extract_text(handle_transact(State(state.clone()), edn_headers(), edn_tx_body).await)
-                .await;
+        let (etx_status, _, etx_edn) = extract_text(
+            handle_transact(State(Arc::clone(&state)), edn_headers(), edn_tx_body).await,
+        )
+        .await;
         assert_eq!(etx_status, StatusCode::OK, "EDN transact failed: {etx_edn}");
         assert!(etx_edn.contains(":datom-count 3"));
 
@@ -949,7 +950,12 @@ mod tests {
             br#"{"query": "[:find ?n ?a :where [?e :user/name ?n] [?e :user/age ?a]]"}"#,
         );
         let (qj_status, qj_val) = extract_json(
-            handle_query(State(state.clone()), json_headers(), q_json_body.clone()).await,
+            handle_query(
+                State(Arc::clone(&state)),
+                json_headers(),
+                q_json_body.clone(),
+            )
+            .await,
         )
         .await;
         assert_eq!(qj_status, StatusCode::OK, "JSON query failed: {qj_val}");
@@ -962,7 +968,8 @@ mod tests {
             br#"{:query "[:find ?n ?a :in $ ?min :where [?e :user/name ?n] [?e :user/age ?a] [(> ?a ?min)]]" :inputs [35]}"#,
         );
         let (qe_status, qe_hdrs, qe_str) =
-            extract_text(handle_query(State(state.clone()), edn_headers(), q_edn_body).await).await;
+            extract_text(handle_query(State(Arc::clone(&state)), edn_headers(), q_edn_body).await)
+                .await;
         assert_eq!(qe_status, StatusCode::OK, "EDN query failed: {qe_str}");
         assert_eq!(
             qe_hdrs.get(header::CONTENT_TYPE).unwrap(),
@@ -975,7 +982,7 @@ mod tests {
             br#"{"query": "[:find ?n ?a :where [?e :user/name ?n] [?e :user/age ?a]]", "format": "tabular"}"#,
         );
         let (qt_status, qt_hdrs, qt_str) =
-            extract_text(handle_query(State(state.clone()), json_headers(), q_tab_body).await)
+            extract_text(handle_query(State(Arc::clone(&state)), json_headers(), q_tab_body).await)
                 .await;
         assert_eq!(qt_status, StatusCode::OK, "Tabular query failed: {qt_str}");
         assert_eq!(
@@ -989,7 +996,12 @@ mod tests {
 
         // 5. EXPLAIN HANDLER
         let (ex_status, ex_json) = extract_json(
-            handle_explain(State(state.clone()), json_headers(), q_json_body.clone()).await,
+            handle_explain(
+                State(Arc::clone(&state)),
+                json_headers(),
+                q_json_body.clone(),
+            )
+            .await,
         )
         .await;
         assert_eq!(ex_status, StatusCode::OK, "Explain failed: {ex_json}");
@@ -1007,7 +1019,8 @@ mod tests {
             }"#,
         );
         let (w_status, w_json) =
-            extract_json(handle_with(State(state.clone()), json_headers(), with_body).await).await;
+            extract_json(handle_with(State(Arc::clone(&state)), json_headers(), with_body).await)
+                .await;
         assert_eq!(
             w_status,
             StatusCode::OK,
@@ -1019,7 +1032,7 @@ mod tests {
         assert_eq!(state.health_snapshot().0, tx_before_with);
         let (_, live_count) = extract_json(
             handle_query(
-                State(state.clone()),
+                State(Arc::clone(&state)),
                 json_headers(),
                 Bytes::from_static(
                     br#"{"query": "[:find (count ?e) . :where [?e :user/name ?n]]"}"#,
@@ -1032,19 +1045,19 @@ mod tests {
 
         // 7. FLUSH & COMPACT HANDLERS
         let (fl_status, _, fl_edn) =
-            extract_text(handle_flush(State(state.clone()), HeaderMap::new()).await).await;
+            extract_text(handle_flush(State(Arc::clone(&state)), HeaderMap::new()).await).await;
         assert_eq!(fl_status, StatusCode::OK, "Flush failed: {fl_edn}");
         assert_eq!(fl_edn, r#"{:status "flushed"}"#);
 
         let (cp_status, cp_json) =
-            extract_json(handle_compact(State(state.clone()), accept_json).await).await;
+            extract_json(handle_compact(State(Arc::clone(&state)), accept_json).await).await;
         assert_eq!(cp_status, StatusCode::OK, "Compact failed: {cp_json}");
         assert_eq!(cp_json["status"], "compacted");
 
         // 8. EVICT ENTITY HANDLER (`DELETE /api/v1/entities/{id}`)
         let (bad_ev_status, _, bad_ev_edn) = extract_text(
             handle_evict_entity(
-                State(state.clone()),
+                State(Arc::clone(&state)),
                 HeaderMap::new(),
                 Path("not-a-number".to_string()),
             )
@@ -1055,7 +1068,12 @@ mod tests {
         assert!(bad_ev_edn.contains(":error"));
 
         let (ev_status, ev_json) = extract_json(
-            handle_evict_entity(State(state.clone()), json_headers(), Path("2".to_string())).await,
+            handle_evict_entity(
+                State(Arc::clone(&state)),
+                json_headers(),
+                Path("2".to_string()),
+            )
+            .await,
         )
         .await;
         assert_eq!(ev_status, StatusCode::OK, "Evict failed: {ev_json}");
@@ -1064,7 +1082,7 @@ mod tests {
 
         let (_, remaining) = extract_json(
             handle_query(
-                State(state.clone()),
+                State(Arc::clone(&state)),
                 json_headers(),
                 Bytes::from_static(br#"{"query": "[:find [?n ...] :where [?e :user/name ?n]]"}"#),
             )

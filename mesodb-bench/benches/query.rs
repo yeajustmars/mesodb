@@ -26,9 +26,9 @@ fn setup_populated_db(dir: &TempDir) -> MesoDb {
 
     // Populate with 100,000 facts (25,000 users + 25,000 orders)
     let mut facts = Vec::with_capacity(100_000);
-    for i in 1..=25_000 {
-        let e_user = i as u64;
-        let e_order = (i + 25_000) as u64;
+    for i in 1u32..=25_000 {
+        let e_user = u64::from(i);
+        let e_order = u64::from(i + 25_000);
 
         facts.push(Fact {
             e: e_user,

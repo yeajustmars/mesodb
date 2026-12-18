@@ -36,10 +36,11 @@ fn setup_scaling_db(dir: &TempDir, num_facts: usize) -> MesoDb {
 
     let mut facts = Vec::with_capacity(num_facts);
     for i in 0..num_facts {
+        let idx = u64::try_from(i).unwrap();
         facts.push(Fact {
-            e: i as u64,
+            e: idx,
             ident: ":sys/scale".into(),
-            v: Value::Int64(i as i64),
+            v: Value::Int64(idx.cast_signed()),
             op: true,
             cas_old_v: None,
             valid_time: None,

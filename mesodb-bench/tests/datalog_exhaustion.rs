@@ -77,7 +77,7 @@ async fn test_mid_flight_compaction_race() {
     // 2. Spawn a background task to aggressively spam transactions.
     // This forces continuous Option A background compactions and lock-free
     // WorldView pointer swaps exactly while the recursive query is processing.
-    let bg_db = db.clone();
+    let bg_db = Arc::clone(&db);
     let bg_task = tokio::spawn(async move {
         for i in 1000..2000 {
             let spam_facts = vec![Fact {

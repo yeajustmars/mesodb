@@ -19,7 +19,7 @@ async fn force_disk_flush(db: &MesoDb, start_e: u64) {
         dummy_facts.push(Fact {
             e: start_e + i,
             ident: ":sys/dummy".into(),
-            v: Value::Int64(i as i64),
+            v: Value::Int64(i.cast_signed()),
             op: true,
             cas_old_v: None,
             valid_time: None,

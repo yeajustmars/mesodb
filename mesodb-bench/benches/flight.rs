@@ -35,7 +35,7 @@ async fn setup_bench_server() -> (
 
     let db =
         Arc::new(MesoDb::open(dir.path().join("bench.db"), schema, Config::default()).unwrap());
-    let flight_service = MesoFlightServer::new(db.clone());
+    let flight_service = MesoFlightServer::new(Arc::clone(&db));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -78,12 +78,12 @@ fn bench_flight_ipc(c: &mut Criterion) {
     group.bench_function("do_put_1000_facts", |b| {
         b.to_async(&rt).iter(|| async {
             let mut builder = WireBatchBuilder::new(1000);
-            for i in 0..1000 {
+            for i in 0u64..1000 {
                 builder
                     .append(&Fact {
-                        e: i as u64,
+                        e: i,
                         ident: ":bench/value".into(),
-                        v: Value::Int64(i64::from(i)),
+                        v: Value::Int64(i.cast_signed()),
                         op: true,
                         cas_old_v: None,
                         valid_time: None,
@@ -111,12 +111,12 @@ fn bench_flight_ipc(c: &mut Criterion) {
     // Pre-populate some data so the query actually has work to do
     rt.block_on(async {
         let mut builder = WireBatchBuilder::new(100);
-        for i in 0..100 {
+        for i in 0u64..100 {
             builder
                 .append(&Fact {
-                    e: i as u64,
+                    e: i,
                     ident: ":bench/value".into(),
-                    v: Value::Int64(i64::from(i)),
+                    v: Value::Int64(i.cast_signed()),
                     op: true,
                     cas_old_v: None,
                     valid_time: None,
@@ -143,7 +143,7 @@ fn bench_flight_ipc(c: &mut Criterion) {
         query: r"[:find (sum ?val) :where [?e :bench/value ?val]]".to_string(),
         as_of: None,
         rules: None,
-        format: Default::default(),
+        format: None,
         ..Default::default()
     };
     let query_bytes = serde_json::to_vec(&query_dto).unwrap();

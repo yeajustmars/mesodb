@@ -104,11 +104,11 @@ fn parse_value(iter: &mut StreamIter) -> syn::Result<SpannedEdn> {
             Ok(SpannedEdn { span, kind })
         }
 
-        TokenTree::Punct(p) => parse_punct(p, iter),
+        TokenTree::Punct(p) => parse_punct(&p, iter),
     }
 }
 
-fn parse_punct(p: Punct, iter: &mut StreamIter) -> syn::Result<SpannedEdn> {
+fn parse_punct(p: &Punct, iter: &mut StreamIter) -> syn::Result<SpannedEdn> {
     let span = p.span();
     match p.as_char() {
         // Interpolation: ~{rust_expr}
@@ -195,9 +195,8 @@ fn parse_punct(p: Punct, iter: &mut StreamIter) -> syn::Result<SpannedEdn> {
                     Some(TokenTree::Punct(next_p))
                         if !matches!(next_p.as_char(), ',' | '~' | '#' | ':') =>
                     {
-                        let next_p = match iter.next() {
-                            Some(TokenTree::Punct(p)) => p,
-                            _ => unreachable!(),
+                        let Some(TokenTree::Punct(next_p)) = iter.next() else {
+                            unreachable!();
                         };
                         sym.push(next_p.as_char());
                         prev_joint = next_p.spacing() == Spacing::Joint;

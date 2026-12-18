@@ -14,14 +14,11 @@ enum Section {
 }
 
 pub fn validate_query(root: &SpannedEdn) -> syn::Result<QueryInfo> {
-    let items = match &root.kind {
-        EdnAst::Vector(v) => v,
-        _ => {
-            return Err(syn::Error::new(
-                root.span,
-                "Datalog query must be a top-level EDN vector `[...]`",
-            ))
-        }
+    let EdnAst::Vector(items) = &root.kind else {
+        return Err(syn::Error::new(
+            root.span,
+            "Datalog query must be a top-level EDN vector `[...]`",
+        ));
     };
 
     let mut current: Option<Section> = None;

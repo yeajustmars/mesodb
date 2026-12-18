@@ -265,7 +265,8 @@ pub fn parse_decimal_str(raw: &str) -> Result<Value, ApiError> {
             MAX_DECIMAL_SCALE
         )));
     }
-    let scale = frac_trimmed.len() as u8;
+    let scale = u8::try_from(frac_trimmed.len())
+        .map_err(|_| ApiError::BadRequest("Decimal scale exceeds u8::MAX".into()))?;
 
     let mut combined = String::with_capacity(int_part.len() + frac_trimmed.len() + 1);
     if neg {
@@ -1457,7 +1458,7 @@ fn edn_node_to_timestamp(node: &EdnNode<'_>) -> Result<i64, ApiError> {
 
 fn edn_node_to_u64(node: &EdnNode<'_>, field: &str) -> Result<u64, ApiError> {
     match &node.kind {
-        EdnKind::Int(i) if *i >= 0 => Ok(*i as u64),
+        EdnKind::Int(i) if *i >= 0 => Ok((*i).cast_unsigned()),
         _ => Err(ApiError::BadRequest(format!(
             "Field '{field}' must be a non-negative integer"
         ))),

@@ -2,13 +2,11 @@
 
 use reqwest::Client;
 
-use crate::edn;
-
 pub async fn execute(client: &Client, base_url: &str, input: &str) -> color_eyre::Result<()> {
     let url = format!("{base_url}/transact");
 
     // 1. Validate syntax locally to fail fast before hitting the network
-    if let Err(e) = edn::parse_edn_tx(input) {
+    if let Err(e) = mesodb_core::edn::parse_transaction_ops(input) {
         eprintln!("Syntax Error: {e}");
         return Ok(());
     }

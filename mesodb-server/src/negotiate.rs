@@ -256,7 +256,7 @@ fn parse_accept_header(accept_raw: &str, allow_tabular: bool) -> Option<Response
             let replace = match best {
                 None => true,
                 Some((_, best_spec, best_q)) => {
-                    q > best_q || (q == best_q && specificity > best_spec)
+                    q > best_q || ((q - best_q).abs() < f32::EPSILON && specificity > best_spec)
                 }
             };
             if replace {

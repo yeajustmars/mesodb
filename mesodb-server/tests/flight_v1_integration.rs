@@ -385,7 +385,7 @@ async fn test_flight_do_get_chunking_and_do_action_evict_collision_safe() {
             .append(&Fact {
                 e: eid,
                 ident: ":user/age".into(),
-                v: Value::Int64(eid as i64),
+                v: Value::Int64(eid.cast_signed()),
                 op: true,
                 cas_old_v: None,
                 valid_time: None,

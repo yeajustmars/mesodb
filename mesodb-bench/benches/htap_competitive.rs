@@ -42,7 +42,7 @@ fn setup_graph_db(dir: &TempDir, rt: &tokio::runtime::Runtime) -> MesoDb {
         .unwrap();
 
         let num_nodes: u64 = 2_000;
-        let mut facts = Vec::with_capacity((num_nodes as usize) * 6);
+        let mut facts = Vec::with_capacity(usize::try_from(num_nodes).unwrap() * 6);
 
         for i in 1..=num_nodes {
             facts.push(Fact {
@@ -181,7 +181,7 @@ fn setup_bitemporal_db(dir: &TempDir, rt: &tokio::runtime::Runtime) -> MesoDb {
                 facts.push(Fact {
                     e,
                     ident: ":metric/val".into(),
-                    v: Value::Int64(base_val + (e % 100) as i64),
+                    v: Value::Int64(base_val + (e % 100).cast_signed()),
                     op: true,
                     cas_old_v: None,
                     valid_time: Some(valid_time),
@@ -200,7 +200,7 @@ fn setup_bitemporal_db(dir: &TempDir, rt: &tokio::runtime::Runtime) -> MesoDb {
             live_facts.push(Fact {
                 e,
                 ident: ":metric/val".into(),
-                v: Value::Int64(40 + (e % 100) as i64),
+                v: Value::Int64(40 + (e % 100).cast_signed()),
                 op: true,
                 cas_old_v: None,
                 valid_time: Some(1200),
@@ -289,7 +289,7 @@ fn setup_cold_db(dir: &TempDir, rt: &tokio::runtime::Runtime) -> std::path::Path
             facts.push(Fact {
                 e: i,
                 ident: ":user/age".into(),
-                v: Value::Int64(20 + (i % 60) as i64),
+                v: Value::Int64(20 + (i % 60).cast_signed()),
                 op: true,
                 cas_old_v: None,
                 valid_time: None,

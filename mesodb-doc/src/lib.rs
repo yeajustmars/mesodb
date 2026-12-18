@@ -27,7 +27,10 @@ pub enum MesoDocError {
 
 pub fn get_doc(name: &str) -> Result<String, MesoDocError> {
     let mut name = String::from(name);
-    if !name.ends_with(".md") {
+    if !std::path::Path::new(&name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
         name.push_str(".md");
     }
 

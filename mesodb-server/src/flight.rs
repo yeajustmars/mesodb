@@ -447,7 +447,10 @@ impl FlightService for MesoFlightServer {
         ticket_req.prepared_id = None;
 
         let (schema, batches) = self.execute_ticket_query(&ticket_req).await?;
-        let total_rows: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
+        let total_rows: i64 = batches
+            .iter()
+            .map(|b| i64::try_from(b.num_rows()).unwrap_or(i64::MAX))
+            .sum();
 
         ticket_req.prepared_id = self.store_prepared(Arc::clone(&schema), batches);
         let ticket_bytes = serde_json::to_vec(&ticket_req)
@@ -463,7 +466,7 @@ impl FlightService for MesoFlightServer {
         let endpoint = FlightEndpoint {
             ticket: Some(ticket),
             location: vec![],
-            app_metadata: Default::default(),
+            app_metadata: tonic::codegen::Bytes::new(),
             expiration_time: None,
         };
 
@@ -473,7 +476,7 @@ impl FlightService for MesoFlightServer {
             endpoint: vec![endpoint],
             total_records: total_rows,
             total_bytes: -1,
-            app_metadata: Default::default(),
+            app_metadata: tonic::codegen::Bytes::new(),
             ordered: false,
         };
 
@@ -713,7 +716,7 @@ mod tests {
                 .to_string(),
             as_of: None,
             rules: None,
-            format: Default::default(),
+            format: None,
             ..Default::default()
         };
 
@@ -800,7 +803,7 @@ mod tests {
             query: r"[:find (sum ?age) :where [?e :user/age ?age]]".to_string(),
             as_of: None,
             rules: None,
-            format: Default::default(),
+            format: None,
             ..Default::default()
         };
 
@@ -846,7 +849,7 @@ mod tests {
                 .to_string(),
             as_of: None,
             rules: None,
-            format: Default::default(),
+            format: None,
             ..Default::default()
         };
 
@@ -888,7 +891,7 @@ mod tests {
                 .to_string(),
             as_of: None,
             rules: None,
-            format: Default::default(),
+            format: None,
             ..Default::default()
         };
 
@@ -927,7 +930,7 @@ mod tests {
                 .append(&Fact {
                     e: i,
                     ident: ":user/age".into(),
-                    v: Value::Int64((i * 10) as i64),
+                    v: Value::Int64((i * 10).cast_signed()),
                     op: true,
                     cas_old_v: None,
                     valid_time: None,
@@ -1174,7 +1177,7 @@ mod tests {
                 .append(&Fact {
                     e: i,
                     ident: ":user/age".into(),
-                    v: Value::Int64(i as i64),
+                    v: Value::Int64(i.cast_signed()),
                     op: true,
                     cas_old_v: None,
                     valid_time: None,
