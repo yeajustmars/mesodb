@@ -6,6 +6,15 @@
 #   Description: Automates the release process for MesoDB workspace crates.
 # -------------------------------------------------------------------------------
 
+MDB_LOGO=$(cat <<'BT_TEXT'
+ /░░░░░    /█▀▀▀     /░░░    /░░░    /░░░     /█▀▀█
+  ▒ ▒ ▒   │ ▓▓▓     │ ▒_/   │_▒/▒   │-▒_/▒   │ ▓▓▓▓▓
+│ ▓ ▓ ▓   │_▒_/     │/_▓    │ ▓ ▓   │ ▓│ ▓   │_▒__/▒
+│ █ █ █   │ ░░░░    /███    │ ███   │ ███/   │ ░░░░░
+│/  / /   │/___/   │/__/    │/__/   │/__/    │/____/
+BT_TEXT
+)
+
 # The exact order matters here! Dependencies must be published before dependents.
 # Note: If `mesodb-core` depends on `mesodb-edn-macros`, move both macro crates
 # above `mesodb-core`.
@@ -15,15 +24,6 @@ CRATES_TO_PUBLISH=(
     "mesodb-edn-macros"
     "mesodb-server"
     "mesodb-bench"
-)
-
-BT_LOGO=$(cat <<'BT_TEXT'
-  __  __                ___  ___
- |  \/  | ___  ___  ___ |   \| _ )
- | |\/| |/ -_)(_-< / _ \| |) | _ \
- |_|  |_|\___|/__/ \___/|___/|___/
-
-BT_TEXT
 )
 
 BOLD='\033[1m'
@@ -37,7 +37,7 @@ ERROR="${RED}[ERROR]${NC}"
 INFO="${BLUE}[INFO]${NC}"
 SUCCESS="${GREEN}[OK]${NC}"
 
-echo -e "${BLUE}${BT_LOGO}${NC}\n"
+echo -e "${BLUE}${MDB_LOGO}${NC}\n"
 
 show_spinner() {
     local pid=$1

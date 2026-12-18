@@ -144,6 +144,7 @@ fn bench_flight_ipc(c: &mut Criterion) {
         as_of: None,
         rules: None,
         format: Default::default(),
+        ..Default::default()
     };
     let query_bytes = serde_json::to_vec(&query_dto).unwrap();
 

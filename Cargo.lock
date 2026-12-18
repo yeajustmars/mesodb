@@ -2690,6 +2690,7 @@ dependencies = [
  "arrow",
  "arrow-flight",
  "axum",
+ "chrono",
  "clap",
  "color-eyre",
  "futures",

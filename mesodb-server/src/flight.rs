@@ -714,6 +714,7 @@ mod tests {
             as_of: None,
             rules: None,
             format: Default::default(),
+            ..Default::default()
         };
 
         let query_json = serde_json::to_vec(&query_dto).unwrap();
@@ -800,6 +801,7 @@ mod tests {
             as_of: None,
             rules: None,
             format: Default::default(),
+            ..Default::default()
         };
 
         let descriptor = FlightDescriptor::new_cmd(serde_json::to_vec(&query_dto).unwrap());
@@ -845,6 +847,7 @@ mod tests {
             as_of: None,
             rules: None,
             format: Default::default(),
+            ..Default::default()
         };
 
         let descriptor = FlightDescriptor::new_cmd(serde_json::to_vec(&query_dto).unwrap());
@@ -886,6 +889,7 @@ mod tests {
             as_of: None,
             rules: None,
             format: Default::default(),
+            ..Default::default()
         };
 
         let descriptor = FlightDescriptor::new_cmd(serde_json::to_vec(&query_dto).unwrap());
