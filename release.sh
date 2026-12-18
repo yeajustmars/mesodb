@@ -7,8 +7,12 @@
 # -------------------------------------------------------------------------------
 
 # The exact order matters here! Dependencies must be published before dependents.
+# Note: If `mesodb-core` depends on `mesodb-edn-macros`, move both macro crates
+# above `mesodb-core`.
 CRATES_TO_PUBLISH=(
     "mesodb-core"
+    "mesodb-edn-macros-impl"
+    "mesodb-edn-macros"
     "mesodb-server"
     "mesodb-bench"
 )
@@ -75,6 +79,9 @@ publish_crate() {
             HTTP_CODE=$(curl -A "mesodb-release-script" -s -o /dev/null -w "%{http_code}" "https://crates.io/api/v1/crates/${CRATE_NAME}/${NEW_VERSION}")
             if [ "$HTTP_CODE" -eq 200 ]; then
                 echo -e "${SUCCESS} ${BLUE}${CRATE_NAME} v${NEW_VERSION}${NC} is live!"
+
+                # Give the crates.io sparse index a brief moment to catch up with the API
+                sleep 5
 
                 echo -e "$INFO ${STEP}. ${BOLD}Syncing local Cargo registry${NC}"
                 cargo update -p "$CRATE_NAME" || cargo search "$CRATE_NAME" --limit 1 > /dev/null
