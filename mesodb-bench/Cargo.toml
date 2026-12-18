@@ -26,6 +26,9 @@ mesodb-server.workspace = true
 criterion = { version = "0.8.2", features = ["async_tokio"] }
 proptest = "1.11.0"
 
+[lints]
+workspace = true
+
 [[bench]]
 name = "ingestion"
 harness = false

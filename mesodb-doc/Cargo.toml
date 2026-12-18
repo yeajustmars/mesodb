@@ -14,3 +14,6 @@ pulldown-cmark-mdcat.workspace = true
 rust-embed.workspace = true
 syntect.workspace = true
 thiserror.workspace = true
+
+[lints]
+workspace = true
