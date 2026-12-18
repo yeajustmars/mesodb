@@ -1,6 +1,7 @@
 # mesodb-doc/Cargo.toml
 [package]
 name = "mesodb-doc"
+description = "MesoDB in-system docs"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

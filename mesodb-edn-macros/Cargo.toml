@@ -1,6 +1,6 @@
 [package]
 name = "mesodb-edn-macros"
-description = "Native inline EDN and compile-time validated Datalog query macros for MesoDB"
+description = "MesoDB inline EDN and compile-time validated Datalog query macros"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

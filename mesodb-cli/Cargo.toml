@@ -1,6 +1,7 @@
 # mesodb-cli/Cargo.toml
 [package]
 name = "mesodb-cli"
+description = "MesoDB command line interface"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

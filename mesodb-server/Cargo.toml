@@ -2,7 +2,7 @@
 
 [package]
 name = "mesodb-server"
-description.workspace = true
+description = "MesoDB server"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

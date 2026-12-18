@@ -1,6 +1,6 @@
 [package]
 name = "mesodb-core"
-description.workspace = true
+description = "MesoDB core database library"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "mesodb-bench"
-description.workspace = true
+description = "MesoDB benchmark suite"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
