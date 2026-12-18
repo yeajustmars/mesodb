@@ -2325,18 +2325,17 @@ impl Transactor {
                 } else if let Some(existing_v) =
                     self.resolve_current_value(fact.e, attr_id, resolved_valid_time)?
                 {
-                    if existing_v != fact.v {
-                        pending_datoms.push(Datom::retract(
-                            fact.e,
-                            attr_id,
-                            existing_v,
-                            tx_id,
-                            now,
-                            resolved_valid_time,
-                        ));
-                    } else {
+                    if existing_v == fact.v {
                         continue;
                     }
+                    pending_datoms.push(Datom::retract(
+                        fact.e,
+                        attr_id,
+                        existing_v,
+                        tx_id,
+                        now,
+                        resolved_valid_time,
+                    ));
                 }
 
                 pending_datoms.push(Datom::assert(

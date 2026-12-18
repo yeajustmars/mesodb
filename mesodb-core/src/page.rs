@@ -168,8 +168,7 @@ impl CellValue {
         ]);
         if page_id < FIRST_DATA_PAGE_ID {
             return Err(MesoError::CorruptedData(format!(
-                "Invalid child page pointer {} (< FIRST_DATA_PAGE_ID)",
-                page_id
+                "Invalid child page pointer {page_id} (< FIRST_DATA_PAGE_ID)"
             )));
         }
         Ok(page_id)
@@ -447,8 +446,7 @@ pub fn verify_page_crc(page_bytes: &[u8]) -> Result<(), MesoError> {
     let computed = compute_page_crc(page_bytes);
     if stored != computed {
         return Err(MesoError::CorruptedData(format!(
-            "Page CRC32 mismatch: stored {:#010x}, computed {:#010x}",
-            stored, computed
+            "Page CRC32 mismatch: stored {stored:#010x}, computed {computed:#010x}"
         )));
     }
     Ok(())
@@ -507,7 +505,7 @@ pub fn encode_bytes_prefix(bytes: &[u8]) -> u64 {
 #[inline]
 pub fn encode_decimal_sort_key(mantissa: i128, scale: u8) -> u64 {
     let (m, s) = normalize_decimal(mantissa, scale);
-    encode_f64((m as f64) / 10f64.powi(s as i32))
+    encode_f64((m as f64) / 10f64.powi(i32::from(s)))
 }
 
 /// Computes the canonical `v_sort` 64-bit order-preserving prefix for `AvetKey`.

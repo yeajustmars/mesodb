@@ -340,16 +340,15 @@ async fn test_blackbox_cas_and_cascading_retract_entity() {
 
     // Alice, Addr, and Detail (2-level component cascade) are all retracted
     let view = db.world_view();
-    assert!(view.now_scan_entity(alice_id).unwrap().is_empty());
-    assert!(view.now_scan_entity(addr_id).unwrap().is_empty());
-    assert!(view.now_scan_entity(det_id).unwrap().is_empty());
+    assert_eq!(view.now_scan_entity(alice_id).unwrap(), [] as [(u32, mesodb_core::Value); 0]);
+    assert_eq!(view.now_scan_entity(addr_id).unwrap(), [] as [(u32, mesodb_core::Value); 0]);
+    assert_eq!(view.now_scan_entity(det_id).unwrap(), [] as [(u32, mesodb_core::Value); 0]);
 
     // Incoming VAET ref (Follower -> Alice) is retracted while Follower & non-component Buddy survive
-    assert!(
+    assert_eq!(
         db.query_native("[:find ?e :where [?e :user/friend _]]")
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(), [] as [std::collections::HashMap<std::string::String, mesodb_core::Value>; 0]
     );
     let survivors = db
         .query_native("[:find ?e ?n :where [?e :user/name ?n]]")
@@ -369,7 +368,7 @@ async fn test_blackbox_cas_and_cascading_retract_entity() {
         .history_native(&format!("[:find ?n :where [{alice_id} :user/name ?n]]"))
         .await
         .unwrap();
-    assert!(!hist.is_empty());
+    assert_ne!(hist, [] as [std::collections::HashMap<std::string::String, mesodb_core::Value>; 0]);
 
     db.shutdown().await.unwrap();
 }
@@ -531,23 +530,20 @@ async fn test_blackbox_gdpr_evict_cross_tier() {
         db.evict(99).await.unwrap();
 
         // Live queries & full history show ZERO traces of Entity 99
-        assert!(
+        assert_eq!(
             db.query_native("[:find ?v :where [99 :user/name ?v]]")
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(), [] as [std::collections::HashMap<std::string::String, mesodb_core::Value>; 0]
         );
-        assert!(
+        assert_eq!(
             db.history_native("[:find ?v :where [99 :user/name ?v]]")
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(), [] as [std::collections::HashMap<std::string::String, mesodb_core::Value>; 0]
         );
-        assert!(
+        assert_eq!(
             db.query_native("[:find ?e :where [?e :user/friend 99]]")
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(), [] as [std::collections::HashMap<std::string::String, mesodb_core::Value>; 0]
         );
 
         // Tier-1 B+Tree & Bitmap snapshots show ZERO traces of Entity 99
@@ -556,14 +552,13 @@ async fn test_blackbox_gdpr_evict_cross_tier() {
         let a_tag = view.schema.get_id(":user/tag").unwrap();
         let a_friend = view.schema.get_id(":user/friend").unwrap();
 
-        assert!(view.eavt_index.scan_entity(99).unwrap().is_empty());
-        assert!(
+        assert_eq!(view.eavt_index.scan_entity(99).unwrap(), [] as [(u32, mesodb_core::Value); 0]);
+        assert_eq!(
             view.avet_index
                 .get_exact(a_email, &Value::String("erase99@gdpr.io".into()))
-                .unwrap()
-                .is_empty()
+                .unwrap(), [] as [u64; 0]
         );
-        assert!(view.vaet_index.get_all_reverse_refs(99).unwrap().is_empty());
+        assert_eq!(view.vaet_index.get_all_reverse_refs(99).unwrap(), [] as [(u32, u64); 0]);
         let bm = view
             .bitmap_index
             .get(a_tag, &Value::String("common".into()))
@@ -616,19 +611,17 @@ async fn test_blackbox_gdpr_evict_cross_tier() {
 
     // Reopen DB from disk: zero traces in query/history, survivors intact, unique email reusable
     let reopened = MesoDb::open(&wal_path, SchemaMap::new(), Config::default()).unwrap();
-    assert!(
+    assert_eq!(
         reopened
             .query_native("[:find ?v :where [99 :user/name ?v]]")
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(), [] as [std::collections::HashMap<std::string::String, mesodb_core::Value>; 0]
     );
-    assert!(
+    assert_eq!(
         reopened
             .history_native("[:find ?v :where [99 :user/name ?v]]")
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(), [] as [std::collections::HashMap<std::string::String, mesodb_core::Value>; 0]
     );
 
     let survivors = reopened
@@ -672,11 +665,10 @@ async fn test_blackbox_speculative_fork_isolated_from_live_evict() {
     db.evict(1).await.unwrap();
 
     // Live DB erased Entity 1, while pinned SpeculativeDb still sees Entity 1 cleanly
-    assert!(
+    assert_eq!(
         db.query_native("[:find ?n :where [1 :user/name ?n]]")
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(), [] as [std::collections::HashMap<std::string::String, mesodb_core::Value>; 0]
     );
     let spec_rows = pinned_spec
         .query_native("[:find ?n :where [1 :user/name ?n]]")
@@ -782,7 +774,7 @@ async fn test_blackbox_retract_range_and_legacy_fact_compat() {
         )
         .await
         .unwrap();
-    assert!(at_2100.is_empty());
+    assert_eq!(at_2100, [] as [std::collections::HashMap<std::string::String, mesodb_core::Value>; 0]);
 
     let at_2600 = db
         .query_native_with_options(

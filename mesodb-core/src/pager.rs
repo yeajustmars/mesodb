@@ -93,7 +93,7 @@ impl ReadPager {
             .checked_add(PAGE_SIZE)
             .ok_or_else(|| MesoError::CorruptedData("Page byte end overflow".into()))?;
         let page_bytes = self.mmap.get(offset..end).ok_or_else(|| {
-            MesoError::CorruptedData(format!("Mmap slice out of bounds for page_id {}", page_id))
+            MesoError::CorruptedData(format!("Mmap slice out of bounds for page_id {page_id}"))
         })?;
 
         if self.verify_crc {
@@ -114,8 +114,7 @@ impl ReadPager {
         let page_bytes = self.slice_data_page(page_id)?;
         let node: &NodePage<K> = bytemuck::try_from_bytes(page_bytes).map_err(|e| {
             MesoError::CorruptedData(format!(
-                "NodePage alignment or size error at page {}: {}",
-                page_id, e
+                "NodePage alignment or size error at page {page_id}: {e}"
             ))
         })?;
 
@@ -152,8 +151,7 @@ impl ReadPager {
         let page_bytes = self.slice_data_page(page_id)?;
         let overflow: &OverflowPage = bytemuck::try_from_bytes(page_bytes).map_err(|e| {
             MesoError::CorruptedData(format!(
-                "OverflowPage alignment or size error at page {}: {}",
-                page_id, e
+                "OverflowPage alignment or size error at page {page_id}: {e}"
             ))
         })?;
 
@@ -251,7 +249,7 @@ impl WritePager {
         Ok(())
     }
 
-    /// Reads an exact 4KB page from disk via `File` I/O (used for MetaPages 0 & 1 and FreeList chains).
+    /// Reads an exact 4KB page from disk via `File` I/O (used for `MetaPages` 0 & 1 and `FreeList` chains).
     pub fn read_page_bytes(
         &mut self,
         page_id: u32,

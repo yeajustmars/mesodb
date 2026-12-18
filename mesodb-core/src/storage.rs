@@ -212,8 +212,7 @@ impl<'a> BatchDecoder<'a> {
             Ok(Value::Bytes(self.v_bytes.value(idx).to_vec()))
         } else {
             Err(MesoError::CorruptedData(format!(
-                "All value columns are null at row {}",
-                idx
+                "All value columns are null at row {idx}"
             )))
         }
     }
@@ -234,8 +233,7 @@ impl<'a> BatchDecoder<'a> {
             || self.valid_to.is_null(idx)
         {
             return Err(MesoError::CorruptedData(format!(
-                "Unexpected null in non-nullable system column at row {}",
-                idx
+                "Unexpected null in non-nullable system column at row {idx}"
             )));
         }
 
@@ -479,7 +477,7 @@ fn write_parquet_rows(path: &Path, rows: Vec<DatomRow>, mark_sidecar_format: boo
 }
 
 /// Snapshot-isolated physical GDPR scrub for a Parquet file (and its `retract-*.parquet`
-/// sidecar, if present). Uses row-group ZoneMaps on `e` and `v_ref` to skip unaffected files.
+/// sidecar, if present). Uses row-group `ZoneMaps` on `e` and `v_ref` to skip unaffected files.
 ///
 /// - Returns `Unchanged` if no rows match `entity_id`.
 /// - Returns `Emptied` (writing no replacement file) if all rows are removed; the caller
@@ -819,8 +817,8 @@ impl BackgroundCompactor {
         let pq_dir = self.data_dir.join("parquet");
         fs::create_dir_all(&pq_dir)?;
 
-        let file_path = pq_dir.join(format!("part-{:012}.parquet", tx_id));
-        let tmp_path = pq_dir.join(format!("part-{:012}.parquet.tmp", tx_id));
+        let file_path = pq_dir.join(format!("part-{tx_id:012}.parquet"));
+        let tmp_path = pq_dir.join(format!("part-{tx_id:012}.parquet.tmp"));
 
         let mut rows = decode_batch_rows(&batch)?;
         rows.sort_unstable_by(flush_cmp);
@@ -843,10 +841,10 @@ impl BackgroundCompactor {
         let pq_dir = self.data_dir.join("parquet");
         fs::create_dir_all(&pq_dir)?;
 
-        let output_path = pq_dir.join(format!("compacted-{:012}.parquet", output_id));
-        let tmp_path = pq_dir.join(format!("compacted-{:012}.parquet.tmp", output_id));
-        let retract_output_path = pq_dir.join(format!("retract-{:012}.parquet", output_id));
-        let retract_tmp_path = pq_dir.join(format!("retract-{:012}.parquet.tmp", output_id));
+        let output_path = pq_dir.join(format!("compacted-{output_id:012}.parquet"));
+        let tmp_path = pq_dir.join(format!("compacted-{output_id:012}.parquet.tmp"));
+        let retract_output_path = pq_dir.join(format!("retract-{output_id:012}.parquet"));
+        let retract_tmp_path = pq_dir.join(format!("retract-{output_id:012}.parquet.tmp"));
 
         let many_set: AHashSet<AttributeId> = many_attr_ids.iter().copied().collect();
 
@@ -949,12 +947,9 @@ impl BackgroundCompactor {
 
             if !group_retractions.is_empty() {
                 group_retractions.sort_unstable_by(flush_cmp);
-                let rsink = match retract_sink.as_mut() {
-                    Some(s) => s,
-                    None => {
-                        retract_sink = Some(ChunkedParquetSink::create(&retract_tmp_path)?);
-                        retract_sink.as_mut().unwrap()
-                    }
+                let rsink = if let Some(s) = retract_sink.as_mut() { s } else {
+                    retract_sink = Some(ChunkedParquetSink::create(&retract_tmp_path)?);
+                    retract_sink.as_mut().unwrap()
                 };
                 for r in group_retractions.drain(..) {
                     rsink.push(r)?;

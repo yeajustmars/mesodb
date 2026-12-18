@@ -466,7 +466,7 @@ async fn test_flight_do_get_chunking_and_do_action_evict_collision_safe() {
             .into_inner(),
     )
     .await;
-    assert!(check_12345678.is_empty());
+    assert_eq!(check_12345678, [] as [arrow::array::RecordBatch; 0]);
 
     // Confirm entity 77 is still present before binary eviction
     let check_77_before = decode_batches(
@@ -510,7 +510,7 @@ async fn test_flight_do_get_chunking_and_do_action_evict_collision_safe() {
             .into_inner(),
     )
     .await;
-    assert!(check_77_after.is_empty());
+    assert_eq!(check_77_after, [] as [arrow::array::RecordBatch; 0]);
 
     env.shutdown().await;
 }

@@ -150,15 +150,13 @@ fn validate_file_header(header: &[u8; FILE_HEADER_LEN]) -> Result<(), MesoError>
     let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
     if version != BITMAP_VERSION {
         return Err(MesoError::CorruptedData(format!(
-            "Unsupported BitmapStore version: expected {}, got {}",
-            BITMAP_VERSION, version
+            "Unsupported BitmapStore version: expected {BITMAP_VERSION}, got {version}"
         )));
     }
     let flags = u32::from_le_bytes(header[12..16].try_into().unwrap());
     if flags != BITMAP_FLAGS {
         return Err(MesoError::CorruptedData(format!(
-            "Unsupported BitmapStore flags: expected {}, got {}",
-            BITMAP_FLAGS, flags
+            "Unsupported BitmapStore flags: expected {BITMAP_FLAGS}, got {flags}"
         )));
     }
     Ok(())
@@ -352,8 +350,7 @@ impl BitmapStore {
             (FILE_HEADER_LEN as u64, mmap)
         } else if file_len < FILE_HEADER_LEN as u64 {
             return Err(MesoError::CorruptedData(format!(
-                "BitmapStore file truncated inside header: {} bytes (< {})",
-                file_len, FILE_HEADER_LEN
+                "BitmapStore file truncated inside header: {file_len} bytes (< {FILE_HEADER_LEN})"
             )));
         } else {
             let mmap = unsafe { MmapOptions::new().map(&file).map_err(MesoError::Io)? };
@@ -536,8 +533,7 @@ impl BitmapStore {
                 .map_err(|_| MesoError::Serialization("Bitmap exceeds u32 max length".into()))?;
             if payload_len > MAX_BITMAP_BYTES {
                 return Err(MesoError::Serialization(format!(
-                    "Bitmap payload length {} exceeds MAX_BITMAP_BYTES ({})",
-                    payload_len, MAX_BITMAP_BYTES
+                    "Bitmap payload length {payload_len} exceeds MAX_BITMAP_BYTES ({MAX_BITMAP_BYTES})"
                 )));
             }
 
@@ -676,7 +672,7 @@ impl BitmapStore {
     pub fn evict_entity(&mut self, entity_id: EntityId) -> Result<(), MesoError> {
         let ref_val_hash = hash_value(&Value::Ref(entity_id));
 
-        for (&(_, val_hash), treemap) in self.dirty_bitmaps.iter_mut() {
+        for (&(_, val_hash), treemap) in &mut self.dirty_bitmaps {
             if val_hash == ref_val_hash {
                 treemap.clear();
             } else {

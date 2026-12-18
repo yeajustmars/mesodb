@@ -43,31 +43,31 @@ async fn test_phase5b_find_shapes_and_return_keys() {
     .unwrap();
 
     // Scalar `.` (hit)
-    let q_scalar_hit = r#"[:find ?n . :where [1 :user/name ?n]]"#;
+    let q_scalar_hit = r"[:find ?n . :where [1 :user/name ?n]]";
     assert_eq!(db.query_json(q_scalar_hit).await.unwrap(), "\"Alice\"");
     assert_eq!(db.query_edn(q_scalar_hit).await.unwrap(), "\"Alice\"");
 
     // Scalar `.` (empty -> null / nil)
-    let q_scalar_miss = r#"[:find ?n . :where [999 :user/name ?n]]"#;
+    let q_scalar_miss = r"[:find ?n . :where [999 :user/name ?n]]";
     assert_eq!(db.query_json(q_scalar_miss).await.unwrap(), "null");
     assert_eq!(db.query_edn(q_scalar_miss).await.unwrap(), "nil");
 
     // Collection `[?v ...]`
-    let q_coll = r#"[:find [?n ...] :where [?e :user/name ?n] :order-by [[?n :asc]]]"#;
+    let q_coll = r"[:find [?n ...] :where [?e :user/name ?n] :order-by [[?n :asc]]]";
     assert_eq!(db.query_json(q_coll).await.unwrap(), "[\"Alice\",\"Bob\"]");
     assert_eq!(db.query_edn(q_coll).await.unwrap(), "[\"Alice\" \"Bob\"]");
 
     // Tuple `[?a ?b]` (hit & empty)
-    let q_tuple_hit = r#"[:find [?n ?a] :where [1 :user/name ?n] [1 :user/age ?a]]"#;
+    let q_tuple_hit = r"[:find [?n ?a] :where [1 :user/name ?n] [1 :user/age ?a]]";
     assert_eq!(db.query_json(q_tuple_hit).await.unwrap(), "[\"Alice\",30]");
     assert_eq!(db.query_edn(q_tuple_hit).await.unwrap(), "[\"Alice\" 30]");
 
-    let q_tuple_miss = r#"[:find [?n ?a] :where [999 :user/name ?n] [999 :user/age ?a]]"#;
+    let q_tuple_miss = r"[:find [?n ?a] :where [999 :user/name ?n] [999 :user/age ?a]]";
     assert_eq!(db.query_json(q_tuple_miss).await.unwrap(), "null");
     assert_eq!(db.query_edn(q_tuple_miss).await.unwrap(), "nil");
 
     // `:keys`, `:strs`, `:syms` in JSON and EDN
-    let q_keys = r#"[:find ?n ?a :keys name age :where [1 :user/name ?n] [1 :user/age ?a]]"#;
+    let q_keys = r"[:find ?n ?a :keys name age :where [1 :user/name ?n] [1 :user/age ?a]]";
     assert_eq!(
         db.query_json(q_keys).await.unwrap(),
         "[{\"name\":\"Alice\",\"age\":30}]"
@@ -77,7 +77,7 @@ async fn test_phase5b_find_shapes_and_return_keys() {
         "[{:name \"Alice\" :age 30}]"
     );
 
-    let q_strs = r#"[:find ?n ?a :strs name age :where [1 :user/name ?n] [1 :user/age ?a]]"#;
+    let q_strs = r"[:find ?n ?a :strs name age :where [1 :user/name ?n] [1 :user/age ?a]]";
     assert_eq!(
         db.query_json(q_strs).await.unwrap(),
         "[{\"name\":\"Alice\",\"age\":30}]"
@@ -87,14 +87,14 @@ async fn test_phase5b_find_shapes_and_return_keys() {
         "[{\"name\" \"Alice\" \"age\" 30}]"
     );
 
-    let q_syms = r#"[:find ?n ?a :syms name age :where [1 :user/name ?n] [1 :user/age ?a]]"#;
+    let q_syms = r"[:find ?n ?a :syms name age :where [1 :user/name ?n] [1 :user/age ?a]]";
     assert_eq!(
         db.query_edn(q_syms).await.unwrap(),
         "[{name \"Alice\" age 30}]"
     );
 
     // Return keys arity mismatch must error cleanly
-    let q_bad_keys = r#"[:find ?n ?a :keys only_one :where [1 :user/name ?n] [1 :user/age ?a]]"#;
+    let q_bad_keys = r"[:find ?n ?a :keys only_one :where [1 :user/name ?n] [1 :user/age ?a]]";
     assert!(db.query_json(q_bad_keys).await.is_err());
 
     db.shutdown().await.unwrap();
@@ -112,17 +112,17 @@ async fn test_phase5b_with_semantics_ram_and_flushed() {
         .unwrap();
 
     db.transact_edn(
-        r#"[
+        r"[
             {:db/id 1 :order/total 50}
             {:db/id 2 :order/total 50}
-        ]"#,
+        ]",
     )
     .await
     .unwrap();
 
-    let q_without_with = r#"[:find (sum ?t) . :where [?o :order/total ?t]]"#;
-    let q_with_o = r#"[:find (sum ?t) . :with ?o :where [?o :order/total ?t]]"#;
-    let q_bag_with = r#"[:find ?t :with ?o :where [?o :order/total ?t]]"#;
+    let q_without_with = r"[:find (sum ?t) . :where [?o :order/total ?t]]";
+    let q_with_o = r"[:find (sum ?t) . :with ?o :where [?o :order/total ?t]]";
+    let q_bag_with = r"[:find ?t :with ?o :where [?o :order/total ?t]]";
 
     // Verify in RAM before flush
     assert_eq!(db.query_json(q_without_with).await.unwrap(), "50");
@@ -134,7 +134,7 @@ async fn test_phase5b_with_semantics_ram_and_flushed() {
     assert_eq!(db.query_json(q_without_with).await.unwrap(), "50");
     assert_eq!(db.query_json(q_with_o).await.unwrap(), "100");
     assert_eq!(
-        db.query_json(r#"[:find (sum ?t) :where [?o :order/total ?t]]"#)
+        db.query_json(r"[:find (sum ?t) :where [?o :order/total ?t]]")
             .await
             .unwrap(),
         "[{\"sum_t\":50}]"
@@ -175,13 +175,13 @@ async fn test_phase5b_modifiers_builtins_literals_aggregates_and_timeout() {
     .unwrap();
 
     // :order-by + :limit + :offset (including non-projected `:order-by` on Collection shape)
-    let q_page = r#"
+    let q_page = r"
         [:find [?name ...]
          :where [?e :user/name ?name] [?e :user/age ?age]
          :order-by [[?age :desc]]
          :limit 2
          :offset 1]
-    "#;
+    ";
     assert_eq!(db.query_json(q_page).await.unwrap(), "[\"Dana\",\"Alice\"]");
 
     // `(or (and ...) ...)`
@@ -212,24 +212,24 @@ async fn test_phase5b_modifiers_builtins_literals_aggregates_and_timeout() {
         "[{\"name\":\"Alice\",\"nick\":\"Ali\"},{\"name\":\"Bob\",\"nick\":\"N/A\"},{\"name\":\"Charlie\",\"nick\":\"N/A\"},{\"name\":\"Dana\",\"nick\":\"N/A\"}]"
     );
 
-    let q_get_some = r#"
+    let q_get_some = r"
         [:find [?attr ?v]
          :where
          [2 :user/name _]
          [(get-some $ 2 :user/nick :user/name) [?attr ?v]]]
-    "#;
+    ";
     assert_eq!(
         db.query_json(q_get_some).await.unwrap(),
         "[\":user/name\",\"Bob\"]"
     );
 
-    let q_missing = r#"
+    let q_missing = r"
         [:find [?name ...]
          :where
          [?e :user/name ?name]
          [(missing? $ ?e :user/tag)]
          :order-by [[?name :asc]]]
-    "#;
+    ";
     assert_eq!(
         db.query_json(q_missing).await.unwrap(),
         "[\"Bob\",\"Charlie\",\"Dana\"]"
@@ -272,22 +272,22 @@ async fn test_phase5b_modifiers_builtins_literals_aggregates_and_timeout() {
         "[{\"k\":1,\"v\":\"héllo\",\"sub\":\"hé\",\"m\":1},{\"k\":2,\"v\":\"world\",\"sub\":\"wo\",\"m\":0}]"
     );
 
-    let q_coll_ground = r#"
+    let q_coll_ground = r"
         [:find [?x ...]
          :where
          [(ground [10 20 30]) [?x ...]]
          :order-by [[?x :asc]]]
-    "#;
+    ";
     assert_eq!(db.query_json(q_coll_ground).await.unwrap(), "[10,20,30]");
 
     // Aggregates: `median`, `count-distinct`, `variance`, `stddev`, `distinct`, `min n`, `max n`, `sample n`
-    let q_aggs = r#"
+    let q_aggs = r"
         [:find (median ?age) (count-distinct ?role) (min 2 ?age) (max 2 ?age) (sample 2 ?age)
          :keys med roles top_min top_max samp
          :where
          [?e :user/age ?age]
          [?e :user/role ?role]]
-    "#;
+    ";
     let agg_rows = db.query_native(q_aggs).await.unwrap();
     assert_eq!(agg_rows.len(), 1);
     // Ages = [20, 30, 35, 40] -> median = 32.5, distinct roles = 3 (eng, mgr, ops)
@@ -307,14 +307,14 @@ async fn test_phase5b_modifiers_builtins_literals_aggregates_and_timeout() {
     }
 
     // Grouped `median` across odd (1-row) and even (2-row) Int64 groups must remain homogeneous Float64
-    let q_grouped_med = r#"
+    let q_grouped_med = r"
         [:find ?role (median ?age) (variance ?age) (stddev ?age)
          :keys role med var sd
          :where
          [?e :user/role ?role]
          [?e :user/age ?age]
          :order-by [[?role :asc]]]
-    "#;
+    ";
     let g_rows = db.query_native(q_grouped_med).await.unwrap();
     assert_eq!(g_rows.len(), 3);
     assert_eq!(g_rows[0].get("med"), Some(&Value::Float64(25.0))); // eng: [20, 30] -> 25.0
@@ -362,11 +362,11 @@ async fn test_phase5b_multi_db_diff_rules_input_and_nested_subquery() {
 
     // Speculative fork raising Bob's salary to 160 and adding a JIT `:emp/bonus` attribute
     let spec = db
-        .with_edn(r#"[[:db/add 2 :emp/salary 160] [:db/add 2 :emp/bonus 25]]"#)
+        .with_edn(r"[[:db/add 2 :emp/salary 160] [:db/add 2 :emp/bonus 25]]")
         .unwrap();
 
     // Cross-DB diff via `:in $ $spec`
-    let q_diff = r#"
+    let q_diff = r"
         [:find ?name ?old_s ?new_s ?bonus
          :keys name old_salary new_salary bonus
          :in $ $spec
@@ -376,7 +376,7 @@ async fn test_phase5b_multi_db_diff_rules_input_and_nested_subquery() {
          [$spec ?e :emp/salary ?new_s]
          [$spec ?e :emp/bonus ?bonus]
          [(not= ?old_s ?new_s)]]
-    "#;
+    ";
     let diff_json = db
         .query_json_with_options(
             q_diff,
@@ -393,14 +393,14 @@ async fn test_phase5b_multi_db_diff_rules_input_and_nested_subquery() {
     );
 
     // Explicit positional `$1 $2` multi-DB query
-    let q_d1_d2 = r#"
+    let q_d1_d2 = r"
         [:find ?s1 ?s2
          :keys live spec
          :in $1 $2
          :where
          [$1 2 :emp/salary ?s1]
          [$2 2 :emp/salary ?s2]]
-    "#;
+    ";
     let d1_d2_json = db
         .query_json_with_options(
             q_d1_d2,
@@ -417,15 +417,15 @@ async fn test_phase5b_multi_db_diff_rules_input_and_nested_subquery() {
     assert_eq!(d1_d2_json, "[{\"live\":120,\"spec\":160}]");
 
     // `%` ruleset binding via `QueryInput::Rules`
-    let q_rules = r#"
+    let q_rules = r"
         [:find [?name ...]
          :in $ %
          :where
          (high-earner ?e)
          [?e :emp/name ?name]
          :order-by [[?name :asc]]]
-    "#;
-    let rules_str = r#"[[(high-earner ?e) [?e :emp/salary ?s] [(>= ?s 140)]]]"#;
+    ";
+    let rules_str = r"[[(high-earner ?e) [?e :emp/salary ?s] [(>= ?s 140)]]]";
     let rules_json = db
         .query_json_with_options(
             q_rules,
@@ -439,7 +439,7 @@ async fn test_phase5b_multi_db_diff_rules_input_and_nested_subquery() {
     assert_eq!(rules_json, "[\"Alice\",\"Dana\"]");
 
     // Correlated nested `(q ...)` subquery: find top earner(s) per department
-    let q_sub = r#"
+    let q_sub = r"
         [:find ?dept ?name ?max_s
          :keys dept name max_salary
          :where
@@ -455,7 +455,7 @@ async fn test_phase5b_multi_db_diff_rules_input_and_nested_subquery() {
           [[?max_s]]]
          [(= ?s ?max_s)]
          :order-by [[?dept :asc]]]
-    "#;
+    ";
     let sub_json = db.query_json(q_sub).await.unwrap();
     assert_eq!(
         sub_json,

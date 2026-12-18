@@ -69,8 +69,7 @@ fn validate_wal_header(file: &mut File) -> Result<()> {
     let file_len = file.metadata()?.len();
     if file_len < WAL_HEADER_LEN {
         return Err(MesoError::CorruptedData(format!(
-            "WAL file truncated before 16-byte header (len={})",
-            file_len
+            "WAL file truncated before 16-byte header (len={file_len})"
         )));
     }
 
@@ -85,8 +84,7 @@ fn validate_wal_header(file: &mut File) -> Result<()> {
     let version = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
     if version != WAL_VERSION {
         return Err(MesoError::CorruptedData(format!(
-            "Unsupported WAL version: expected {}, found {}",
-            WAL_VERSION, version
+            "Unsupported WAL version: expected {WAL_VERSION}, found {version}"
         )));
     }
 
@@ -173,7 +171,7 @@ impl Wal {
 
                         loop {
                             tokio::select! {
-                                _ = &mut sleep => break,
+                                () = &mut sleep => break,
                                 msg_opt = sync_rx.recv() => {
                                     match msg_opt {
                                         Some(WalMessage::Sync(r)) => {
@@ -284,8 +282,7 @@ impl Wal {
             let current_pos = self.file.stream_position()?;
             if len == 0 || len > MAX_WAL_FRAME_BYTES || u64::from(len) > (file_len - current_pos) {
                 eprintln!(
-                    "WAL Recovery: Found invalid frame length {}, stopping.",
-                    len
+                    "WAL Recovery: Found invalid frame length {len}, stopping."
                 );
                 break;
             }
@@ -298,21 +295,17 @@ impl Wal {
             let actual_crc = crc32fast::hash(&buffer);
             if actual_crc != expected_crc {
                 eprintln!(
-                    "WAL Recovery: CRC32 mismatch (expected {:#010x}, actual {:#010x}), stopping.",
-                    expected_crc, actual_crc
+                    "WAL Recovery: CRC32 mismatch (expected {expected_crc:#010x}, actual {actual_crc:#010x}), stopping."
                 );
                 break;
             }
 
-            match rkyv::from_bytes::<WalEntry, rkyv::rancor::Error>(&buffer) {
-                Ok(entry) => {
-                    all_entries.push(entry);
-                    last_valid_offset = self.file.stream_position()?;
-                }
-                Err(_) => {
-                    eprintln!("WAL Recovery: Failed to deserialize entry, stopping.");
-                    break;
-                }
+            if let Ok(entry) = rkyv::from_bytes::<WalEntry, rkyv::rancor::Error>(&buffer) {
+                all_entries.push(entry);
+                last_valid_offset = self.file.stream_position()?;
+            } else {
+                eprintln!("WAL Recovery: Failed to deserialize entry, stopping.");
+                break;
             }
         }
 
@@ -364,8 +357,8 @@ impl Wal {
     }
 
     /// Checkpoints the WAL by rewriting it.
-    /// Drops any DataBatch with a transaction ID <= `safe_tx_id`.
-    /// Retains all SchemaMutations and newer DataBatches.
+    /// Drops any `DataBatch` with a transaction ID <= `safe_tx_id`.
+    /// Retains all `SchemaMutations` and newer `DataBatches`.
     pub fn checkpoint(&mut self, safe_tx_id: u64) -> Result<()> {
         let entries = self.recover()?;
         let mut retained = Vec::new();
@@ -413,8 +406,6 @@ impl Wal {
 
     pub fn data_dir(&self) -> PathBuf {
         self.path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."))
+            .parent().map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf)
     }
 }

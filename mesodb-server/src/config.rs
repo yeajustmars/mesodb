@@ -38,7 +38,7 @@ pub struct CliArgs {
     #[arg(short = 'c', long)]
     pub config: Option<PathBuf>,
 
-    /// Directory where MesoDB stores WAL, indexes, and Parquet files.
+    /// Directory where `MesoDB` stores WAL, indexes, and Parquet files.
     #[arg(long)]
     pub data_dir: Option<PathBuf>,
 
@@ -534,18 +534,18 @@ allow_jit_schema = false
     #[test]
     fn test_effective_timeout_clamping() {
         let cfg = ServerConfig::default();
-        assert_eq!(cfg.effective_timeout(None), Duration::from_millis(30_000));
+        assert_eq!(cfg.effective_timeout(None), Duration::from_secs(30));
         assert_eq!(
             cfg.effective_timeout(Some(5_000)),
             Duration::from_millis(5_000)
         );
         assert_eq!(
             cfg.effective_timeout(Some(999_999)),
-            Duration::from_millis(30_000)
+            Duration::from_secs(30)
         );
         assert_eq!(
             cfg.effective_timeout(Some(0)),
-            Duration::from_millis(30_000)
+            Duration::from_secs(30)
         );
     }
 }

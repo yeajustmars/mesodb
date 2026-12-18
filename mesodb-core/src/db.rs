@@ -491,11 +491,11 @@ pub struct MesoDb {
     _dir_lock: DirLock,
     /// The transactor is the single writer, guarded by a Tokio Mutex.
     transactor: Arc<Mutex<Transactor>>,
-    /// The WorldView is an atomic pointer. Swapping it takes nanoseconds.
+    /// The `WorldView` is an atomic pointer. Swapping it takes nanoseconds.
     world_view: Arc<RwLock<Arc<WorldView>>>,
     /// Accumulates un-flushed batches until row or byte thresholds are reached.
     pending_flush: Arc<parking_lot::Mutex<PendingFlush>>,
-    /// The channel to send commands and sealed MemTable batches to the background worker.
+    /// The channel to send commands and sealed `MemTable` batches to the background worker.
     flush_tx: mpsc::Sender<WorkerCommand>,
 }
 
@@ -1281,14 +1281,12 @@ impl MesoDb {
                             }
                             if let Err(e) = tx_guard.wal.checkpoint(max_tx_id) {
                                 eprintln!(
-                                    "Warning: WAL checkpoint failed at Tx {}: {:?}",
-                                    max_tx_id, e
+                                    "Warning: WAL checkpoint failed at Tx {max_tx_id}: {e:?}"
                                 );
                             }
                         } else if let Err(ref e) = step_res {
                             eprintln!(
-                                "Error flushing Tx {}; retaining RAM batches: {:?}",
-                                max_tx_id, e
+                                "Error flushing Tx {max_tx_id}; retaining RAM batches: {e:?}"
                             );
                         }
 
@@ -1313,8 +1311,7 @@ impl MesoDb {
                                 Ok(None) => {}
                                 Err(e) => {
                                     eprintln!(
-                                        "Background compaction failed for Tx {}: {:?}",
-                                        last_flushed_tx_id, e
+                                        "Background compaction failed for Tx {last_flushed_tx_id}: {e:?}"
                                     );
                                 }
                             }
@@ -1899,7 +1896,7 @@ impl MesoDb {
         self.execute(facts, Some(custom_now)).await
     }
 
-    /// Expressive Datomic/XTDB transaction supporting TempIDs, Lookup Refs,
+    /// Expressive Datomic/XTDB transaction supporting `TempIDs`, Lookup Refs,
     /// `:db.unique/identity` upserts, CAS (including `nil`), cascading `RetractEntity`,
     /// and `RetractRange`.
     pub async fn transact_ops(&self, ops: Vec<TxOp>) -> Result<TxReport> {
@@ -2102,7 +2099,7 @@ impl MesoDb {
         Ok(sealed_batches)
     }
 
-    /// DRY helper that handles the lock, the transaction, and the lock-free WorldView pointer swap.
+    /// DRY helper that handles the lock, the transaction, and the lock-free `WorldView` pointer swap.
     async fn execute(&self, facts: Vec<Fact>, custom_now: Option<i64>) -> Result<TxReport> {
         let (report, sync_rx, sealed_batches) = {
             let mut tx = self.transactor.lock().await;
@@ -2297,7 +2294,7 @@ impl MesoDb {
         }))
     }
 
-    /// Forces all pending RAM batches to flush to disk and updates all Tier-1 quartet indexes + BitmapStore.
+    /// Forces all pending RAM batches to flush to disk and updates all Tier-1 quartet indexes + `BitmapStore`.
     pub async fn flush(&self) -> Result<()> {
         let payload = self.seal_pending_flush()?;
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -2406,7 +2403,7 @@ impl MesoDb {
     }
 
     /// Physically erases all traces of `entity_id` (and incoming references pointing to it)
-    /// across every storage tier: WAL, Transactor indices, Quartet B+Trees, BitmapStore,
+    /// across every storage tier: WAL, Transactor indices, Quartet B+Trees, `BitmapStore`,
     /// `now_vt.idx`, and Parquet files (including retraction sidecars).
     pub async fn evict(&self, entity_id: EntityId) -> Result<()> {
         self.flush().await?;
@@ -2721,7 +2718,26 @@ impl WorldView {
             return Ok(treemap);
         }
 
-        if !is_many {
+        if is_many {
+            let h = hash_value(v);
+            for (&(_, e, key_h), opt_val) in self
+                .ram_overlay
+                .aevt
+                .range((a, 0, 0)..=(a, u64::MAX, u128::MAX))
+            {
+                if key_h == h {
+                    match opt_val {
+                        Some(val) if val == v => {
+                            treemap.insert(e);
+                        }
+                        None => {
+                            treemap.remove(e);
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        } else {
             if !treemap.is_empty() {
                 if treemap.len() <= (self.ram_overlay.eavt.len() as u64) {
                     let to_remove: Vec<EntityId> = treemap
@@ -2763,25 +2779,6 @@ impl WorldView {
                     treemap.insert(e);
                 } else {
                     treemap.remove(e);
-                }
-            }
-        } else {
-            let h = hash_value(v);
-            for (&(_, e, key_h), opt_val) in self
-                .ram_overlay
-                .aevt
-                .range((a, 0, 0)..=(a, u64::MAX, u128::MAX))
-            {
-                if key_h == h {
-                    match opt_val {
-                        Some(val) if val == v => {
-                            treemap.insert(e);
-                        }
-                        None => {
-                            treemap.remove(e);
-                        }
-                        Some(_) => {}
-                    }
                 }
             }
         }
@@ -2919,33 +2916,30 @@ impl WorldView {
         let mut di = 0usize;
         while di < disk_vec.len() {
             let de = disk_vec[di];
-            match ram_iter.peek() {
-                Some(&(&(_, _, _, re), opt_v)) => {
-                    let is_match = opt_v.as_ref() == Some(v);
-                    match de.cmp(&re) {
-                        std::cmp::Ordering::Less => {
-                            out.push(de);
-                            di += 1;
+            if let Some(&(&(_, _, _, re), opt_v)) = ram_iter.peek() {
+                let is_match = opt_v.as_ref() == Some(v);
+                match de.cmp(&re) {
+                    std::cmp::Ordering::Less => {
+                        out.push(de);
+                        di += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if is_match {
+                            out.push(re);
                         }
-                        std::cmp::Ordering::Equal => {
-                            if is_match {
-                                out.push(re);
-                            }
-                            di += 1;
-                            ram_iter.next();
+                        di += 1;
+                        ram_iter.next();
+                    }
+                    std::cmp::Ordering::Greater => {
+                        if is_match {
+                            out.push(re);
                         }
-                        std::cmp::Ordering::Greater => {
-                            if is_match {
-                                out.push(re);
-                            }
-                            ram_iter.next();
-                        }
+                        ram_iter.next();
                     }
                 }
-                None => {
-                    out.extend_from_slice(&disk_vec[di..]);
-                    return Ok(out);
-                }
+            } else {
+                out.extend_from_slice(&disk_vec[di..]);
+                return Ok(out);
             }
         }
         for (&(_, _, _, re), opt_v) in ram_iter {
@@ -3050,30 +3044,27 @@ impl WorldView {
         let mut di = 0usize;
         while di < disk_vec.len() {
             let de = disk_vec[di];
-            match ram_iter.peek() {
-                Some(&(&(_, _, re), &is_live)) => match de.cmp(&re) {
-                    std::cmp::Ordering::Less => {
-                        out.push(de);
-                        di += 1;
-                    }
-                    std::cmp::Ordering::Equal => {
-                        if is_live {
-                            out.push(re);
-                        }
-                        di += 1;
-                        ram_iter.next();
-                    }
-                    std::cmp::Ordering::Greater => {
-                        if is_live {
-                            out.push(re);
-                        }
-                        ram_iter.next();
-                    }
-                },
-                None => {
-                    out.extend_from_slice(&disk_vec[di..]);
-                    return Ok(());
+            if let Some(&(&(_, _, re), &is_live)) = ram_iter.peek() { match de.cmp(&re) {
+                std::cmp::Ordering::Less => {
+                    out.push(de);
+                    di += 1;
                 }
+                std::cmp::Ordering::Equal => {
+                    if is_live {
+                        out.push(re);
+                    }
+                    di += 1;
+                    ram_iter.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    if is_live {
+                        out.push(re);
+                    }
+                    ram_iter.next();
+                }
+            } } else {
+                out.extend_from_slice(&disk_vec[di..]);
+                return Ok(());
             }
         }
         for (&(_, _, re), &is_live) in ram_iter {

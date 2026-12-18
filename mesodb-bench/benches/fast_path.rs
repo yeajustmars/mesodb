@@ -34,7 +34,7 @@ fn setup_fast_path_db(dir: &TempDir, num_entities: usize) -> Arc<MesoDb> {
         facts.push(Fact {
             e,
             ident: ":user/name".into(),
-            v: Value::String(format!("User_{}", i)),
+            v: Value::String(format!("User_{i}")),
             op: true,
             cas_old_v: None,
             valid_time: None,
@@ -81,11 +81,11 @@ fn bench_fast_path(c: &mut Criterion) {
 
     // 1. Tier 1 Fast-Path Single Entity Pull (O(1) Lock-Free B-Tree Read)
     group.bench_function("Tier 1/Fast-Path Single Entity Pull", |b| {
-        let query = r#"
+        let query = r"
             [:find (pull ?e [:user/name :user/age])
              :where [(ground 500) ?e]
                     [?e :user/name _]]
-            "#;
+            ";
         b.to_async(&rt).iter(|| async {
             let res = db.query_json(black_box(query)).await.unwrap();
             black_box(res);
@@ -94,7 +94,7 @@ fn bench_fast_path(c: &mut Criterion) {
 
     // 2. Tier 1 Fast-Path Multi-Attribute EAV Lookup
     group.bench_function("Tier 1/Fast-Path Multi-Attribute Lookup", |b| {
-        let query = r#"[:find ?n ?a :where [500 :user/name ?n] [500 :user/age ?a]]"#;
+        let query = r"[:find ?n ?a :where [500 :user/name ?n] [500 :user/age ?a]]";
         b.to_async(&rt).iter(|| async {
             let res = db.query(black_box(query)).await.unwrap();
             black_box(res);
@@ -146,7 +146,7 @@ fn bench_fast_path(c: &mut Criterion) {
 
     // 6. Pattern 6: Entity ID Range Scan
     group.bench_function("Tier 1/Fast-Path Entity Range Scan", |b| {
-        let query = r#"[:find ?n :where [?e :user/name ?n] [(>= ?e 1000)] [(<= ?e 2000)]]"#;
+        let query = r"[:find ?n :where [?e :user/name ?n] [(>= ?e 1000)] [(<= ?e 2000)]]";
         b.to_async(&rt).iter(|| async {
             let res = db.query(black_box(query)).await.unwrap();
             black_box(res);
@@ -155,7 +155,7 @@ fn bench_fast_path(c: &mut Criterion) {
 
     // 7. Pattern 7: Value Range Scan (AvtIndex)
     group.bench_function("Tier 3/Fast-Path Value Range Scan", |b| {
-        let query = r#"[:find ?e :where [?e :user/age ?age] [(>= ?age 30)] [(<= ?age 40)]]"#;
+        let query = r"[:find ?e :where [?e :user/age ?age] [(>= ?age 30)] [(<= ?age 40)]]";
         b.to_async(&rt).iter(|| async {
             let res = db.query(black_box(query)).await.unwrap();
             black_box(res);
@@ -187,7 +187,7 @@ fn bench_fast_path(c: &mut Criterion) {
     });
 
     group.bench_function("Tier 1/Live RAM Overlay Point Lookup (Unflushed)", |b| {
-        let query = r#"[:find ?n ?a :where [500 :user/name ?n] [500 :user/age ?a]]"#;
+        let query = r"[:find ?n ?a :where [500 :user/name ?n] [500 :user/age ?a]]";
         b.to_async(&rt).iter(|| async {
             let res = db.query(black_box(query)).await.unwrap();
             black_box(res);

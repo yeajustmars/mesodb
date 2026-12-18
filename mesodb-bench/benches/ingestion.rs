@@ -114,7 +114,7 @@ fn bench_ingestion(c: &mut Criterion) {
                 update_facts.push(Fact {
                     e: i as u64,
                     ident: ":sensor/reading".into(),
-                    v: Value::Float64(50.0 + loop_counter + (i as f64 * 0.1)),
+                    v: Value::Float64(50.0 + loop_counter + (f64::from(i) * 0.1)),
                     op: true,
                     cas_old_v: None,
                     valid_time: None,
@@ -143,7 +143,7 @@ fn bench_ingestion(c: &mut Criterion) {
             let db_clone = db.clone();
             let running_clone = keep_running.clone();
             reader_handles.push(rt.spawn(async move {
-                let query = r#"[:find (count ?e) :where [?e :sensor/id ?id]]"#;
+                let query = r"[:find (count ?e) :where [?e :sensor/id ?id]]";
                 while running_clone.load(std::sync::atomic::Ordering::Relaxed) {
                     let _ = db_clone.query(query).await;
                 }

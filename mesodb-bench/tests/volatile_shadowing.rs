@@ -97,7 +97,7 @@ async fn test_total_eclipse_masking() {
     .unwrap();
 
     // 3. Query the engine. The NOT EXISTS mask MUST completely block the Parquet rows.
-    let query = r#"[:find ?name ?age :where [1 :user/name ?name] [1 :user/age ?age]]"#;
+    let query = r"[:find ?name ?age :where [1 :user/name ?name] [1 :user/age ?age]]";
     let results = db.query_native(query).await.unwrap();
 
     assert_eq!(
@@ -164,7 +164,7 @@ async fn test_partial_eclipse_merge() {
     .unwrap();
 
     // 3. Query all attributes. The engine must seamlessly merge the RAM age with the Disk name & status.
-    let query = r#"[:find ?name ?age ?status :where [2 :user/name ?name] [2 :user/age ?age] [2 :user/status ?status]]"#;
+    let query = r"[:find ?name ?age ?status :where [2 :user/name ?name] [2 :user/age ?age] [2 :user/status ?status]]";
     let results = db.query_native(query).await.unwrap();
 
     assert_eq!(
@@ -235,7 +235,7 @@ async fn test_explicit_flush_and_retract_eclipse() {
 
     // 3. Compacted :user/name must be eclipsed by the RAM retraction
     let name_results = db
-        .query_native(r#"[:find ?name :where [3 :user/name ?name]]"#)
+        .query_native(r"[:find ?name :where [3 :user/name ?name]]")
         .await
         .unwrap();
     assert!(
@@ -245,7 +245,7 @@ async fn test_explicit_flush_and_retract_eclipse() {
 
     // 4. Untouched compacted :user/age must remain visible
     let age_results = db
-        .query_native(r#"[:find ?age :where [3 :user/age ?age]]"#)
+        .query_native(r"[:find ?age :where [3 :user/age ?age]]")
         .await
         .unwrap();
     assert_eq!(age_results.len(), 1);

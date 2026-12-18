@@ -706,13 +706,10 @@ fn parse_entity_map(
         }
     }
 
-    let e = match entity_ref {
-        Some(er) => er,
-        None => {
-            let id = *anon_counter;
-            *anon_counter += 1;
-            EntityRef::TempId(format!("__anon_{id}"))
-        }
+    let e = if let Some(er) = entity_ref { er } else {
+        let id = *anon_counter;
+        *anon_counter += 1;
+        EntityRef::TempId(format!("__anon_{id}"))
     };
 
     // Emit nested child entity ops before parent assertions for clean ordering & transitive upserts.

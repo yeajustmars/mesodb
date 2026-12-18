@@ -243,7 +243,7 @@ impl CachedParquetFile {
         })
     }
 
-    /// Loads Thrift footer metadata and file-wide ZoneMaps once, including any companion
+    /// Loads Thrift footer metadata and file-wide `ZoneMaps` once, including any companion
     /// `retract-*.parquet` sidecar file for compacted Parquet files.
     pub fn open(path: PathBuf) -> Result<Self> {
         let mut cached = Self::load_single(path)?;
@@ -256,7 +256,7 @@ impl CachedParquetFile {
         Ok(cached)
     }
 
-    /// Fast pre-open file-level ZoneMap check (nanoseconds, zero syscalls).
+    /// Fast pre-open file-level `ZoneMap` check (nanoseconds, zero syscalls).
     #[inline]
     pub fn may_match(&self, filter: &ScanFilter) -> bool {
         if self.total_rows == 0 {
@@ -338,8 +338,7 @@ pub(crate) fn resolve_local_col(needed_cols: &[usize], root_col: usize) -> Resul
     );
     needed_cols.binary_search(&root_col).map_err(|_| {
         MesoError::CorruptedData(format!(
-            "Root column {} missing from ProjectionMask columns {:?}",
-            root_col, needed_cols
+            "Root column {root_col} missing from ProjectionMask columns {needed_cols:?}"
         ))
     })
 }
@@ -368,8 +367,8 @@ pub(crate) fn downcast_local_col<'a, T: 'static>(
     })
 }
 
-/// Opens a cached Parquet file after file-level ZoneMap pruning, applies RowGroup ZoneMap +
-/// SBBF BloomFilter (`COL_E`, `COL_A`) pruning, and attaches an optional `ProjectionMask`
+/// Opens a cached Parquet file after file-level `ZoneMap` pruning, applies `RowGroup` `ZoneMap` +
+/// SBBF `BloomFilter` (`COL_E`, `COL_A`) pruning, and attaches an optional `ProjectionMask`
 /// without `RowFilter`.
 pub(crate) fn open_cached_reader(
     cached: &CachedParquetFile,
@@ -523,8 +522,7 @@ impl<'a> ProjectedValueCol<'a> {
             Self::Bool(arr) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_bool value at row {}",
-                        idx
+                        "Null v_bool value at row {idx}"
                     )));
                 }
                 Ok(Value::Boolean(arr.value(idx)))
@@ -532,8 +530,7 @@ impl<'a> ProjectedValueCol<'a> {
             Self::Int64(arr) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_int value at row {}",
-                        idx
+                        "Null v_int value at row {idx}"
                     )));
                 }
                 Ok(Value::Int64(arr.value(idx)))
@@ -541,8 +538,7 @@ impl<'a> ProjectedValueCol<'a> {
             Self::Float64(arr) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_float value at row {}",
-                        idx
+                        "Null v_float value at row {idx}"
                     )));
                 }
                 Ok(Value::Float64(canonicalize_f64(arr.value(idx))))
@@ -550,8 +546,7 @@ impl<'a> ProjectedValueCol<'a> {
             Self::String(arr) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_str value at row {}",
-                        idx
+                        "Null v_str value at row {idx}"
                     )));
                 }
                 Ok(Value::String(arr.value(idx).to_string()))
@@ -559,8 +554,7 @@ impl<'a> ProjectedValueCol<'a> {
             Self::Ref(arr) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_ref value at row {}",
-                        idx
+                        "Null v_ref value at row {idx}"
                     )));
                 }
                 Ok(Value::Ref(arr.value(idx)))
@@ -568,8 +562,7 @@ impl<'a> ProjectedValueCol<'a> {
             Self::Timestamp(arr) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_time value at row {}",
-                        idx
+                        "Null v_time value at row {idx}"
                     )));
                 }
                 Ok(Value::Timestamp(arr.value(idx)))
@@ -577,8 +570,7 @@ impl<'a> ProjectedValueCol<'a> {
             Self::Uuid(arr) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_uuid value at row {}",
-                        idx
+                        "Null v_uuid value at row {idx}"
                     )));
                 }
                 let raw = arr.value(idx);
@@ -594,8 +586,7 @@ impl<'a> ProjectedValueCol<'a> {
             Self::Keyword(arr) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_kw value at row {}",
-                        idx
+                        "Null v_kw value at row {idx}"
                     )));
                 }
                 Ok(Value::Keyword(arr.value(idx).to_string()))
@@ -603,8 +594,7 @@ impl<'a> ProjectedValueCol<'a> {
             Self::Decimal(arr) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_dec value at row {}",
-                        idx
+                        "Null v_dec value at row {idx}"
                     )));
                 }
                 let (mantissa, scale) = decode_decimal_bytes(arr.value(idx))?;
@@ -613,8 +603,7 @@ impl<'a> ProjectedValueCol<'a> {
             Self::Bytes(arr) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_bytes value at row {}",
-                        idx
+                        "Null v_bytes value at row {idx}"
                     )));
                 }
                 Ok(Value::Bytes(arr.value(idx).to_vec()))
@@ -628,8 +617,7 @@ impl<'a> ProjectedValueCol<'a> {
             (Self::Bool(arr), Value::Boolean(b)) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_bool value at row {}",
-                        idx
+                        "Null v_bool value at row {idx}"
                     )));
                 }
                 Ok(arr.value(idx) == *b)
@@ -637,8 +625,7 @@ impl<'a> ProjectedValueCol<'a> {
             (Self::Int64(arr), Value::Int64(i)) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_int value at row {}",
-                        idx
+                        "Null v_int value at row {idx}"
                     )));
                 }
                 Ok(arr.value(idx) == *i)
@@ -646,8 +633,7 @@ impl<'a> ProjectedValueCol<'a> {
             (Self::Float64(arr), Value::Float64(f)) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_float value at row {}",
-                        idx
+                        "Null v_float value at row {idx}"
                     )));
                 }
                 Ok(canonicalize_f64(arr.value(idx)).to_bits() == canonicalize_f64(*f).to_bits())
@@ -655,8 +641,7 @@ impl<'a> ProjectedValueCol<'a> {
             (Self::String(arr), Value::String(s)) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_str value at row {}",
-                        idx
+                        "Null v_str value at row {idx}"
                     )));
                 }
                 Ok(arr.value(idx) == s.as_str())
@@ -664,8 +649,7 @@ impl<'a> ProjectedValueCol<'a> {
             (Self::Ref(arr), Value::Ref(r)) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_ref value at row {}",
-                        idx
+                        "Null v_ref value at row {idx}"
                     )));
                 }
                 Ok(arr.value(idx) == *r)
@@ -673,8 +657,7 @@ impl<'a> ProjectedValueCol<'a> {
             (Self::Timestamp(arr), Value::Timestamp(t)) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_time value at row {}",
-                        idx
+                        "Null v_time value at row {idx}"
                     )));
                 }
                 Ok(arr.value(idx) == *t)
@@ -682,8 +665,7 @@ impl<'a> ProjectedValueCol<'a> {
             (Self::Uuid(arr), Value::Uuid(u)) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_uuid value at row {}",
-                        idx
+                        "Null v_uuid value at row {idx}"
                     )));
                 }
                 Ok(arr.value(idx) == u.as_slice())
@@ -691,8 +673,7 @@ impl<'a> ProjectedValueCol<'a> {
             (Self::Keyword(arr), Value::Keyword(k)) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_kw value at row {}",
-                        idx
+                        "Null v_kw value at row {idx}"
                     )));
                 }
                 Ok(arr.value(idx) == k.as_str())
@@ -700,8 +681,7 @@ impl<'a> ProjectedValueCol<'a> {
             (Self::Decimal(arr), Value::Decimal { .. }) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_dec value at row {}",
-                        idx
+                        "Null v_dec value at row {idx}"
                     )));
                 }
                 let (m, s) = decode_decimal_bytes(arr.value(idx))?;
@@ -710,8 +690,7 @@ impl<'a> ProjectedValueCol<'a> {
             (Self::Bytes(arr), Value::Bytes(b)) => {
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_bytes value at row {}",
-                        idx
+                        "Null v_bytes value at row {idx}"
                     )));
                 }
                 Ok(arr.value(idx) == b.as_slice())
@@ -1345,9 +1324,9 @@ pub fn scan_temporal_cached(
                         let retroactive_abutment = closed_by_next.is_some_and(|n| n.t < row.t);
 
                         if !retroactive_abutment {
-                            let t_retract = closed_by_next.map(|n| n.t).unwrap_or(row.t);
+                            let t_retract = closed_by_next.map_or(row.t, |n| n.t);
                             let tx_time_retract =
-                                closed_by_next.map(|n| n.tx_time).unwrap_or(row.tx_time);
+                                closed_by_next.map_or(row.tx_time, |n| n.tx_time);
 
                             if within_tx_cutoffs(t_retract, tx_time_retract, filter) {
                                 out.push(DatomRow {
@@ -1418,9 +1397,9 @@ pub fn scan_temporal_cached(
                     let closed_by_next = group.get(i + 1).filter(|n| n.valid_from == row.valid_to);
                     let retroactive_abutment = closed_by_next.is_some_and(|n| n.t < row.t);
                     if !retroactive_abutment {
-                        let t_retract = closed_by_next.map(|n| n.t).unwrap_or(row.t);
+                        let t_retract = closed_by_next.map_or(row.t, |n| n.t);
                         let tx_time_retract =
-                            closed_by_next.map(|n| n.tx_time).unwrap_or(row.tx_time);
+                            closed_by_next.map_or(row.tx_time, |n| n.tx_time);
                         if within_tx_cutoffs(t_retract, tx_time_retract, filter) {
                             entry.push(DatomRow {
                                 e: row.e,
@@ -1892,8 +1871,7 @@ impl HistoryOutBuilder {
                 };
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_bool value at row {}",
-                        idx
+                        "Null v_bool value at row {idx}"
                     )));
                 }
                 b.append_value(arr.value(idx));
@@ -1906,8 +1884,7 @@ impl HistoryOutBuilder {
                 };
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_int value at row {}",
-                        idx
+                        "Null v_int value at row {idx}"
                     )));
                 }
                 b.append_value(arr.value(idx));
@@ -1920,8 +1897,7 @@ impl HistoryOutBuilder {
                 };
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_float value at row {}",
-                        idx
+                        "Null v_float value at row {idx}"
                     )));
                 }
                 b.append_value(canonicalize_f64(arr.value(idx)));
@@ -1936,8 +1912,7 @@ impl HistoryOutBuilder {
                 };
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_str/v_kw value at row {}",
-                        idx
+                        "Null v_str/v_kw value at row {idx}"
                     )));
                 }
                 b.append_value(arr.value(idx));
@@ -1950,8 +1925,7 @@ impl HistoryOutBuilder {
                 };
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_ref value at row {}",
-                        idx
+                        "Null v_ref value at row {idx}"
                     )));
                 }
                 b.append_value(arr.value(idx));
@@ -1964,8 +1938,7 @@ impl HistoryOutBuilder {
                 };
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_time value at row {}",
-                        idx
+                        "Null v_time value at row {idx}"
                     )));
                 }
                 b.append_value(arr.value(idx));
@@ -1978,8 +1951,7 @@ impl HistoryOutBuilder {
                 };
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_uuid value at row {}",
-                        idx
+                        "Null v_uuid value at row {idx}"
                     )));
                 }
                 b.append_value(arr.value(idx)).map_err(MesoError::Arrow)?;
@@ -1992,8 +1964,7 @@ impl HistoryOutBuilder {
                 };
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_dec value at row {}",
-                        idx
+                        "Null v_dec value at row {idx}"
                     )));
                 }
                 let _ = decode_decimal_bytes(arr.value(idx))?;
@@ -2007,8 +1978,7 @@ impl HistoryOutBuilder {
                 };
                 if arr.is_null(idx) {
                     return Err(MesoError::CorruptedData(format!(
-                        "Null v_bytes value at row {}",
-                        idx
+                        "Null v_bytes value at row {idx}"
                     )));
                 }
                 b.append_value(arr.value(idx));
@@ -3245,8 +3215,7 @@ impl UnboxedAggSlot {
                 Ok(Self::Avg { sum: 0.0, count: 0 })
             }
             _ => Err(MesoError::PlanError(format!(
-                "Unsupported unboxed aggregate {:?} for {:?}",
-                kind, effective_vt
+                "Unsupported unboxed aggregate {kind:?} for {effective_vt:?}"
             ))),
         }
     }
@@ -3469,8 +3438,7 @@ impl UnboxedUngroupedAgg {
                 ValueType::Boolean => PreAggDedup::ValBool(0),
                 _ => {
                     return Err(MesoError::PlanError(format!(
-                        "Unsupported unboxed dedup type {:?}",
-                        vt
+                        "Unsupported unboxed dedup type {vt:?}"
                     )));
                 }
             }
@@ -3633,8 +3601,7 @@ impl UnboxedUngroupedAgg {
             Value::Float64(f) => self.push_f64(e, *f),
             other => {
                 return Err(MesoError::CorruptedData(format!(
-                    "Unexpected Value {:?} for unboxed primitive aggregator",
-                    other
+                    "Unexpected Value {other:?} for unboxed primitive aggregator"
                 )));
             }
         }
@@ -3854,8 +3821,7 @@ pub(crate) fn aggregate_as_of_1d(
                                 {
                                     if v_arr.is_null(i) {
                                         return Err(MesoError::CorruptedData(format!(
-                                            "Null v_int value at row {}",
-                                            i
+                                            "Null v_int value at row {i}"
                                         )));
                                     }
                                     agg.push_i64(e_s[i], v_s[i]);
@@ -3877,8 +3843,7 @@ pub(crate) fn aggregate_as_of_1d(
                                 {
                                     if v_arr.is_null(i) {
                                         return Err(MesoError::CorruptedData(format!(
-                                            "Null v_float value at row {}",
-                                            i
+                                            "Null v_float value at row {i}"
                                         )));
                                     }
                                     agg.push_f64(e_s[i], canonicalize_f64(v_s[i]));
@@ -3900,8 +3865,7 @@ pub(crate) fn aggregate_as_of_1d(
                                 {
                                     if v_arr.is_null(i) {
                                         return Err(MesoError::CorruptedData(format!(
-                                            "Null v_ref value at row {}",
-                                            i
+                                            "Null v_ref value at row {i}"
                                         )));
                                     }
                                     agg.push_u64(e_s[i], v_s[i]);
@@ -3924,8 +3888,7 @@ pub(crate) fn aggregate_as_of_1d(
                                 {
                                     if v_arr.is_null(i) {
                                         return Err(MesoError::CorruptedData(format!(
-                                            "Null v_time value at row {}",
-                                            i
+                                            "Null v_time value at row {i}"
                                         )));
                                     }
                                     agg.push_i64(e_s[i], v_s[i]);
@@ -3946,8 +3909,7 @@ pub(crate) fn aggregate_as_of_1d(
                                 {
                                     if v_arr.is_null(i) {
                                         return Err(MesoError::CorruptedData(format!(
-                                            "Null v_bool value at row {}",
-                                            i
+                                            "Null v_bool value at row {i}"
                                         )));
                                     }
                                     agg.push_bool(e_s[i], v_arr.value(i));
@@ -3956,8 +3918,7 @@ pub(crate) fn aggregate_as_of_1d(
                         }
                         other => {
                             return Err(MesoError::PlanError(format!(
-                                "Unsupported projected value type {:?} in aggregate_as_of_1d",
-                                other
+                                "Unsupported projected value type {other:?} in aggregate_as_of_1d"
                             )));
                         }
                     },
@@ -3974,7 +3935,7 @@ pub(crate) fn aggregate_as_of_1d(
         }
 
         if volatile_entities.len() <= 64 {
-            for eid in volatile_entities.iter() {
+            for eid in &volatile_entities {
                 check_deadline(deadline)?;
                 let filter = ScanFilter {
                     entity_id: Some(eid),

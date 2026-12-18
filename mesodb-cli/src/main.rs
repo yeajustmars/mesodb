@@ -112,7 +112,7 @@ async fn main() -> color_eyre::Result<()> {
                         ".doc" => {
                             // TODO: handle unicode strings (even though they're not valid here)
                             let name = input.get(5..).expect("Failed to get doc substring");
-                            print_doc_to_terminal(name)?
+                            print_doc_to_terminal(name)?;
                         }
                         ".help" => println!("TODO: impl help"),
                         _ => eprintln!("Unknown shell command. Type .doc for help."),
@@ -123,7 +123,7 @@ async fn main() -> color_eyre::Result<()> {
                 // 4. Database Execution (Auto-Routing)
                 if input.starts_with('[') {
                     // Datalog queries usually start with [:find
-                    let is_query = input.replace(" ", "").starts_with("[:find");
+                    let is_query = input.replace(' ', "").starts_with("[:find");
                     match &session {
                         SessionState::Connected { uri, client } => {
                             if is_query {
@@ -133,7 +133,7 @@ async fn main() -> color_eyre::Result<()> {
                             }
                         }
                         SessionState::Disconnected => {
-                            eprintln!("⚠️ Not Connected. Use .connect :host <uri> or .learn.")
+                            eprintln!("⚠️ Not Connected. Use .connect :host <uri> or .learn.");
                         }
                     }
                 } else {
@@ -152,7 +152,7 @@ async fn main() -> color_eyre::Result<()> {
                 break;
             }
             Err(err) => {
-                eprintln!("Error: {:?}", err);
+                eprintln!("Error: {err:?}");
                 break;
             }
         }

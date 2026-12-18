@@ -107,12 +107,12 @@ impl RankCsr {
         };
 
         let rank_of_existing = |id: u64| -> u32 {
-            if !id_to_rank.is_empty() {
-                id_to_rank[id as usize]
-            } else {
+            if id_to_rank.is_empty() {
                 all_nodes
                     .binary_search(&id)
                     .expect("CSR endpoint must exist in all_nodes") as u32
+            } else {
+                id_to_rank[id as usize]
             }
         };
 
@@ -397,14 +397,7 @@ pub(crate) fn build_csr_from_view(
 
     let mut builder = FwdCsrBuilder::new(is_many);
 
-    if !has_ram {
-        // Fast Path A: pure disk streaming scan without RAM overlay merge.
-        view.aevt_index.for_each_attr(a, |disk_e, cell| {
-            let target = decode_disk_ref(cell)?;
-            builder.push(disk_e, target)?;
-            Ok(true)
-        })?;
-    } else {
+    if has_ram {
         // Fast Path B: unified lockstep (e, u128) merge across AevtIndex and RamOverlay.
         let mut disk_cur = view.aevt_index.attr_cursor(a)?;
         let mut disk_peek = disk_cur.next_entry()?;
@@ -418,7 +411,7 @@ pub(crate) fn build_csr_from_view(
             match (disk_peek.as_ref(), ram_iter.peek()) {
                 (Some((dk, dcell)), Some(&(&(_, re, rh), opt_v))) => {
                     let de = dk.e;
-                    let dh = ((dk.v_hi as u128) << 64) | (dk.v_lo as u128);
+                    let dh = (u128::from(dk.v_hi) << 64) | u128::from(dk.v_lo);
                     match (de, dh).cmp(&(re, rh)) {
                         Ordering::Less => {
                             let target = decode_disk_ref(dcell)?;
@@ -467,6 +460,13 @@ pub(crate) fn build_csr_from_view(
                 (None, None) => break,
             }
         }
+    } else {
+        // Fast Path A: pure disk streaming scan without RAM overlay merge.
+        view.aevt_index.for_each_attr(a, |disk_e, cell| {
+            let target = decode_disk_ref(cell)?;
+            builder.push(disk_e, target)?;
+            Ok(true)
+        })?;
     }
 
     let (nodes, offsets, targets) = builder.finish()?;
@@ -833,10 +833,10 @@ where
         let (_, active_schema) = resolve_db(src.as_deref())?;
         let attr_id = active_schema
             .get_id(akw)
-            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", akw)))?;
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {akw}")))?;
         let attr = active_schema
             .get_by_id(attr_id)
-            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute id: {}", attr_id)))?;
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute id: {attr_id}")))?;
         if attr.value_type != ValueType::Ref {
             continue;
         }
@@ -1447,8 +1447,7 @@ pub(crate) fn try_execute_pure_wcoj(
         };
         let Some(&pos) = var_to_pos.get(v.as_str()) else {
             return Err(MesoError::PlanError(format!(
-                "Unbound variable in find: {}",
-                v
+                "Unbound variable in find: {v}"
             )));
         };
         find_positions.push(pos);
@@ -1459,8 +1458,7 @@ pub(crate) fn try_execute_pure_wcoj(
     for wv in &query.with_vars {
         let Some(&pos) = var_to_pos.get(wv.as_str()) else {
             return Err(MesoError::PlanError(format!(
-                "Unbound variable in :with: {}",
-                wv
+                "Unbound variable in :with: {wv}"
             )));
         };
         with_positions.push(pos);

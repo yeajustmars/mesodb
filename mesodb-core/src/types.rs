@@ -64,8 +64,7 @@ pub fn decode_decimal_bytes(bytes: &[u8]) -> Result<(i128, u8)> {
     let scale = bytes[16];
     if scale > MAX_DECIMAL_SCALE {
         return Err(MesoError::CorruptedData(format!(
-            "Invalid decimal scale: {} exceeds maximum {}",
-            scale, MAX_DECIMAL_SCALE
+            "Invalid decimal scale: {scale} exceeds maximum {MAX_DECIMAL_SCALE}"
         )));
     }
     Ok(normalize_decimal(mantissa, scale))
@@ -280,21 +279,21 @@ impl std::hash::Hash for Value {
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Value::Boolean(b) => write!(f, "{}", b),
-            Value::Int64(i) => write!(f, "{}", i),
+            Value::Boolean(b) => write!(f, "{b}"),
+            Value::Int64(i) => write!(f, "{i}"),
             Value::Float64(v) => write!(f, "{}", canonicalize_f64(*v)),
-            Value::String(s) => write!(f, "\"{}\"", s),
-            Value::Ref(r) => write!(f, "Ref({})", r),
-            Value::Timestamp(t) => write!(f, "Inst({})", t),
-            Value::Uuid(u) => write!(f, "Uuid({:?})", u),
-            Value::Keyword(k) => write!(f, "{}", k),
+            Value::String(s) => write!(f, "\"{s}\""),
+            Value::Ref(r) => write!(f, "Ref({r})"),
+            Value::Timestamp(t) => write!(f, "Inst({t})"),
+            Value::Uuid(u) => write!(f, "Uuid({u:?})"),
+            Value::Keyword(k) => write!(f, "{k}"),
             Value::Decimal { mantissa, scale } => {
                 write!(f, "{}", format_decimal(*mantissa, *scale))
             }
             Value::Bytes(b) => {
                 write!(f, "Bytes(")?;
                 for byte in b {
-                    write!(f, "{:02x}", byte)?;
+                    write!(f, "{byte:02x}")?;
                 }
                 write!(f, ")")
             }
@@ -304,7 +303,7 @@ impl fmt::Display for Value {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    write!(f, "{}", item)?;
+                    write!(f, "{item}")?;
                 }
                 write!(f, "]")
             }

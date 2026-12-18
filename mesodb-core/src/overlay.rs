@@ -36,13 +36,13 @@ pub struct NowVtTracker {
 
 #[derive(Debug, Clone, Default)]
 pub struct RamOverlay {
-    /// Cardinality::One uses hash = 0; Cardinality::Many uses hash = hash_value(v).
+    /// `Cardinality::One` uses hash = 0; `Cardinality::Many` uses hash = `hash_value(v)`.
     /// `Some(v)` = live assertion in RAM; `None` = live retraction shadowing disk.
     pub eavt: BTreeMap<(EntityId, AttributeId, u128), Option<Value>>,
     pub aevt: BTreeMap<(AttributeId, EntityId, u128), Option<Value>>,
-    /// (a, v_sort, v_tie, e) -> Some(v) or None (retraction)
+    /// (a, `v_sort`, `v_tie`, e) -> Some(v) or None (retraction)
     pub avet: BTreeMap<(AttributeId, u64, u64, EntityId), Option<Value>>,
-    /// (target_e, a, source_e) -> true (added) / false (retracted)
+    /// (`target_e`, a, `source_e`) -> true (added) / false (retracted)
     pub vaet: BTreeMap<(EntityId, AttributeId, EntityId), bool>,
     latest_vt: NowVtTracker,
 }

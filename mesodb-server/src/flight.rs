@@ -357,7 +357,7 @@ impl FlightService for MesoFlightServer {
             .state
             .propose_facts(all_facts, tx_time)
             .await
-            .map_err(|e| e.into_tonic_status())?;
+            .map_err(super::error::ApiError::into_tonic_status)?;
 
         let put_result = PutResult {
             app_metadata: report.tx_id.to_be_bytes().to_vec().into(),
@@ -379,7 +379,7 @@ impl FlightService for MesoFlightServer {
                 self.state
                     .flush_local()
                     .await
-                    .map_err(|e| e.into_tonic_status())?;
+                    .map_err(super::error::ApiError::into_tonic_status)?;
                 ArrowFlightResult {
                     body: b"ok".to_vec().into(),
                 }
@@ -388,7 +388,7 @@ impl FlightService for MesoFlightServer {
                 self.state
                     .compact_local()
                     .await
-                    .map_err(|e| e.into_tonic_status())?;
+                    .map_err(super::error::ApiError::into_tonic_status)?;
                 ArrowFlightResult {
                     body: b"ok".to_vec().into(),
                 }
@@ -398,7 +398,7 @@ impl FlightService for MesoFlightServer {
                 self.state
                     .propose_evict(entity_id)
                     .await
-                    .map_err(|e| e.into_tonic_status())?;
+                    .map_err(super::error::ApiError::into_tonic_status)?;
                 ArrowFlightResult {
                     body: entity_id.to_le_bytes().to_vec().into(),
                 }
@@ -709,7 +709,7 @@ mod tests {
         // 2. QUERYING (get_flight_info -> do_get)
         // ==========================================
         let query_dto = crate::dto::QueryRequest {
-            query: r#"[:find ?name ?age :where [?e :user/name ?name] [?e :user/age ?age]]"#
+            query: r"[:find ?name ?age :where [?e :user/name ?name] [?e :user/age ?age]]"
                 .to_string(),
             as_of: None,
             rules: None,
@@ -797,7 +797,7 @@ mod tests {
         env.client.do_put(flight_data_stream).await.unwrap();
 
         let query_dto = crate::dto::QueryRequest {
-            query: r#"[:find (sum ?age) :where [?e :user/age ?age]]"#.to_string(),
+            query: r"[:find (sum ?age) :where [?e :user/age ?age]]".to_string(),
             as_of: None,
             rules: None,
             format: Default::default(),
@@ -884,7 +884,7 @@ mod tests {
         let mut env = setup_test_server().await;
 
         let query_dto = crate::dto::QueryRequest {
-            query: r#"[:find ?name :where [?e :user/name ?name] WAIT THIS IS NOT DATALOG]"#
+            query: r"[:find ?name :where [?e :user/name ?name] WAIT THIS IS NOT DATALOG]"
                 .to_string(),
             as_of: None,
             rules: None,
@@ -1353,7 +1353,7 @@ mod tests {
                 .into_inner(),
         )
         .await;
-        assert!(after_second_evict.is_empty());
+        assert_eq!(after_second_evict, [] as [arrow::array::RecordBatch; 0]);
 
         // Unsupported action returns InvalidArgument
         let bad_action = env

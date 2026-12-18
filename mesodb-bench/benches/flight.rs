@@ -54,7 +54,7 @@ async fn setup_bench_server() -> (
 
     tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
-    let url = format!("http://{}", addr);
+    let url = format!("http://{addr}");
     let channel = tonic::transport::Endpoint::new(url)
         .unwrap()
         .tcp_nodelay(true)
@@ -83,7 +83,7 @@ fn bench_flight_ipc(c: &mut Criterion) {
                     .append(&Fact {
                         e: i as u64,
                         ident: ":bench/value".into(),
-                        v: Value::Int64(i as i64),
+                        v: Value::Int64(i64::from(i)),
                         op: true,
                         cas_old_v: None,
                         valid_time: None,
@@ -116,7 +116,7 @@ fn bench_flight_ipc(c: &mut Criterion) {
                 .append(&Fact {
                     e: i as u64,
                     ident: ":bench/value".into(),
-                    v: Value::Int64(i as i64),
+                    v: Value::Int64(i64::from(i)),
                     op: true,
                     cas_old_v: None,
                     valid_time: None,
@@ -140,7 +140,7 @@ fn bench_flight_ipc(c: &mut Criterion) {
     });
 
     let query_dto = mesodb_server::dto::QueryRequest {
-        query: r#"[:find (sum ?val) :where [?e :bench/value ?val]]"#.to_string(),
+        query: r"[:find (sum ?val) :where [?e :bench/value ?val]]".to_string(),
         as_of: None,
         rules: None,
         format: Default::default(),

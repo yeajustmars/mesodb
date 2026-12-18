@@ -34,7 +34,7 @@ fn bench_edn_compiler(c: &mut Criterion) {
             // black_box prevents the Rust compiler from optimizing away the parsing work
             let result = parse_transaction(black_box(&edn_payload)).unwrap();
             black_box(result);
-        })
+        });
     });
 
     group.finish();

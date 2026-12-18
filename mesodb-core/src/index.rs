@@ -12,13 +12,13 @@ pub type Timeline<T> = Vec<(i64, Option<T>)>;
 
 #[derive(Debug, Default, Clone)]
 pub struct IndexManager {
-    /// Flattened EAVT Index: (EntityId, AttributeId) -> flat timeline vector
+    /// Flattened EAVT Index: (`EntityId`, `AttributeId`) -> flat timeline vector
     pub eavt: AHashMap<(EntityId, AttributeId), Timeline<Value>>,
 
-    /// Multi-valued EAVT Index: (EntityId, AttributeId, Value) -> membership timeline
+    /// Multi-valued EAVT Index: (`EntityId`, `AttributeId`, Value) -> membership timeline
     pub eavt_many: AHashMap<(EntityId, AttributeId, Value), Timeline<()>>,
 
-    /// Two-Level Unique Index: AttributeId -> Value -> flat timeline vector
+    /// Two-Level Unique Index: `AttributeId` -> Value -> flat timeline vector
     /// This structure allows us to query by `&Value` without cloning!
     pub unique_index: AHashMap<AttributeId, AHashMap<Value, Timeline<EntityId>>>,
 }
@@ -199,7 +199,7 @@ impl IndexManager {
         };
 
         if let Some(timeline) = self.unique_index.get(&a).and_then(|m| m.get(v)) {
-            for (t, opt_owner) in timeline.iter() {
+            for (t, opt_owner) in timeline {
                 if *t >= valid_time
                     && *t < end_vt
                     && let Some(owner) = opt_owner

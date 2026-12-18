@@ -169,7 +169,7 @@ impl Relation {
         let mut col_indices = Vec::with_capacity(proj_vars.len());
         for &v in proj_vars {
             let idx = self.col_index(v).ok_or_else(|| {
-                MesoError::PlanError(format!("Projected variable id {} is unbound", v))
+                MesoError::PlanError(format!("Projected variable id {v} is unbound"))
             })?;
             col_indices.push(idx);
         }
@@ -197,7 +197,7 @@ impl Relation {
 // Cross-Variant Coercion & Canonical Join Keys
 // =============================================================================
 
-/// Extracts a valid `u64` EntityId / TxId from `Value::Ref(u)` or non-negative `Value::Int64(i)`.
+/// Extracts a valid `u64` `EntityId` / `TxId` from `Value::Ref(u)` or non-negative `Value::Int64(i)`.
 /// Negative `Int64` values match nothing and return `None`.
 #[inline]
 pub fn value_as_entity_id(v: &Value) -> Option<EntityId> {
@@ -259,16 +259,11 @@ pub fn values_pred_equal(lhs: &Value, rhs: &Value) -> bool {
         return canonicalize_f64(*a) == canonicalize_f64(*b);
     }
     match (lhs, rhs) {
-        (Value::Ref(_), Value::Int64(_))
-        | (Value::Int64(_), Value::Ref(_))
-        | (Value::Int64(_), Value::Float64(_))
-        | (Value::Float64(_), Value::Int64(_))
-        | (Value::Ref(_), Value::Float64(_))
-        | (Value::Float64(_), Value::Ref(_))
-        | (Value::Decimal { .. }, Value::Int64(_))
-        | (Value::Int64(_), Value::Decimal { .. })
-        | (Value::Decimal { .. }, Value::Float64(_))
-        | (Value::Float64(_), Value::Decimal { .. }) => {
+        (Value::Ref(_) | Value::Float64(_) | Value::Decimal { .. }, Value::Int64(_)) |
+(Value::Int64(_) | Value::Float64(_), Value::Ref(_)) |
+(Value::Int64(_) | Value::Ref(_) | Value::Decimal { .. }, Value::Float64(_)) |
+(Value::Int64(_), Value::Decimal { .. }) |
+(Value::Float64(_), Value::Decimal { .. }) => {
             compare_values_pred(lhs, rhs) == Some(Ordering::Equal)
         }
         _ => lhs == rhs,
@@ -806,8 +801,7 @@ fn resolve_term_arg(
                 Ok(ResolvedArg::Unbound)
             } else {
                 Err(MesoError::PlanError(format!(
-                    "Unbound variable {} in function {}",
-                    v, fn_name
+                    "Unbound variable {v} in function {fn_name}"
                 )))
             }
         }
@@ -853,8 +847,7 @@ pub fn eval_function_clause(
 ) -> Result<Relation, MesoError> {
     if !is_known_function(fn_name) {
         return Err(MesoError::PlanError(format!(
-            "Unknown function: {}",
-            fn_name
+            "Unknown function: {fn_name}"
         )));
     }
 
@@ -1105,18 +1098,15 @@ fn eval_predicate(fn_name: &str, args: &[Option<Value>]) -> bool {
                     Some(Ordering::Greater | Ordering::Equal)
                 ),
                 "starts-with?" | "starts_with" => match (lhs, rhs) {
-                    (Value::String(s), Value::String(pat))
-                    | (Value::Keyword(s), Value::String(pat)) => s.starts_with(pat),
+                    (Value::String(s) | Value::Keyword(s), Value::String(pat)) => s.starts_with(pat),
                     _ => false,
                 },
                 "ends-with?" | "ends_with" => match (lhs, rhs) {
-                    (Value::String(s), Value::String(pat))
-                    | (Value::Keyword(s), Value::String(pat)) => s.ends_with(pat),
+                    (Value::String(s) | Value::Keyword(s), Value::String(pat)) => s.ends_with(pat),
                     _ => false,
                 },
                 "contains?" | "includes?" | "contains" => match (lhs, rhs) {
-                    (Value::String(s), Value::String(pat))
-                    | (Value::Keyword(s), Value::String(pat)) => s.contains(pat),
+                    (Value::String(s) | Value::Keyword(s), Value::String(pat)) => s.contains(pat),
                     (Value::List(items), target) => {
                         items.iter().any(|item| values_pred_equal(item, target))
                     }
@@ -1691,8 +1681,7 @@ fn eval_relation_fn(
                     other if arity == 1 => rows.push(vec![other.clone()]),
                     _ => {
                         return Err(MesoError::PlanError(format!(
-                            "Relation binding in {} expects tuple rows of arity {}",
-                            fn_name, arity
+                            "Relation binding in {fn_name} expects tuple rows of arity {arity}"
                         )));
                     }
                 }
@@ -1728,8 +1717,7 @@ impl AggKind {
     pub fn parse(func: &str, param: Option<usize>) -> Result<Self, MesoError> {
         if param == Some(0) {
             return Err(MesoError::InvalidQuery(format!(
-                "Parametric aggregate '{}' count must be positive",
-                func
+                "Parametric aggregate '{func}' count must be positive"
             )));
         }
         match (func.to_ascii_lowercase().as_str(), param) {
@@ -1750,12 +1738,10 @@ impl AggKind {
                 "Aggregate 'sample' requires a count parameter, e.g. (sample 5 ?x)".into(),
             )),
             (name, Some(_)) => Err(MesoError::PlanError(format!(
-                "Aggregate '{}' does not accept a count parameter",
-                name
+                "Aggregate '{name}' does not accept a count parameter"
             ))),
             _ => Err(MesoError::PlanError(format!(
-                "Unknown aggregate function: {}",
-                func
+                "Unknown aggregate function: {func}"
             ))),
         }
     }
@@ -2095,7 +2081,7 @@ impl AggAccumulator {
                 let med = if len % 2 == 1 {
                     sorted[len / 2]
                 } else {
-                    (sorted[len / 2 - 1] + sorted[len / 2]) / 2.0
+                    f64::midpoint(sorted[len / 2 - 1], sorted[len / 2])
                 };
                 Some(Value::Float64(canonicalize_f64(med)))
             }
@@ -2323,10 +2309,10 @@ pub fn project_query_columns(
         match spec {
             FindSpec::Variable(v) => {
                 let vid = interner.lookup(v).ok_or_else(|| {
-                    MesoError::PlanError(format!("Unbound variable in find: {}", v))
+                    MesoError::PlanError(format!("Unbound variable in find: {v}"))
                 })?;
                 let ci = rel.col_index(vid).ok_or_else(|| {
-                    MesoError::PlanError(format!("Unbound variable in find: {}", v))
+                    MesoError::PlanError(format!("Unbound variable in find: {v}"))
                 })?;
                 resolved_finds.push(ResolvedFind::Var {
                     var_name: v.clone(),
@@ -2345,10 +2331,10 @@ pub fn project_query_columns(
                     });
                 } else {
                     let vid = interner.lookup(target).ok_or_else(|| {
-                        MesoError::PlanError(format!("Unbound variable in find: {}", target))
+                        MesoError::PlanError(format!("Unbound variable in find: {target}"))
                     })?;
                     let ci = rel.col_index(vid).ok_or_else(|| {
-                        MesoError::PlanError(format!("Unbound variable in find: {}", target))
+                        MesoError::PlanError(format!("Unbound variable in find: {target}"))
                     })?;
                     resolved_finds.push(ResolvedFind::PullVar {
                         var_name: target.clone(),
@@ -2361,10 +2347,10 @@ pub fn project_query_columns(
             FindSpec::Aggregate { func, arg, param } => {
                 let kind = AggKind::parse(func, *param)?;
                 let vid = interner.lookup(arg).ok_or_else(|| {
-                    MesoError::PlanError(format!("Unbound aggregate variable: {}", arg))
+                    MesoError::PlanError(format!("Unbound aggregate variable: {arg}"))
                 })?;
                 let ci = rel.col_index(vid).ok_or_else(|| {
-                    MesoError::PlanError(format!("Unbound aggregate variable: {}", arg))
+                    MesoError::PlanError(format!("Unbound aggregate variable: {arg}"))
                 })?;
                 let default_name = match param {
                     Some(n) => format!("{}_{}_{}", func, n, arg.replace('?', "")),
@@ -2394,10 +2380,10 @@ pub fn project_query_columns(
     for wv in &query.with_vars {
         let vid = interner
             .lookup(wv)
-            .ok_or_else(|| MesoError::PlanError(format!("Unbound variable in :with: {}", wv)))?;
+            .ok_or_else(|| MesoError::PlanError(format!("Unbound variable in :with: {wv}")))?;
         let ci = rel
             .col_index(vid)
-            .ok_or_else(|| MesoError::PlanError(format!("Unbound variable in :with: {}", wv)))?;
+            .ok_or_else(|| MesoError::PlanError(format!("Unbound variable in :with: {wv}")))?;
         if !with_col_indices.contains(&ci) {
             with_col_indices.push(ci);
         }
@@ -2408,10 +2394,10 @@ pub fn project_query_columns(
         let mut order_specs: Vec<(usize, SortDir)> = Vec::with_capacity(query.order_by.len());
         for (var_name, dir) in &query.order_by {
             let vid = interner.lookup(var_name).ok_or_else(|| {
-                MesoError::PlanError(format!("Unbound variable in :order-by: {}", var_name))
+                MesoError::PlanError(format!("Unbound variable in :order-by: {var_name}"))
             })?;
             let ci = rel.col_index(vid).ok_or_else(|| {
-                MesoError::PlanError(format!("Unbound variable in :order-by: {}", var_name))
+                MesoError::PlanError(format!("Unbound variable in :order-by: {var_name}"))
             })?;
             order_specs.push((ci, *dir));
         }
@@ -2630,8 +2616,7 @@ pub fn project_query_columns(
     for (var_name, dir) in &query.order_by {
         let &gpos = group_var_to_pos.get(var_name).ok_or_else(|| {
             MesoError::PlanError(format!(
-                "Unbound or non-grouping variable in :order-by: {}",
-                var_name
+                "Unbound or non-grouping variable in :order-by: {var_name}"
             ))
         })?;
         agg_order_specs.push((gpos, *dir));
@@ -3132,7 +3117,7 @@ pub fn values_to_arrow_column(name: &str, vals: &[Value]) -> Result<(Field, Arra
             }
 
             // 2. Fixed-arity heterogeneous tuples -> Arrow StructArray (`_0`, `_1`, ...)
-            let fixed_arity = list_slices.first().map(|s| s.len()).unwrap_or(0);
+            let fixed_arity = list_slices.first().map_or(0, |s| s.len());
             if fixed_arity > 0 && list_slices.iter().all(|s| s.len() == fixed_arity) {
                 let mut sub_fields: Vec<Arc<Field>> = Vec::with_capacity(fixed_arity);
                 let mut sub_arrays: Vec<ArrayRef> = Vec::with_capacity(fixed_arity);

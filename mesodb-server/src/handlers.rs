@@ -908,7 +908,7 @@ mod tests {
         assert_eq!(s_json["attributes_added"], 3);
 
         let edn_schema_body = Bytes::from_static(
-            br#"[{:db/ident :user/tag :db/valueType :db.type/keyword :db/cardinality :db.cardinality/many}]"#,
+            br"[{:db/ident :user/tag :db/valueType :db.type/keyword :db/cardinality :db.cardinality/many}]",
         );
         let (es_status, _, es_edn) =
             extract_text(handle_schema(State(state.clone()), edn_headers(), edn_schema_body).await)
@@ -993,7 +993,7 @@ mod tests {
         )
         .await;
         assert_eq!(ex_status, StatusCode::OK, "Explain failed: {ex_json}");
-        assert!(!ex_json["plan"].as_str().unwrap().is_empty());
+        assert_ne!(ex_json["plan"].as_str().unwrap(), "");
 
         // 6. SPECULATIVE `/with` HANDLER (Zero mutation to live DB!)
         let tx_before_with = state.health_snapshot().0;

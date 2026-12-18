@@ -101,13 +101,12 @@ impl SchemaTimeline {
         self.latest_tx = tx_id;
     }
 
-    /// Converts a wall-clock microsecond timestamp into the active TxId
+    /// Converts a wall-clock microsecond timestamp into the active `TxId`
     pub fn tx_for_timestamp(&self, timestamp: i64) -> u64 {
         self.time_index
             .range(..=timestamp)
             .next_back()
-            .map(|(_, &tx)| tx)
-            .unwrap_or(0)
+            .map_or(0, |(_, &tx)| tx)
     }
 
     pub fn get_schema_at(&self, tx_id: u64) -> Arc<SchemaMap> {
@@ -241,7 +240,7 @@ impl SchemaMap {
         let attr = self
             .by_ident
             .get(ident)
-            .ok_or_else(|| MesoError::Serialization(format!("Attribute {} not found", ident)))?;
+            .ok_or_else(|| MesoError::Serialization(format!("Attribute {ident} not found")))?;
 
         match (&attr.value_type, value) {
             (ValueType::Int64, Value::Int64(_)) => Ok(()),
@@ -255,8 +254,7 @@ impl SchemaMap {
             (ValueType::Decimal, Value::Decimal { .. }) => Ok(()),
             (ValueType::Bytes, Value::Bytes(_)) => Ok(()),
             (expected, found) => Err(MesoError::Serialization(format!(
-                "Type mismatch for {}: expected {:?}, found {:?}",
-                ident, expected, found
+                "Type mismatch for {ident}: expected {expected:?}, found {found:?}"
             ))),
         }
     }

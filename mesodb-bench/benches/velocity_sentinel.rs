@@ -28,7 +28,7 @@ fn setup_scaling_db(dir: &TempDir, num_facts: usize) -> MesoDb {
     config.storage.memtable_max_rows = 1_500_000;
 
     let db = MesoDb::open(
-        dir.path().join(format!("scale_{}.db", num_facts)),
+        dir.path().join(format!("scale_{num_facts}.db")),
         schema,
         config,
     )
@@ -78,7 +78,7 @@ fn bench_velocity_sentinel(c: &mut Criterion) {
             &scale,
             |b, _scale| {
                 // A full table scan aggregation to force DataFusion to process every single row
-                let query = r#"[:find (count ?e) :where [?e :sys/scale ?v]]"#;
+                let query = r"[:find (count ?e) :where [?e :sys/scale ?v]]";
                 b.to_async(&rt).iter(|| async {
                     db.query(query).await.unwrap();
                 });
@@ -90,7 +90,7 @@ fn bench_velocity_sentinel(c: &mut Criterion) {
             &scale,
             |b, _scale| {
                 // Bypasses the masking node to pull the raw history trail
-                let query = r#"[:find (count ?e) :where [?e :sys/scale ?v _ true]]"#;
+                let query = r"[:find (count ?e) :where [?e :sys/scale ?v _ true]]";
                 let opts = QueryOptions {
                     history: true,
                     ..Default::default()

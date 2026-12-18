@@ -53,12 +53,9 @@ pub fn verify_bearer_value(auth_header: Option<&str>, expected_api_key: Option<&
         return true;
     };
 
-    match auth_header.and_then(extract_bearer_token) {
-        Some(token) => ct_eq(token.as_bytes(), expected.as_bytes()),
-        None => {
-            let _ = ct_eq(b"", expected.as_bytes());
-            false
-        }
+    if let Some(token) = auth_header.and_then(extract_bearer_token) { ct_eq(token.as_bytes(), expected.as_bytes()) } else {
+        let _ = ct_eq(b"", expected.as_bytes());
+        false
     }
 }
 

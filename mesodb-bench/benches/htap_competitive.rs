@@ -48,7 +48,7 @@ fn setup_graph_db(dir: &TempDir, rt: &tokio::runtime::Runtime) -> MesoDb {
             facts.push(Fact {
                 e: i,
                 ident: ":person/name".into(),
-                v: Value::String(format!("Person_{}", i)),
+                v: Value::String(format!("Person_{i}")),
                 op: true,
                 cas_old_v: None,
                 valid_time: None,
@@ -106,10 +106,10 @@ fn bench_graph_traversals(c: &mut Criterion) {
 
     // 1A: 2-Hop Reverse-Ref Traversal (exercises VAET)
     group.bench_function("1A/2-Hop Reverse-Ref Traversal", |b| {
-        let query = r#"[:find ?follower_name
+        let query = r"[:find ?follower_name
                         :where [?mid :person/follows 42]
                                [?f :person/follows ?mid]
-                               [?f :person/name ?follower_name]]"#;
+                               [?f :person/name ?follower_name]]";
         b.to_async(&rt).iter(|| async {
             let res = db.query(black_box(query)).await.unwrap();
             black_box(res);
@@ -118,10 +118,10 @@ fn bench_graph_traversals(c: &mut Criterion) {
 
     // 1B: Triangle Graph Query
     group.bench_function("1B/Triangle Graph Query", |b| {
-        let query = r#"[:find ?a ?b ?c
+        let query = r"[:find ?a ?b ?c
                         :where [?a :person/follows ?b]
                                [?b :person/follows ?c]
-                               [?c :person/follows ?a]]"#;
+                               [?c :person/follows ?a]]";
         b.to_async(&rt).iter(|| async {
             let res = db.query(black_box(query)).await.unwrap();
             black_box(res);
@@ -130,7 +130,7 @@ fn bench_graph_traversals(c: &mut Criterion) {
 
     // 1C: Cyclic Recursive Reachability (100-node cyclic subgraph)
     group.bench_function("1C/Cyclic Recursive Reachability", |b| {
-        let rules = r#"
+        let rules = r"
         [
             [(reachable ?x ?y)
              [?x :person/follows ?y]
@@ -140,8 +140,8 @@ fn bench_graph_traversals(c: &mut Criterion) {
              [(<= ?y 100)]
              (reachable ?y ?z)]
         ]
-        "#;
-        let query = r#"[:find ?target :where (reachable 1 ?target)]"#;
+        ";
+        let query = r"[:find ?target :where (reachable 1 ?target)]";
         let opts = QueryOptions {
             rules: Some(rules.into()),
             ..Default::default()
@@ -229,7 +229,7 @@ fn bench_bitemporal_queries(c: &mut Criterion) {
 
     // 2A: 2D Point-in-Time Lookup
     group.bench_function("2A/2D Point-in-Time Lookup", |b| {
-        let query = r#"[:find ?val :where [2500 :metric/val ?val]]"#;
+        let query = r"[:find ?val :where [2500 :metric/val ?val]]";
         b.to_async(&rt).iter(|| async {
             let res = db
                 .query_with_options(black_box(query), opts.clone())
@@ -241,7 +241,7 @@ fn bench_bitemporal_queries(c: &mut Criterion) {
 
     // 2B: 2D Historical Analytical Sum
     group.bench_function("2B/2D Historical Analytical Sum", |b| {
-        let query = r#"[:find (sum ?val) :where [?e :metric/val ?val]]"#;
+        let query = r"[:find (sum ?val) :where [?e :metric/val ?val]]";
         b.to_async(&rt).iter(|| async {
             let res = db
                 .query_with_options(black_box(query), opts.clone())
@@ -281,7 +281,7 @@ fn setup_cold_db(dir: &TempDir, rt: &tokio::runtime::Runtime) -> std::path::Path
             facts.push(Fact {
                 e: i,
                 ident: ":user/name".into(),
-                v: Value::String(format!("User_{}", i)),
+                v: Value::String(format!("User_{i}")),
                 op: true,
                 cas_old_v: None,
                 valid_time: None,
@@ -326,7 +326,7 @@ fn bench_cold_and_warm_latency(c: &mut Criterion) {
 
     // 3A: Cold Open + First Point Lookup
     group.bench_function("3A/Cold Open + First Point Lookup", |b| {
-        let query = r#"[:find ?n :where [1000 :user/name ?n]]"#;
+        let query = r"[:find ?n :where [1000 :user/name ?n]]";
         b.to_async(&rt).iter(|| async {
             let db = MesoDb::open(&db_path, cold_startup_schema(), Config::default()).unwrap();
             let res = db.query(black_box(query)).await.unwrap();

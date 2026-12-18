@@ -58,7 +58,7 @@ pub enum RequestBodyFormat {
 /// 1. Explicit `format` parameter
 /// 2. HTTP `Accept` header (RFC 9110 media ranges + `;q=` weights; wildcards fall through)
 /// 3. HTTP `Content-Type` mirroring (applies to all verbs)
-/// 4. Native MesoDB default (`ResponseFormat::Edn`)
+/// 4. Native `MesoDB` default (`ResponseFormat::Edn`)
 pub fn negotiate_format(
     headers: &HeaderMap,
     explicit_format: Option<&str>,

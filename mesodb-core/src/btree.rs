@@ -38,7 +38,7 @@ type RetiredGeneration = (Arc<memmap2::Mmap>, Vec<u32>);
 fn parse_valid_metapage(page_bytes: &[u8; PAGE_SIZE]) -> Result<MetaPage, MesoError> {
     verify_page_crc(page_bytes)?;
     let meta: &MetaPage = bytemuck::try_from_bytes(page_bytes).map_err(|e| {
-        MesoError::CorruptedData(format!("MetaPage alignment or size error: {}", e))
+        MesoError::CorruptedData(format!("MetaPage alignment or size error: {e}"))
     })?;
 
     if meta.magic != BTREE_MAGIC {
@@ -130,8 +130,7 @@ fn load_metapages_and_freelist(
         }
         if !visited_chain.insert(chain_head) {
             return Err(MesoError::CorruptedData(format!(
-                "Cycle detected in FreeListPage chain at page {}",
-                chain_head
+                "Cycle detected in FreeListPage chain at page {chain_head}"
             )));
         }
 
@@ -141,8 +140,7 @@ fn load_metapages_and_freelist(
 
         let fl_page: &FreeListPage = bytemuck::try_from_bytes(&page_buf).map_err(|e| {
             MesoError::CorruptedData(format!(
-                "FreeListPage alignment error at {}: {}",
-                chain_head, e
+                "FreeListPage alignment error at {chain_head}: {e}"
             ))
         })?;
 
@@ -273,8 +271,7 @@ where
             let (mut current_page_id, expected_total_len) = cell.overflow_meta();
             if current_page_id < FIRST_DATA_PAGE_ID {
                 return Err(MesoError::CorruptedData(format!(
-                    "Invalid overflow start page_id {}",
-                    current_page_id
+                    "Invalid overflow start page_id {current_page_id}"
                 )));
             }
             let mut out = Vec::with_capacity(expected_total_len.min(65_536));
@@ -292,8 +289,7 @@ where
                 let chunk_len = ov.length as usize;
                 if chunk_len > OVERFLOW_DATA_CAP {
                     return Err(MesoError::CorruptedData(format!(
-                        "Overflow page {} chunk_len {} exceeds cap {}",
-                        current_page_id, chunk_len, OVERFLOW_DATA_CAP
+                        "Overflow page {current_page_id} chunk_len {chunk_len} exceeds cap {OVERFLOW_DATA_CAP}"
                     )));
                 }
                 out.extend_from_slice(&ov.data[..chunk_len]);
@@ -312,8 +308,7 @@ where
             let len = cell.inline_len as usize;
             if len > INLINE_SSO_CAP {
                 return Err(MesoError::CorruptedData(format!(
-                    "CellValue inline_len {} exceeds INLINE_SSO_CAP ({})",
-                    len, INLINE_SSO_CAP
+                    "CellValue inline_len {len} exceeds INLINE_SSO_CAP ({INLINE_SSO_CAP})"
                 )));
             }
             Ok(cell.payload[..len].to_vec())
@@ -414,8 +409,7 @@ where
             Ok(Value::Bytes(bytes))
         }
         other => Err(MesoError::CorruptedData(format!(
-            "Cannot decode non-data or unknown CellValue type_tag {}",
-            other
+            "Cannot decode non-data or unknown CellValue type_tag {other}"
         ))),
     }
 }
@@ -502,8 +496,7 @@ impl<K: BTreeKey> CowBTree<K> {
     pub fn get_node(&self, page_id: u32) -> Result<&NodePage<K>, MesoError> {
         if page_id < FIRST_DATA_PAGE_ID {
             return Err(MesoError::CorruptedData(format!(
-                "Invalid node page_id {} (< FIRST_DATA_PAGE_ID)",
-                page_id
+                "Invalid node page_id {page_id} (< FIRST_DATA_PAGE_ID)"
             )));
         }
         if let Some(node) = self.dirty_nodes.get(&page_id) {
@@ -523,8 +516,7 @@ impl<K: BTreeKey> CowBTree<K> {
     pub fn get_overflow(&self, page_id: u32) -> Result<&OverflowPage, MesoError> {
         if page_id < FIRST_DATA_PAGE_ID {
             return Err(MesoError::CorruptedData(format!(
-                "Invalid overflow page_id {} (< FIRST_DATA_PAGE_ID)",
-                page_id
+                "Invalid overflow page_id {page_id} (< FIRST_DATA_PAGE_ID)"
             )));
         }
         if let Some(overflow) = self.dirty_overflows.get(&page_id) {
@@ -743,8 +735,7 @@ impl<K: BTreeKey> CowBTree<K> {
             depth += 1;
             if depth > MAX_TREE_DEPTH {
                 return Err(MesoError::CorruptedData(format!(
-                    "B+Tree descent exceeded MAX_TREE_DEPTH ({})",
-                    MAX_TREE_DEPTH
+                    "B+Tree descent exceeded MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
                 )));
             }
 
@@ -808,8 +799,7 @@ impl<K: BTreeKey> CowBTree<K> {
     ) -> Result<(u32, Option<(K, u32)>), MesoError> {
         if depth > MAX_TREE_DEPTH {
             return Err(MesoError::CorruptedData(format!(
-                "B+Tree insert descent exceeded MAX_TREE_DEPTH ({})",
-                MAX_TREE_DEPTH
+                "B+Tree insert descent exceeded MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
             )));
         }
 
@@ -1036,7 +1026,7 @@ impl<K: BTreeKey> CowBTree<K> {
 
     /// Rebuilds the B+Tree into a clean file at `path` containing only live (non-tombstoned)
     /// entries for which `keep(&key, decoded_val)` returns `true`, physically erasing all
-    /// excluded entries, tombstones, freed overflow chains, and historical CoW pages in one pass.
+    /// excluded entries, tombstones, freed overflow chains, and historical `CoW` pages in one pass.
     pub fn compact_file_filtered<P, F>(
         &mut self,
         path: P,
@@ -1106,8 +1096,7 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
             depth += 1;
             if depth > MAX_TREE_DEPTH {
                 return Err(MesoError::CorruptedData(format!(
-                    "BTreeSnapshot::get_kv exceeded MAX_TREE_DEPTH ({})",
-                    MAX_TREE_DEPTH
+                    "BTreeSnapshot::get_kv exceeded MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
                 )));
             }
 
@@ -1154,8 +1143,7 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
         loop {
             if depth >= MAX_TREE_DEPTH {
                 return Err(MesoError::CorruptedData(format!(
-                    "BTreeSnapshot::for_each_range descent exceeded MAX_TREE_DEPTH ({})",
-                    MAX_TREE_DEPTH
+                    "BTreeSnapshot::for_each_range descent exceeded MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
                 )));
             }
 
@@ -1186,8 +1174,7 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
             let node = self.pager.get_node::<K>(current_page_id)?;
             if node.header.is_leaf != 1 {
                 return Err(MesoError::CorruptedData(format!(
-                    "Non-leaf page {} encountered during for_each_range leaf traversal",
-                    current_page_id
+                    "Non-leaf page {current_page_id} encountered during for_each_range leaf traversal"
                 )));
             }
             let num_cells = usize::from(node.header.num_cells);
@@ -1228,8 +1215,7 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
                     loop {
                         if stack_len >= MAX_TREE_DEPTH {
                             return Err(MesoError::CorruptedData(format!(
-                                "BTreeSnapshot::for_each_range descent exceeded MAX_TREE_DEPTH ({})",
-                                MAX_TREE_DEPTH
+                                "BTreeSnapshot::for_each_range descent exceeded MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
                             )));
                         }
                         let sub_node = self.pager.get_node::<K>(current_page_id)?;
@@ -1239,8 +1225,7 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
                         let sub_cells = usize::from(sub_node.header.num_cells);
                         if sub_cells == 0 {
                             return Err(MesoError::CorruptedData(format!(
-                                "Empty internal node {} encountered during for_each_range",
-                                current_page_id
+                                "Empty internal node {current_page_id} encountered during for_each_range"
                             )));
                         }
                         stack[stack_len] = (current_page_id, 0);
@@ -1285,8 +1270,7 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
         loop {
             if depth >= MAX_TREE_DEPTH {
                 return Err(MesoError::CorruptedData(format!(
-                    "BTreeSnapshot::last_live_key descent exceeded MAX_TREE_DEPTH ({})",
-                    MAX_TREE_DEPTH
+                    "BTreeSnapshot::last_live_key descent exceeded MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
                 )));
             }
 
@@ -1297,8 +1281,7 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
                     return Ok(None);
                 }
                 return Err(MesoError::CorruptedData(format!(
-                    "Empty non-root or internal node {} encountered during last_live_key",
-                    current_page_id
+                    "Empty non-root or internal node {current_page_id} encountered during last_live_key"
                 )));
             }
 
@@ -1318,8 +1301,7 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
             let node = self.pager.get_node::<K>(current_page_id)?;
             if node.header.is_leaf != 1 {
                 return Err(MesoError::CorruptedData(format!(
-                    "Non-leaf page {} encountered during last_live_key leaf traversal",
-                    current_page_id
+                    "Non-leaf page {current_page_id} encountered during last_live_key leaf traversal"
                 )));
             }
             let num_cells = usize::from(node.header.num_cells);
@@ -1337,8 +1319,7 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
                     let prev_idx = child_idx - 1;
                     if prev_idx >= usize::from(parent.header.num_cells) {
                         return Err(MesoError::CorruptedData(format!(
-                            "Parent node {} child index {} out of bounds",
-                            parent_id, prev_idx
+                            "Parent node {parent_id} child index {prev_idx} out of bounds"
                         )));
                     }
 
@@ -1349,8 +1330,7 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
                     loop {
                         if stack_len >= MAX_TREE_DEPTH {
                             return Err(MesoError::CorruptedData(format!(
-                                "BTreeSnapshot::last_live_key descent exceeded MAX_TREE_DEPTH ({})",
-                                MAX_TREE_DEPTH
+                                "BTreeSnapshot::last_live_key descent exceeded MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
                             )));
                         }
                         let sub_node = self.pager.get_node::<K>(current_page_id)?;
@@ -1360,8 +1340,7 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
                         let sub_cells = usize::from(sub_node.header.num_cells);
                         if sub_cells == 0 {
                             return Err(MesoError::CorruptedData(format!(
-                                "Empty internal node {} encountered during last_live_key",
-                                current_page_id
+                                "Empty internal node {current_page_id} encountered during last_live_key"
                             )));
                         }
                         let rightmost_idx = sub_cells - 1;
@@ -1599,7 +1578,7 @@ impl EavtSnapshot {
         Ok(out)
     }
 
-    /// Returns the highest live EntityId recorded in the EAVT B+Tree, if non-empty.
+    /// Returns the highest live `EntityId` recorded in the EAVT B+Tree, if non-empty.
     pub fn max_entity_id(&self) -> Result<Option<EntityId>, MesoError> {
         Ok(self.core.last_live_key()?.map(|k| k.e))
     }
@@ -2073,8 +2052,7 @@ impl<'a, K: BTreeKey> BTreeRangeCursor<'a, K> {
         loop {
             if depth >= MAX_TREE_DEPTH {
                 return Err(MesoError::CorruptedData(format!(
-                    "BTreeRangeCursor descent exceeded MAX_TREE_DEPTH ({})",
-                    MAX_TREE_DEPTH
+                    "BTreeRangeCursor descent exceeded MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
                 )));
             }
 
@@ -2162,8 +2140,7 @@ impl<'a, K: BTreeKey> BTreeRangeCursor<'a, K> {
                     loop {
                         if self.stack_len >= MAX_TREE_DEPTH {
                             return Err(MesoError::CorruptedData(format!(
-                                "BTreeRangeCursor descent exceeded MAX_TREE_DEPTH ({})",
-                                MAX_TREE_DEPTH
+                                "BTreeRangeCursor descent exceeded MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
                             )));
                         }
                         let sub_node = self.pager.get_node::<K>(next_page_id)?;
@@ -2173,8 +2150,7 @@ impl<'a, K: BTreeKey> BTreeRangeCursor<'a, K> {
                         let sub_cells = usize::from(sub_node.header.num_cells);
                         if sub_cells == 0 {
                             return Err(MesoError::CorruptedData(format!(
-                                "Empty internal node {} encountered during BTreeRangeCursor",
-                                next_page_id
+                                "Empty internal node {next_page_id} encountered during BTreeRangeCursor"
                             )));
                         }
                         self.stack[self.stack_len] = (next_page_id, 0);

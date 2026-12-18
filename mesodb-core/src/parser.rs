@@ -525,7 +525,7 @@ fn unescape_datalog_str(raw: &str, span: pest::Span<'_>) -> Result<String, MesoE
 
 fn parse_string_pair(pair: pest::iterators::Pair<'_, Rule>) -> Result<String, MesoError> {
     let span = pair.as_span();
-    let raw = pair.into_inner().next().map(|p| p.as_str()).unwrap_or("");
+    let raw = pair.into_inner().next().map_or("", |p| p.as_str());
     unescape_datalog_str(raw, span)
 }
 

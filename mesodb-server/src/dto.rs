@@ -2049,12 +2049,12 @@ mod tests {
 
         // EDN schema vector parsing
         let edn_specs = parse_edn_schema(
-            r#"[{:db/ident :user/email
+            r"[{:db/ident :user/email
                  :db/valueType :db.type/string
                  :db/unique :db.unique/identity
                  :db/cardinality :db.cardinality/one
                  :db/isComponent false
-                 :db/noHistory true}]"#,
+                 :db/noHistory true}]",
         )
         .unwrap();
         assert_eq!(edn_specs.len(), 1);
@@ -2218,7 +2218,7 @@ mod tests {
     fn test_edn_query_map_and_raw_vector_parsing() {
         let raw_q = parse_edn_query("[:find ?e :where [?e :user/name ?n]]").unwrap();
         assert_eq!(raw_q.request.query, "[:find ?e :where [?e :user/name ?n]]");
-        assert!(raw_q.core_inputs.is_empty());
+        assert_eq!(raw_q.core_inputs, [] as [mesodb_core::QueryInput; 0]);
 
         let map_q = parse_edn_query(
             r#"{:query "[:find ?e :in $ ?name :where [?e :user/name ?name]]"

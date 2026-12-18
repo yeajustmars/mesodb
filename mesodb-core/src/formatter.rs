@@ -14,12 +14,12 @@ use crate::{
 #[path = "formatter_tests.rs"]
 mod tests;
 
-/// Formats a series of RecordBatches directly into a JSON string with zero intermediate structs.
+/// Formats a series of `RecordBatches` directly into a JSON string with zero intermediate structs.
 pub fn to_json_string(batches: &[RecordBatch], finds: &[FindSpec]) -> String {
     format_relation_json(batches, finds)
 }
 
-/// Formats RecordBatches into JSON respecting `:find` return shape and `:keys`/`:strs`/`:syms`.
+/// Formats `RecordBatches` into JSON respecting `:find` return shape and `:keys`/`:strs`/`:syms`.
 pub fn to_json_string_for_query(batches: &[RecordBatch], query: &Query) -> String {
     let pull_cols: Vec<bool> = query
         .find
@@ -42,7 +42,7 @@ pub fn to_json_string_for_query(batches: &[RecordBatch], query: &Query) -> Strin
             out
         }
         FindReturnShape::Collection => {
-            let est_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            let est_rows: usize = batches.iter().map(arrow::array::RecordBatch::num_rows).sum();
             let mut out = String::with_capacity(est_rows * 24 + 2);
             let is_pull = pull_cols.first().copied().unwrap_or(false);
             out.push('[');
@@ -88,7 +88,7 @@ fn format_relation_json(batches: &[RecordBatch], finds: &[FindSpec]) -> String {
         .map(|f| matches!(f, FindSpec::Pull(_, _)))
         .collect();
 
-    let est_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    let est_rows: usize = batches.iter().map(arrow::array::RecordBatch::num_rows).sum();
     let mut out = String::with_capacity(est_rows * 128 + 2);
 
     out.push('[');
@@ -177,7 +177,7 @@ fn format_json_cell(out: &mut String, column: &dyn Array, row: usize, is_pull: b
             if let Some(arr) = column.as_any().downcast_ref::<Float64Array>() {
                 let v = arr.value(row);
                 if v.is_finite() {
-                    let _ = write!(out, "{}", v);
+                    let _ = write!(out, "{v}");
                 } else {
                     out.push_str("null");
                 }
@@ -301,7 +301,7 @@ fn format_json_cell(out: &mut String, column: &dyn Array, row: usize, is_pull: b
 
 fn push_bytes_hex(out: &mut String, bytes: &[u8]) {
     for b in bytes {
-        let _ = write!(out, "{:02x}", b);
+        let _ = write!(out, "{b:02x}");
     }
 }
 
@@ -346,12 +346,12 @@ fn push_escaped_quoted(out: &mut String, s: &str, json_mode: bool) {
     out.push('"');
 }
 
-/// Formats a series of RecordBatches directly into an EDN string.
+/// Formats a series of `RecordBatches` directly into an EDN string.
 pub fn to_edn_string(batches: &[RecordBatch], finds: &[FindSpec]) -> String {
     format_relation_edn(batches, finds, None)
 }
 
-/// Formats RecordBatches into EDN respecting `:find` return shape and `:keys`/`:strs`/`:syms`.
+/// Formats `RecordBatches` into EDN respecting `:find` return shape and `:keys`/`:strs`/`:syms`.
 pub fn to_edn_string_for_query(batches: &[RecordBatch], query: &Query) -> String {
     let pull_cols: Vec<bool> = query
         .find
@@ -376,7 +376,7 @@ pub fn to_edn_string_for_query(batches: &[RecordBatch], query: &Query) -> String
             out
         }
         FindReturnShape::Collection => {
-            let est_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            let est_rows: usize = batches.iter().map(arrow::array::RecordBatch::num_rows).sum();
             let mut out = String::with_capacity(est_rows * 24 + 2);
             let is_pull = pull_cols.first().copied().unwrap_or(false);
             out.push('[');
@@ -426,7 +426,7 @@ fn format_relation_edn(
         .map(|f| matches!(f, FindSpec::Pull(_, _)))
         .collect();
 
-    let est_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    let est_rows: usize = batches.iter().map(arrow::array::RecordBatch::num_rows).sum();
     let mut out = String::with_capacity(est_rows * 128 + 2);
 
     out.push('[');
@@ -518,7 +518,7 @@ fn format_edn_cell(out: &mut String, column: &dyn Array, row: usize, is_pull: bo
                     out.push_str(&dt.to_rfc3339_opts(SecondsFormat::AutoSi, true));
                     out.push('"');
                 } else {
-                    let _ = write!(out, "{}", us);
+                    let _ = write!(out, "{us}");
                 }
             } else if let Some(arr) = column.as_any().downcast_ref::<Int64Array>() {
                 let _ = write!(out, "{}", arr.value(row));

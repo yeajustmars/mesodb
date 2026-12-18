@@ -105,7 +105,7 @@ enum ViewHandle<'a> {
     Owned(Arc<WorldView>),
 }
 
-impl<'a> ViewHandle<'a> {
+impl ViewHandle<'_> {
     #[inline]
     fn as_ref(&self) -> &WorldView {
         match self {
@@ -170,7 +170,7 @@ impl<'a> DbEnv<'a> {
         let name = src.unwrap_or(self.default_name.as_str());
         self.sources
             .get(name)
-            .ok_or_else(|| MesoError::PlanError(format!("Unknown database source: {}", name)))
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown database source: {name}")))
     }
 
     fn default_ctx(&self) -> Result<&DbSourceCtx<'a>, MesoError> {
@@ -445,8 +445,7 @@ impl<'a> QueryPlanner<'a> {
             if fast_ok {
                 let _ = writeln!(
                     out,
-                    "  FastPath: AggregateScanFastPath (AEVT register scan on {})",
-                    a_kw
+                    "  FastPath: AggregateScanFastPath (AEVT register scan on {a_kw})"
                 );
             }
         }
@@ -478,7 +477,7 @@ impl<'a> QueryPlanner<'a> {
 
         let mut mods = Vec::new();
         if let Some(ref rk) = query.return_keys {
-            mods.push(format!("return_keys={:?}", rk));
+            mods.push(format!("return_keys={rk:?}"));
         }
         if !query.with_vars.is_empty() {
             mods.push(format!("with={:?}", query.with_vars));
@@ -487,13 +486,13 @@ impl<'a> QueryPlanner<'a> {
             mods.push(format!("order_by={:?}", query.order_by));
         }
         if let Some(off) = query.offset {
-            mods.push(format!("offset={}", off));
+            mods.push(format!("offset={off}"));
         }
         if let Some(lim) = query.limit {
-            mods.push(format!("limit={}", lim));
+            mods.push(format!("limit={lim}"));
         }
         if let Some(ms) = query.timeout_ms {
-            mods.push(format!("timeout_ms={}", ms));
+            mods.push(format!("timeout_ms={ms}"));
         }
         let _ = writeln!(
             out,
@@ -681,14 +680,11 @@ impl<'a> QueryPlanner<'a> {
                 }
             }
 
-            let chosen_idx = match best_idx {
-                Some(i) => i,
-                None => {
-                    let Some(fallback) = scheduled.iter().position(|&s| !s) else {
-                        break;
-                    };
-                    fallback
-                }
+            let chosen_idx = if let Some(i) = best_idx { i } else {
+                let Some(fallback) = scheduled.iter().position(|&s| !s) else {
+                    break;
+                };
+                fallback
             };
 
             scheduled[chosen_idx] = true;
@@ -806,8 +802,7 @@ impl<'a> QueryPlanner<'a> {
 
                     let _ = writeln!(
                         out,
-                        "{pad}{cur_step}. DataPattern [{} {:?} {:?} {:?}] -> index={}, join={}, est_card={}",
-                        db_name, e, a, v, index_desc, join_desc, est_card
+                        "{pad}{cur_step}. DataPattern [{db_name} {e:?} {a:?} {v:?}] -> index={index_desc}, join={join_desc}, est_card={est_card}"
                     );
                 }
                 WhereClause::Function {
@@ -822,15 +817,13 @@ impl<'a> QueryPlanner<'a> {
                     };
                     let _ = writeln!(
                         out,
-                        "{pad}{cur_step}. {kind} ({fn_name}) binding={:?} est_cost={best_cost}",
-                        binding
+                        "{pad}{cur_step}. {kind} ({fn_name}) binding={binding:?} est_cost={best_cost}"
                     );
                 }
                 WhereClause::RuleExpr { rule_name, args } => {
                     let _ = writeln!(
                         out,
-                        "{pad}{cur_step}. RuleLookup ({rule_name} {:?}) -> join=HashJoin, est_cost={best_cost}",
-                        args
+                        "{pad}{cur_step}. RuleLookup ({rule_name} {args:?}) -> join=HashJoin, est_cost={best_cost}"
                     );
                 }
                 WhereClause::And(sub) => {
@@ -853,8 +846,7 @@ impl<'a> QueryPlanner<'a> {
                 } => {
                     let _ = writeln!(
                         out,
-                        "{pad}{cur_step}. Or (join_vars={:?}) -> join=Union + HashJoin, est_cost={best_cost}:",
-                        join_vars
+                        "{pad}{cur_step}. Or (join_vars={join_vars:?}) -> join=Union + HashJoin, est_cost={best_cost}:"
                     );
                     for (b_idx, branch) in branches.iter().enumerate() {
                         let _ = writeln!(out, "{pad}  Branch {b_idx}:");
@@ -877,8 +869,7 @@ impl<'a> QueryPlanner<'a> {
                 } => {
                     let _ = writeln!(
                         out,
-                        "{pad}{cur_step}. Not (join_vars={:?}) -> join=AntiJoin, est_cost={best_cost}:",
-                        join_vars
+                        "{pad}{cur_step}. Not (join_vars={join_vars:?}) -> join=AntiJoin, est_cost={best_cost}:"
                     );
                     let mut n_bound = bound_set.clone();
                     self.explain_clauses(
@@ -897,8 +888,7 @@ impl<'a> QueryPlanner<'a> {
                 } => {
                     let _ = writeln!(
                         out,
-                        "{pad}{cur_step}. CorrelatedMemoizedSubquery inputs={:?} binding={:?} est_cost={best_cost}",
-                        inputs, binding
+                        "{pad}{cur_step}. CorrelatedMemoizedSubquery inputs={inputs:?} binding={binding:?} est_cost={best_cost}"
                     );
                 }
             }
@@ -1191,10 +1181,10 @@ impl<'a> QueryPlanner<'a> {
 
         let a_id = active_schema
             .get_id(a_kw)
-            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", a_kw)))?;
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {a_kw}")))?;
         let attr = active_schema
             .get_by_id(a_id)
-            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute id: {}", a_id)))?;
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute id: {a_id}")))?;
 
         // Validate `:with` variables upfront.
         let mut with_has_e = false;
@@ -1206,8 +1196,7 @@ impl<'a> QueryPlanner<'a> {
                 with_has_v = true;
             } else {
                 return Err(MesoError::PlanError(format!(
-                    "Unbound variable in :with: {}",
-                    wv
+                    "Unbound variable in :with: {wv}"
                 )));
             }
         }
@@ -1230,8 +1219,7 @@ impl<'a> QueryPlanner<'a> {
                 AggTarget::Value
             } else {
                 return Err(MesoError::PlanError(format!(
-                    "Unbound aggregate variable: {}",
-                    arg
+                    "Unbound aggregate variable: {arg}"
                 )));
             };
             let Some(fast_kind) = FastAggKind::from_agg_kind(agg_kind) else {
@@ -1497,10 +1485,10 @@ impl<'a> QueryPlanner<'a> {
             }
             let a_id = active_schema
                 .get_id(a_kw)
-                .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", a_kw)))?;
+                .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {a_kw}")))?;
             let attr = active_schema
                 .get_by_id(a_id)
-                .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute id: {}", a_id)))?;
+                .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute id: {a_id}")))?;
             if attr.cardinality != Cardinality::One {
                 return Ok(None);
             }
@@ -1665,8 +1653,7 @@ impl<'a> QueryPlanner<'a> {
                 }
             } else {
                 return Err(MesoError::PlanError(format!(
-                    "Unbound variable in :with: {}",
-                    wv
+                    "Unbound variable in :with: {wv}"
                 )));
             }
         }
@@ -1682,8 +1669,7 @@ impl<'a> QueryPlanner<'a> {
                 return Ok(None);
             } else {
                 return Err(MesoError::PlanError(format!(
-                    "Unbound aggregate variable: {}",
-                    arg
+                    "Unbound aggregate variable: {arg}"
                 )));
             };
             if !fast_agg_supported_for_type(fast_kind, target, &attr_v.value_type) {
@@ -1938,10 +1924,10 @@ impl<'a> QueryPlanner<'a> {
 
         let a_id = active_schema
             .get_id(a_kw)
-            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", a_kw)))?;
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {a_kw}")))?;
         let attr = active_schema
             .get_by_id(a_id)
-            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute id: {}", a_id)))?;
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute id: {a_id}")))?;
 
         let mut impossible_predicate = false;
 
@@ -2017,8 +2003,7 @@ impl<'a> QueryPlanner<'a> {
         for wv in &query.with_vars {
             if !is_pattern_var(wv.as_str()) {
                 return Err(MesoError::PlanError(format!(
-                    "Unbound variable in :with: {}",
-                    wv
+                    "Unbound variable in :with: {wv}"
                 )));
             }
         }
@@ -2059,8 +2044,7 @@ impl<'a> QueryPlanner<'a> {
             let kind = AggKind::parse(func, None)?;
             if !is_pattern_var(arg.as_str()) {
                 return Err(MesoError::PlanError(format!(
-                    "Unbound aggregate variable: {}",
-                    arg
+                    "Unbound aggregate variable: {arg}"
                 )));
             }
             if !matches!(kind, AggKind::Count | AggKind::CountDistinct) {
@@ -2152,8 +2136,7 @@ impl<'a> QueryPlanner<'a> {
                 default_fields.push(Field::new(vname.replace('?', ""), DataType::Boolean, true));
             } else {
                 return Err(MesoError::PlanError(format!(
-                    "Unbound variable in find: {}",
-                    vname
+                    "Unbound variable in find: {vname}"
                 )));
             }
         }
@@ -2247,10 +2230,10 @@ impl<'a> QueryPlanner<'a> {
 
             let a_id = active_schema
                 .get_id(a_kw)
-                .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", a_kw)))?;
+                .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {a_kw}")))?;
             let attr = active_schema
                 .get_by_id(a_id)
-                .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute id: {}", a_id)))?;
+                .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute id: {a_id}")))?;
 
             if is_literal_term(v) {
                 if let Some(coerced) = coerce_literal_for_attr(v, &attr.value_type) {
@@ -2282,8 +2265,7 @@ impl<'a> QueryPlanner<'a> {
         for wv in &query.with_vars {
             if wv.as_str() != e_var && !fetch_vars_seen.contains(wv.as_str()) {
                 return Err(MesoError::PlanError(format!(
-                    "Unbound variable in :with: {}",
-                    wv
+                    "Unbound variable in :with: {wv}"
                 )));
             }
         }
@@ -2326,8 +2308,7 @@ impl<'a> QueryPlanner<'a> {
         {
             if arg.as_str() != e_var {
                 return Err(MesoError::PlanError(format!(
-                    "Unbound aggregate variable: {}",
-                    arg
+                    "Unbound aggregate variable: {arg}"
                 )));
             }
             let kind = AggKind::parse(func, None)?;
@@ -2394,8 +2375,7 @@ impl<'a> QueryPlanner<'a> {
                 && !fetch_vars_seen.contains(v.as_str())
             {
                 return Err(MesoError::PlanError(format!(
-                    "Unbound variable in find: {}",
-                    v
+                    "Unbound variable in find: {v}"
                 )));
             }
         }
@@ -2586,8 +2566,7 @@ impl<'a> QueryPlanner<'a> {
                         let len = cell.inline_len as usize;
                         if len > INLINE_SSO_CAP {
                             return Err(MesoError::CorruptedData(format!(
-                                "CellValue inline_len {} exceeds INLINE_SSO_CAP ({})",
-                                len, INLINE_SSO_CAP
+                                "CellValue inline_len {len} exceeds INLINE_SSO_CAP ({INLINE_SSO_CAP})"
                             )));
                         }
                         cell_storage = cell;
@@ -2823,10 +2802,10 @@ impl<'a> QueryPlanner<'a> {
 
             let a_id = active_schema
                 .get_id(a_kw)
-                .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", a_kw)))?;
+                .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {a_kw}")))?;
             let attr = active_schema
                 .get_by_id(a_id)
-                .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute id: {}", a_id)))?;
+                .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute id: {a_id}")))?;
 
             let on_a = e_var.as_str() == e_a;
             if is_literal_term(v) {
@@ -2977,8 +2956,7 @@ impl<'a> QueryPlanner<'a> {
         for wv in &query.with_vars {
             let Some(src) = resolve_var_src(wv.as_str()) else {
                 return Err(MesoError::PlanError(format!(
-                    "Unbound variable in :with: {}",
-                    wv
+                    "Unbound variable in :with: {wv}"
                 )));
             };
             with_srcs.push(src);
@@ -2992,8 +2970,7 @@ impl<'a> QueryPlanner<'a> {
             };
             let Some(src) = resolve_var_src(v.as_str()) else {
                 return Err(MesoError::PlanError(format!(
-                    "Unbound variable in find: {}",
-                    v
+                    "Unbound variable in find: {v}"
                 )));
             };
             let dt = match src {
@@ -3187,9 +3164,7 @@ impl<'a> QueryPlanner<'a> {
             }
         };
 
-        let mut dedup = if !needs_dedup {
-            RefJoinDedup::None
-        } else {
+        let mut dedup = if needs_dedup {
             let mut dedup_keys: Vec<RefJoinFindSrc> =
                 Vec::with_capacity(find_sources.len() + with_srcs.len());
             for &s in find_sources.iter().chain(with_srcs.iter()) {
@@ -3233,6 +3208,8 @@ impl<'a> QueryPlanner<'a> {
                     scratch: Vec::with_capacity(n),
                 }
             }
+        } else {
+            RefJoinDedup::None
         };
 
         let ram_eavt_empty = self.view.ram_overlay.eavt.is_empty();
@@ -3571,8 +3548,7 @@ impl<'a> QueryPlanner<'a> {
         for wv in &query.with_vars {
             if !is_bound_var(wv.as_str()) {
                 return Err(MesoError::PlanError(format!(
-                    "Unbound variable in :with: {}",
-                    wv
+                    "Unbound variable in :with: {wv}"
                 )));
             }
         }
@@ -3589,8 +3565,7 @@ impl<'a> QueryPlanner<'a> {
         if let Some((func, agg_arg, agg_kind)) = single_count_agg {
             if !is_bound_var(agg_arg) {
                 return Err(MesoError::PlanError(format!(
-                    "Unbound aggregate variable: {}",
-                    agg_arg
+                    "Unbound aggregate variable: {agg_arg}"
                 )));
             }
             let default_fields = vec![Field::new(
@@ -3685,8 +3660,7 @@ impl<'a> QueryPlanner<'a> {
                 find_slots.push(TcFindSlot::Arg1);
             } else {
                 return Err(MesoError::PlanError(format!(
-                    "Unbound variable in find: {}",
-                    vname
+                    "Unbound variable in find: {vname}"
                 )));
             }
             default_fields.push(Field::new(vname.replace('?', ""), DataType::UInt64, true));
@@ -3861,15 +3835,13 @@ impl<'a> QueryPlanner<'a> {
                     } else {
                         let input = self.inputs.get(input_idx).ok_or_else(|| {
                             MesoError::InvalidQuery(format!(
-                                "Missing QueryInput::Database argument for {}",
-                                ds
+                                "Missing QueryInput::Database argument for {ds}"
                             ))
                         })?;
                         input_idx += 1;
                         let QueryInput::Database(view_arc) = input else {
                             return Err(MesoError::InvalidQuery(format!(
-                                "Expected QueryInput::Database for {}",
-                                ds
+                                "Expected QueryInput::Database for {ds}"
                             )));
                         };
                         db_views.push((ds.clone(), ViewHandle::Owned(Arc::clone(view_arc))));
@@ -3877,14 +3849,13 @@ impl<'a> QueryPlanner<'a> {
                 }
                 InSpec::Variable(var) => {
                     let input = self.inputs.get(input_idx).ok_or_else(|| {
-                        MesoError::InvalidQuery(format!("Missing scalar :in argument for {}", var))
+                        MesoError::InvalidQuery(format!("Missing scalar :in argument for {var}"))
                     })?;
                     input_idx += 1;
 
                     let QueryInput::Scalar(val) = input else {
                         return Err(MesoError::InvalidQuery(format!(
-                            "Expected QueryInput::Scalar for {}",
-                            var
+                            "Expected QueryInput::Scalar for {var}"
                         )));
                     };
 
@@ -3896,16 +3867,14 @@ impl<'a> QueryPlanner<'a> {
                 InSpec::Collection(var) => {
                     let input = self.inputs.get(input_idx).ok_or_else(|| {
                         MesoError::InvalidQuery(format!(
-                            "Missing collection :in argument for [{} ...]",
-                            var
+                            "Missing collection :in argument for [{var} ...]"
                         ))
                     })?;
                     input_idx += 1;
 
                     let QueryInput::Collection(vals) = input else {
                         return Err(MesoError::InvalidQuery(format!(
-                            "Expected QueryInput::Collection for [{} ...]",
-                            var
+                            "Expected QueryInput::Collection for [{var} ...]"
                         )));
                     };
 
@@ -4106,8 +4075,7 @@ impl<'a> QueryPlanner<'a> {
                                     .is_some_and(|vid| bound_set.contains(&vid));
                                 if !is_bound {
                                     return Err(MesoError::PlanError(format!(
-                                        "not-join variable {} is unbound in outer query",
-                                        v
+                                        "not-join variable {v} is unbound in outer query"
                                     )));
                                 }
                             }
@@ -4149,8 +4117,7 @@ impl<'a> QueryPlanner<'a> {
                         } => {
                             if let Term::Variable(v) = inner.as_ref() {
                                 return Err(MesoError::PlanError(format!(
-                                    "Unbound variable {} in lookup ref",
-                                    v
+                                    "Unbound variable {v} in lookup ref"
                                 )));
                             }
                         }
@@ -4247,7 +4214,7 @@ impl<'a> QueryPlanner<'a> {
                 if is_db_builtin_function(fn_name) {
                     return Ok(Some(3));
                 }
-                Ok(Some(if binding.is_none() { 0 } else { 1 }))
+                Ok(Some(u64::from(!binding.is_none())))
             }
             WhereClause::Not { join_vars, clauses } => {
                 if let Some(jvars) = join_vars {
@@ -4296,7 +4263,7 @@ impl<'a> QueryPlanner<'a> {
                 let a_bound = match a {
                     Term::Keyword(kw) => {
                         let a_id = active_schema.get_id(kw).ok_or_else(|| {
-                            MesoError::PlanError(format!("Unknown attribute: {}", kw))
+                            MesoError::PlanError(format!("Unknown attribute: {kw}"))
                         })?;
                         resolved_attr = active_schema.get_by_id(a_id);
                         true
@@ -4323,13 +4290,11 @@ impl<'a> QueryPlanner<'a> {
                         if let Some(lit_val) = coerce_literal_for_attr(v, &attr.value_type) {
                             let card = db_ctx.view().bitmap_index.cardinality(attr.id, &lit_val);
                             return Ok(Some(card.max(1)));
-                        } else {
-                            // Incompatible literal type matches 0 rows -> schedule early to short-circuit
-                            return Ok(Some(1));
                         }
-                    } else {
-                        return Ok(Some(20));
+                        // Incompatible literal type matches 0 rows -> schedule early to short-circuit
+                        return Ok(Some(1));
                     }
+                    return Ok(Some(20));
                 }
                 if e_bound && !a_bound {
                     return Ok(Some(8));
@@ -4360,7 +4325,7 @@ impl<'a> QueryPlanner<'a> {
             WhereClause::RuleExpr { rule_name, args } => {
                 let table = rules
                     .get(rule_name)
-                    .ok_or_else(|| MesoError::PlanError(format!("Unknown rule: {}", rule_name)))?;
+                    .ok_or_else(|| MesoError::PlanError(format!("Unknown rule: {rule_name}")))?;
                 if args.len() != table.arity {
                     return Err(MesoError::PlanError(format!(
                         "Rule {} arity mismatch: expected {}, got {}",
@@ -4496,7 +4461,7 @@ impl<'a> QueryPlanner<'a> {
             WhereClause::RuleExpr { rule_name, args } => {
                 let table = rules
                     .get(rule_name)
-                    .ok_or_else(|| MesoError::PlanError(format!("Unknown rule: {}", rule_name)))?;
+                    .ok_or_else(|| MesoError::PlanError(format!("Unknown rule: {rule_name}")))?;
                 if args.len() != table.arity {
                     return Err(MesoError::PlanError(format!(
                         "Rule {} arity mismatch: expected {}, got {}",
@@ -4528,8 +4493,7 @@ impl<'a> QueryPlanner<'a> {
                                 const_filters.push((i, val));
                             } else {
                                 return Err(MesoError::InvalidQuery(format!(
-                                    "Unsupported rule argument in {}: {:?}",
-                                    rule_name, other
+                                    "Unsupported rule argument in {rule_name}: {other:?}"
                                 )));
                             }
                         }
@@ -4603,8 +4567,7 @@ impl<'a> QueryPlanner<'a> {
                         for vname in jvars {
                             if !branch_set.contains(vname.as_str()) {
                                 return Err(MesoError::PlanError(format!(
-                                    "or-join variable {} is unbound in branch {}",
-                                    vname, b_idx
+                                    "or-join variable {vname} is unbound in branch {b_idx}"
                                 )));
                             }
                         }
@@ -4675,8 +4638,7 @@ impl<'a> QueryPlanner<'a> {
                             if evaluated.col_index(vid).is_none() {
                                 let vname = interner.name(vid).unwrap_or("?");
                                 return Err(MesoError::PlanError(format!(
-                                    "or-join variable {} is unbound in branch {}",
-                                    vname, b_idx
+                                    "or-join variable {vname} is unbound in branch {b_idx}"
                                 )));
                             }
                         }
@@ -4704,20 +4666,17 @@ impl<'a> QueryPlanner<'a> {
                     for vname in jvars {
                         let vid = interner.lookup(vname).ok_or_else(|| {
                             MesoError::PlanError(format!(
-                                "not-join variable {} is unbound in outer query",
-                                vname
+                                "not-join variable {vname} is unbound in outer query"
                             ))
                         })?;
                         if current_rel.col_index(vid).is_none() {
                             return Err(MesoError::PlanError(format!(
-                                "not-join variable {} is unbound in outer query",
-                                vname
+                                "not-join variable {vname} is unbound in outer query"
                             )));
                         }
                         if !inner_name_set.contains(vname.as_str()) {
                             return Err(MesoError::PlanError(format!(
-                                "not-join variable {} is unbound in not-join body",
-                                vname
+                                "not-join variable {vname} is unbound in not-join body"
                             )));
                         }
                         if !vids.contains(&vid) {
@@ -4746,8 +4705,7 @@ impl<'a> QueryPlanner<'a> {
                             && inner_rel.col_index(vid).is_none()
                         {
                             return Err(MesoError::PlanError(format!(
-                                "not-join variable {} is unbound in not-join body",
-                                vname
+                                "not-join variable {vname} is unbound in not-join body"
                             )));
                         }
                     }
@@ -4821,8 +4779,7 @@ impl<'a> QueryPlanner<'a> {
             Term::Variable(_) | Term::Blank => None,
             other => {
                 return Err(MesoError::InvalidQuery(format!(
-                    "Invalid entity term in DataPattern: {:?}",
-                    other
+                    "Invalid entity term in DataPattern: {other:?}"
                 )));
             }
         };
@@ -4831,9 +4788,9 @@ impl<'a> QueryPlanner<'a> {
             Term::Keyword(kw) => {
                 let a_id = active_schema
                     .get_id(kw)
-                    .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", kw)))?;
+                    .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {kw}")))?;
                 Some(active_schema.get_by_id(a_id).ok_or_else(|| {
-                    MesoError::PlanError(format!("Unknown attribute id: {}", a_id))
+                    MesoError::PlanError(format!("Unknown attribute id: {a_id}"))
                 })?)
             }
             Term::Integer(id) => {
@@ -4851,8 +4808,7 @@ impl<'a> QueryPlanner<'a> {
             Term::Variable(_) | Term::Blank => None,
             other => {
                 return Err(MesoError::InvalidQuery(format!(
-                    "Invalid attribute term in DataPattern: {:?}",
-                    other
+                    "Invalid attribute term in DataPattern: {other:?}"
                 )));
             }
         };
@@ -4877,8 +4833,7 @@ impl<'a> QueryPlanner<'a> {
             Some(Term::Variable(_) | Term::Blank) | None => None,
             Some(other) => {
                 return Err(MesoError::InvalidQuery(format!(
-                    "Invalid tx term in DataPattern: {:?}",
-                    other
+                    "Invalid tx term in DataPattern: {other:?}"
                 )));
             }
         };
@@ -4888,8 +4843,7 @@ impl<'a> QueryPlanner<'a> {
             Some(Term::Variable(_) | Term::Blank) | None => None,
             Some(other) => {
                 return Err(MesoError::InvalidQuery(format!(
-                    "Invalid op term in DataPattern: {:?}",
-                    other
+                    "Invalid op term in DataPattern: {other:?}"
                 )));
             }
         };
@@ -5079,10 +5033,10 @@ impl<'a> QueryPlanner<'a> {
     ) -> Result<Vec<EntityId>, MesoError> {
         let a_id = active_schema
             .get_id(lref_attr_kw)
-            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", lref_attr_kw)))?;
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {lref_attr_kw}")))?;
         let attr = active_schema
             .get_by_id(a_id)
-            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {}", lref_attr_kw)))?;
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {lref_attr_kw}")))?;
 
         let Some(coerced) = coerce_value_for_attr(raw_val, &attr.value_type) else {
             return Ok(Vec::new());
@@ -5148,23 +5102,22 @@ impl<'a> QueryPlanner<'a> {
         // Validate lookup ref attribute and pattern attribute upfront
         if active_schema.get_id(lref_attr_kw).is_none() {
             return Err(MesoError::PlanError(format!(
-                "Unknown attribute: {}",
-                lref_attr_kw
+                "Unknown attribute: {lref_attr_kw}"
             )));
         }
         if let Term::Keyword(kw) = a_term
             && active_schema.get_id(kw).is_none()
         {
-            return Err(MesoError::PlanError(format!("Unknown attribute: {}", kw)));
+            return Err(MesoError::PlanError(format!("Unknown attribute: {kw}")));
         }
 
         // Case 1: Lookup ref value is a bound variable (e.g. `[[:user/email ?email] :user/name ?n]`)
         if let Term::Variable(var_name) = lref_val_term {
             let vid = interner.lookup(var_name).ok_or_else(|| {
-                MesoError::PlanError(format!("Unbound variable {} in lookup ref", var_name))
+                MesoError::PlanError(format!("Unbound variable {var_name} in lookup ref"))
             })?;
             let col_idx = current_rel.col_index(vid).ok_or_else(|| {
-                MesoError::PlanError(format!("Unbound variable {} in lookup ref", var_name))
+                MesoError::PlanError(format!("Unbound variable {var_name} in lookup ref"))
             })?;
 
             if current_rel.is_empty() {
@@ -5238,8 +5191,7 @@ impl<'a> QueryPlanner<'a> {
         // Case 2: Lookup ref value is a constant literal (e.g. `[[:user/email "a@b.com"] :user/name ?n]`)
         let Some(lit_val) = literal_term_to_value(lref_val_term) else {
             return Err(MesoError::InvalidQuery(format!(
-                "Invalid value term in lookup ref: {:?}",
-                lref_val_term
+                "Invalid value term in lookup ref: {lref_val_term:?}"
             )));
         };
 
@@ -5340,10 +5292,10 @@ impl<'a> QueryPlanner<'a> {
             Term::Integer(id) => Ok((*id >= 0).then_some(*id as u64)),
             Term::Variable(v) => {
                 let vid = interner.lookup(v).ok_or_else(|| {
-                    MesoError::PlanError(format!("Unbound variable {} in DB function", v))
+                    MesoError::PlanError(format!("Unbound variable {v} in DB function"))
                 })?;
                 let ci = rel.col_index(vid).ok_or_else(|| {
-                    MesoError::PlanError(format!("Unbound variable {} in DB function", v))
+                    MesoError::PlanError(format!("Unbound variable {v} in DB function"))
                 })?;
                 Ok(value_as_entity_id(&row[ci]))
             }
@@ -5796,8 +5748,7 @@ impl<'a> QueryPlanner<'a> {
             }
 
             _ => Err(MesoError::PlanError(format!(
-                "Unknown DB built-in function: {}",
-                fn_name
+                "Unknown DB built-in function: {fn_name}"
             ))),
         }
     }
@@ -5897,8 +5848,7 @@ impl<'a> QueryPlanner<'a> {
                             pre_resolved_dbs.insert(i, src_ctx.view.to_arc());
                         } else {
                             return Err(MesoError::InvalidQuery(format!(
-                                "Expected database source for inner :in {}",
-                                ds_spec
+                                "Expected database source for inner :in {ds_spec}"
                             )));
                         }
                     }
@@ -6880,8 +6830,7 @@ impl<'a> QueryPlanner<'a> {
             for head_arg in &def.head.args {
                 if !body_set.contains(head_arg.as_str()) {
                     return Err(MesoError::PlanError(format!(
-                        "Unbound variable {} in rule {}",
-                        head_arg, name
+                        "Unbound variable {head_arg} in rule {name}"
                     )));
                 }
             }
@@ -6966,8 +6915,7 @@ impl<'a> QueryPlanner<'a> {
                     }
                     if iter >= MAX_RULE_ITERATIONS {
                         return Err(MesoError::PlanError(format!(
-                            "Recursive rule exceeded MAX_RULE_ITERATIONS ({})",
-                            MAX_RULE_ITERATIONS
+                            "Recursive rule exceeded MAX_RULE_ITERATIONS ({MAX_RULE_ITERATIONS})"
                         )));
                     }
                     iter += 1;
@@ -7029,7 +6977,7 @@ impl<'a> QueryPlanner<'a> {
 
                                     // Rewrite the focused RuleExpr to read from a synthetic `__delta` rule entry
                                     let delta_key =
-                                        format!("__delta_{}_{}", focus_rule, focus_clause_idx);
+                                        format!("__delta_{focus_rule}_{focus_clause_idx}");
                                     env.insert(
                                         delta_key.clone(),
                                         CompiledRuleTable {
@@ -7339,8 +7287,7 @@ fn validate_term_vars_bound(
                 .is_some_and(|vid| rel.col_index(vid).is_some());
             if !bound {
                 return Err(MesoError::PlanError(format!(
-                    "Unbound variable {} in function {}",
-                    v, fn_name
+                    "Unbound variable {v} in function {fn_name}"
                 )));
             }
             Ok(())
@@ -7365,10 +7312,10 @@ fn eval_term_for_row(
     match term {
         Term::Variable(v) => {
             let vid = interner.lookup(v).ok_or_else(|| {
-                MesoError::PlanError(format!("Unbound variable {} in expression", v))
+                MesoError::PlanError(format!("Unbound variable {v} in expression"))
             })?;
             let ci = rel.col_index(vid).ok_or_else(|| {
-                MesoError::PlanError(format!("Unbound variable {} in expression", v))
+                MesoError::PlanError(format!("Unbound variable {v} in expression"))
             })?;
             Ok(Some(row[ci].clone()))
         }
@@ -7405,10 +7352,10 @@ fn resolve_attr_term_for_row(
         }
         Term::Variable(v) => {
             let vid = interner.lookup(v).ok_or_else(|| {
-                MesoError::PlanError(format!("Unbound variable {} in attribute position", v))
+                MesoError::PlanError(format!("Unbound variable {v} in attribute position"))
             })?;
             let ci = rel.col_index(vid).ok_or_else(|| {
-                MesoError::PlanError(format!("Unbound variable {} in attribute position", v))
+                MesoError::PlanError(format!("Unbound variable {v} in attribute position"))
             })?;
             let val = row[ci].clone();
             let aid = match &val {
@@ -7418,8 +7365,7 @@ fn resolve_attr_term_for_row(
             Ok((val, aid))
         }
         other => Err(MesoError::InvalidQuery(format!(
-            "Invalid attribute argument in DB function: {:?}",
-            other
+            "Invalid attribute argument in DB function: {other:?}"
         ))),
     }
 }
@@ -7781,7 +7727,7 @@ fn collect_all_var_names_in_clauses(clauses: &[WhereClause], out: &mut Vec<Strin
                     match term {
                         Term::Variable(s) => {
                             if !out.iter().any(|existing| existing == s) {
-                                out.push(s.to_string());
+                                out.push(s.clone());
                             }
                         }
                         Term::Vector(elems) => {
@@ -8378,9 +8324,7 @@ fn can_skip_projection_dedup(
                 }
             }
             WhereClause::Function {
-                binding: None | Some(Binding::Scalar(_)) | Some(Binding::Tuple(_)),
-                ..
-            } => {}
+binding: None | Some(Binding::Scalar(_) | Binding::Tuple(_)), .. } => {}
             WhereClause::Not { .. } => {}
             WhereClause::RuleExpr { args, .. } => {
                 if args.iter().any(|t| matches!(t, Term::Blank)) {
@@ -8558,8 +8502,7 @@ fn extract_ref_join_prim64(
                 TAG_FLOAT64 => Ok(canonicalize_f64(f64::from_le_bytes(bytes)).to_bits()),
                 TAG_INT64 | TAG_REF => Ok(u64::from_le_bytes(bytes)),
                 tag => Err(MesoError::CorruptedData(format!(
-                    "Unexpected primitive CellValue tag {} in RefJoin dedup",
-                    tag
+                    "Unexpected primitive CellValue tag {tag} in RefJoin dedup"
                 ))),
             }
         }
@@ -8595,8 +8538,7 @@ fn extract_ref_join_str<'a, 'b: 'a>(
             let len = cell.inline_len as usize;
             if len > INLINE_SSO_CAP {
                 return Err(MesoError::CorruptedData(format!(
-                    "CellValue inline_len {} exceeds INLINE_SSO_CAP ({})",
-                    len, INLINE_SSO_CAP
+                    "CellValue inline_len {len} exceeds INLINE_SSO_CAP ({INLINE_SSO_CAP})"
                 )));
             }
             std::str::from_utf8(&cell.payload[..len])
@@ -8608,13 +8550,11 @@ fn extract_ref_join_str<'a, 'b: 'a>(
                 Ok(owned_buf.as_deref().unwrap())
             }
             other => Err(MesoError::CorruptedData(format!(
-                "Expected String/Keyword in RefJoin dedup, got {:?}",
-                other
+                "Expected String/Keyword in RefJoin dedup, got {other:?}"
             ))),
         },
         ProbedCell::Ram(other) => Err(MesoError::CorruptedData(format!(
-            "Expected String/Keyword in RefJoin dedup, got {:?}",
-            other
+            "Expected String/Keyword in RefJoin dedup, got {other:?}"
         ))),
     }
 }
@@ -8724,8 +8664,7 @@ impl TypedColBuilder {
             (TypedColBuilder::Bytes(b), Value::Bytes(bytes)) => b.append_value(bytes.as_slice()),
             _ => {
                 return Err(MesoError::CorruptedData(format!(
-                    "Unexpected Value variant for typed Arrow builder: {:?}",
-                    v
+                    "Unexpected Value variant for typed Arrow builder: {v:?}"
                 )));
             }
         }
@@ -8818,8 +8757,7 @@ impl TypedColBuilder {
                 let len = cell.inline_len as usize;
                 if len > INLINE_SSO_CAP {
                     return Err(MesoError::CorruptedData(format!(
-                        "CellValue inline_len {} exceeds INLINE_SSO_CAP ({})",
-                        len, INLINE_SSO_CAP
+                        "CellValue inline_len {len} exceeds INLINE_SSO_CAP ({INLINE_SSO_CAP})"
                     )));
                 }
                 let s = std::str::from_utf8(&cell.payload[..len]).map_err(|_| {
@@ -8834,8 +8772,7 @@ impl TypedColBuilder {
                 let len = cell.inline_len as usize;
                 if len > INLINE_SSO_CAP {
                     return Err(MesoError::CorruptedData(format!(
-                        "CellValue inline_len {} exceeds INLINE_SSO_CAP ({})",
-                        len, INLINE_SSO_CAP
+                        "CellValue inline_len {len} exceeds INLINE_SSO_CAP ({INLINE_SSO_CAP})"
                     )));
                 }
                 b.append_value(&cell.payload[..len]);
@@ -9003,8 +8940,7 @@ fn encode_inline_disk_key(cell: &CellValue) -> Result<Option<[u8; 24]>, MesoErro
     let len = usize::from(cell.inline_len);
     if len > INLINE_SSO_CAP {
         return Err(MesoError::CorruptedData(format!(
-            "CellValue inline_len {} exceeds INLINE_SSO_CAP ({})",
-            len, INLINE_SSO_CAP
+            "CellValue inline_len {len} exceeds INLINE_SSO_CAP ({INLINE_SSO_CAP})"
         )));
     }
     let mut key = [0u8; 24];
@@ -9131,8 +9067,7 @@ impl GroupedUnboxedAgg {
                 ValueType::Boolean => GroupedPreAggDedup::GroupBool(AHashSet::new()),
                 _ => {
                     return Err(MesoError::PlanError(format!(
-                        "Unsupported grouped unboxed dedup type {:?}",
-                        vt
+                        "Unsupported grouped unboxed dedup type {vt:?}"
                     )));
                 }
             }
@@ -9296,8 +9231,7 @@ impl GroupedUnboxedAgg {
                     Ok(())
                 }
                 other => Err(MesoError::CorruptedData(format!(
-                    "Unexpected RAM Value {:?} for grouped unboxed aggregator",
-                    other
+                    "Unexpected RAM Value {other:?} for grouped unboxed aggregator"
                 ))),
             },
         }
@@ -9614,10 +9548,10 @@ where
 
     let rh0 = rec_def.head.args[0].as_str();
     let rh1 = rec_def.head.args[1].as_str();
-    let (rec_step_from, rec_step_to) = if !reverse_edge {
-        (re.as_str(), rv.as_str())
-    } else {
+    let (rec_step_from, rec_step_to) = if reverse_edge {
         (rv.as_str(), re.as_str())
+    } else {
+        (re.as_str(), rv.as_str())
     };
 
     let right_rec = rec_step_from == rh0
@@ -9834,19 +9768,19 @@ impl<'a> TcGraphView<'a> {
 
     #[inline]
     fn adj_fwd(&self, r: u32) -> &'a [u32] {
-        if !self.reverse_edge {
-            self.rcsr.fwd_neighbors(r)
-        } else {
+        if self.reverse_edge {
             self.rcsr.rev_neighbors(r)
+        } else {
+            self.rcsr.fwd_neighbors(r)
         }
     }
 
     #[inline]
     fn adj_rev(&self, r: u32) -> &'a [u32] {
-        if !self.reverse_edge {
-            self.rcsr.rev_neighbors(r)
-        } else {
+        if self.reverse_edge {
             self.rcsr.fwd_neighbors(r)
+        } else {
+            self.rcsr.rev_neighbors(r)
         }
     }
 

@@ -45,8 +45,7 @@ pub fn parse_edn_tx(input: &str) -> Result<Vec<Fact>, String> {
             }
             _ => {
                 return Err(format!(
-                    "Unexpected character in transaction block: '{}'",
-                    c
+                    "Unexpected character in transaction block: '{c}'"
                 ));
             }
         }
@@ -107,10 +106,10 @@ fn parse_fact_vector(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result
                         s.push(sc);
                     }
                     let dt = DateTime::parse_from_rfc3339(&s)
-                        .map_err(|e| format!("Invalid #inst format: {}", e))?;
+                        .map_err(|e| format!("Invalid #inst format: {e}"))?;
                     tokens.push(Token::Inst(dt.timestamp_micros()));
                 } else {
-                    return Err(format!("Unknown tag: #{}", tag));
+                    return Err(format!("Unknown tag: #{tag}"));
                 }
             }
             _ => {

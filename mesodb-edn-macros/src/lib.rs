@@ -48,7 +48,7 @@ impl IntoEdn for i64 {
 
 impl IntoEdn for i32 {
     fn into_edn(self) -> Edn {
-        Edn::Int(self as i64)
+        Edn::Int(i64::from(self))
     }
 }
 

@@ -59,7 +59,7 @@ async fn test_torn_page_recovery() {
     let recovered_db = MesoDb::open(&db_path, setup_base_schema(), setup_config()).unwrap();
 
     // 4. Verification
-    let query = r#"[:find ?health :where [1 :sys/health ?health]]"#;
+    let query = r"[:find ?health :where [1 :sys/health ?health]]";
     let results = recovered_db.query_native(query).await.unwrap();
 
     assert_eq!(
@@ -104,7 +104,7 @@ async fn test_malicious_length_corruption() {
 
     // 3. The Recovery
     let recovered_db = MesoDb::open(&db_path, setup_base_schema(), setup_config()).unwrap();
-    let query = r#"[:find ?health :where [2 :sys/health ?health]]"#;
+    let query = r"[:find ?health :where [2 :sys/health ?health]]";
     let results = recovered_db.query_native(query).await.unwrap();
 
     assert_eq!(
@@ -145,7 +145,7 @@ async fn test_random_garbage_bytes() {
 
     // 3. The Recovery
     let recovered_db = MesoDb::open(&db_path, setup_base_schema(), setup_config()).unwrap();
-    let query = r#"[:find ?health :where [3 :sys/health ?health]]"#;
+    let query = r"[:find ?health :where [3 :sys/health ?health]]";
     let results = recovered_db.query_native(query).await.unwrap();
 
     assert_eq!(
@@ -218,7 +218,7 @@ async fn test_wal_single_bit_flip_crc_rejection() {
     let recovered_db = MesoDb::open(&db_path, setup_base_schema(), high_memtable_config).unwrap();
 
     let res_4 = recovered_db
-        .query_native(r#"[:find ?health :where [4 :sys/health ?health]]"#)
+        .query_native(r"[:find ?health :where [4 :sys/health ?health]]")
         .await
         .unwrap();
     assert_eq!(
@@ -232,7 +232,7 @@ async fn test_wal_single_bit_flip_crc_rejection() {
     );
 
     let res_5 = recovered_db
-        .query_native(r#"[:find ?health :where [5 :sys/health ?health]]"#)
+        .query_native(r"[:find ?health :where [5 :sys/health ?health]]")
         .await
         .unwrap();
     assert!(

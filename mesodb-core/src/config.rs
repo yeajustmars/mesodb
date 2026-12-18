@@ -12,12 +12,12 @@ mod tests;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
-    /// Strict low-memory profile (<50MB heap target) for embedded, IoT, or resource-constrained sidecars.
+    /// Strict low-memory profile (<50MB heap target) for embedded, `IoT`, or resource-constrained sidecars.
     Embedded,
-    /// Balanced default profile suitable for standard cloud services (64MB MemTable buffer).
+    /// Balanced default profile suitable for standard cloud services (64MB `MemTable` buffer).
     #[default]
     Balanced,
-    /// High-throughput profile for dedicated database servers with abundant RAM (512MB MemTable, multi-threaded workers).
+    /// High-throughput profile for dedicated database servers with abundant RAM (512MB `MemTable`, multi-threaded workers).
     Server,
 }
 
@@ -43,11 +43,11 @@ pub enum WalSyncMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageConfig {
-    /// How many datoms the active MemTable can hold before it is sealed
-    /// and a new WorldView is published.
+    /// How many datoms the active `MemTable` can hold before it is sealed
+    /// and a new `WorldView` is published.
     pub memtable_max_rows: usize,
 
-    /// The maximum size in bytes the MemTable can reach before being sealed.
+    /// The maximum size in bytes the `MemTable` can reach before being sealed.
     /// This prevents out-of-memory errors on very wide schemas or large string insertions.
     pub memtable_max_bytes: usize,
 
@@ -64,7 +64,7 @@ pub struct CompactorConfig {
     /// Number of background threads dedicated to Parquet merging and interval closing.
     pub worker_threads: usize,
 
-    /// If this many sealed MemTables are waiting in RAM to be written to disk,
+    /// If this many sealed `MemTables` are waiting in RAM to be written to disk,
     /// the Transactor will experience backpressure and block new writes to prevent OOM errors.
     pub backpressure_threshold: usize,
 }
@@ -163,6 +163,6 @@ impl Config {
 
     /// Loads configuration directly from a TOML string (useful for tests and benchmarks).
     pub fn from_toml(s: &str) -> Result<Self, MesoError> {
-        toml::from_str(s).map_err(|e| MesoError::Serialization(format!("TOML Parse Error: {}", e)))
+        toml::from_str(s).map_err(|e| MesoError::Serialization(format!("TOML Parse Error: {e}")))
     }
 }

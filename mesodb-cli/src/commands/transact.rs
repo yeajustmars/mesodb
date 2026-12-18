@@ -5,11 +5,11 @@ use reqwest::Client;
 use crate::edn;
 
 pub async fn execute(client: &Client, base_url: &str, input: &str) -> color_eyre::Result<()> {
-    let url = format!("{}/transact", base_url);
+    let url = format!("{base_url}/transact");
 
     // 1. Validate syntax locally to fail fast before hitting the network
     if let Err(e) = edn::parse_edn_tx(input) {
-        eprintln!("Syntax Error: {}", e);
+        eprintln!("Syntax Error: {e}");
         return Ok(());
     }
 
@@ -26,9 +26,9 @@ pub async fn execute(client: &Client, base_url: &str, input: &str) -> color_eyre
 
     // 3. Print the server's EDN TxReport acknowledgement
     if status.is_success() {
-        println!("✅ Transacted: {}", body_text);
+        println!("✅ Transacted: {body_text}");
     } else {
-        eprintln!("❌ Error ({}): {}", status, body_text);
+        eprintln!("❌ Error ({status}): {body_text}");
     }
 
     Ok(())

@@ -46,7 +46,7 @@ pub const WIRE_COL_CAS_BYTES: usize = 23;
 
 pub const WIRE_COL_COUNT: usize = 24;
 
-/// The WireBatchBuilder acts as the columnar packer for outbound network payloads.
+/// The `WireBatchBuilder` acts as the columnar packer for outbound network payloads.
 pub struct WireBatchBuilder {
     schema: SchemaRef,
     e: UInt64Builder,
@@ -341,7 +341,7 @@ impl WireBatchBuilder {
 
 fn downcast_col<'a, T: 'static>(batch: &'a RecordBatch, idx: usize, name: &str) -> Result<&'a T> {
     let col = batch.columns().get(idx).ok_or_else(|| {
-        MesoError::InvalidWirePayload(format!("Missing column {} ('{}')", idx, name))
+        MesoError::InvalidWirePayload(format!("Missing column {idx} ('{name}')"))
     })?;
     col.as_any().downcast_ref::<T>().ok_or_else(|| {
         MesoError::InvalidWirePayload(format!(
@@ -353,7 +353,7 @@ fn downcast_col<'a, T: 'static>(batch: &'a RecordBatch, idx: usize, name: &str) 
     })
 }
 
-/// Decodes an inbound Arrow RecordBatch from the wire back into discrete Fact structs for the Transactor.
+/// Decodes an inbound Arrow `RecordBatch` from the wire back into discrete Fact structs for the Transactor.
 pub fn parse_wire_batch(batch: &RecordBatch) -> Result<Vec<Fact>> {
     if batch.num_columns() != WIRE_COL_COUNT {
         return Err(MesoError::InvalidWirePayload(format!(
@@ -399,20 +399,17 @@ pub fn parse_wire_batch(batch: &RecordBatch) -> Result<Vec<Fact>> {
     for row in 0..num_rows {
         if e_col.is_null(row) {
             return Err(MesoError::InvalidWirePayload(format!(
-                "Row {}: non-nullable column 'e' is null",
-                row
+                "Row {row}: non-nullable column 'e' is null"
             )));
         }
         if ident_col.is_null(row) {
             return Err(MesoError::InvalidWirePayload(format!(
-                "Row {}: non-nullable column 'ident' is null",
-                row
+                "Row {row}: non-nullable column 'ident' is null"
             )));
         }
         if op_col.is_null(row) {
             return Err(MesoError::InvalidWirePayload(format!(
-                "Row {}: non-nullable column 'op' is null",
-                row
+                "Row {row}: non-nullable column 'op' is null"
             )));
         }
 
@@ -420,7 +417,7 @@ pub fn parse_wire_batch(batch: &RecordBatch) -> Result<Vec<Fact>> {
             row, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, v_kw, v_dec, v_bytes,
         )?
         .ok_or_else(|| {
-            MesoError::InvalidWirePayload(format!("Row {}: wire batch missing primary value", row))
+            MesoError::InvalidWirePayload(format!("Row {row}: wire batch missing primary value"))
         })?;
 
         let cas_old_v = extract_value(
@@ -506,7 +503,7 @@ fn extract_value(
     if !b_dec.is_null(row) {
         let slice = b_dec.value(row);
         let (mantissa, scale) = decode_decimal_bytes(slice)
-            .map_err(|e| MesoError::InvalidWirePayload(format!("Row {}: {}", row, e)))?;
+            .map_err(|e| MesoError::InvalidWirePayload(format!("Row {row}: {e}")))?;
         found = Some(Value::Decimal { mantissa, scale });
         count += 1;
     }
@@ -517,8 +514,7 @@ fn extract_value(
 
     if count > 1 {
         return Err(MesoError::InvalidWirePayload(format!(
-            "Row {}: expected at most one non-null value column, found {}",
-            row, count
+            "Row {row}: expected at most one non-null value column, found {count}"
         )));
     }
 
