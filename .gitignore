@@ -16,3 +16,4 @@ assets/.!*
 data/
 .lena/*
 !.lena/lena.toml
+clippy_report.txt
