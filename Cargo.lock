@@ -2695,6 +2695,7 @@ dependencies = [
  "futures",
  "mesodb-core",
  "mimalloc",
+ "parking_lot",
  "prost",
  "serde",
  "serde_json",
