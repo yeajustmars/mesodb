@@ -82,10 +82,7 @@ impl HttpResponse {
 
 fn decode_chunked_body(mut bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    loop {
-        let Some(crlf_pos) = bytes.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(crlf_pos) = bytes.windows(2).position(|w| w == b"\r\n") {
         let size_line = std::str::from_utf8(&bytes[..crlf_pos]).unwrap_or("0");
         let size_hex = size_line.split(';').next().unwrap_or("0").trim();
         let chunk_len = usize::from_str_radix(size_hex, 16).unwrap_or(0);
