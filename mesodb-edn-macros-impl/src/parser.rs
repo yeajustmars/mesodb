@@ -166,21 +166,18 @@ fn parse_punct(p: Punct, iter: &mut StreamIter) -> syn::Result<SpannedEdn> {
 
         // Negative number `-42` / `-3.14` or `-` operator
         '-' => {
-            if let Some(TokenTree::Literal(_)) = iter.peek() {
-                if let Some(TokenTree::Literal(lit)) = iter.next() {
-                    let mut parsed = parse_literal(lit, span)?;
-                    match &mut parsed.kind {
-                        EdnAst::Int(n) => *n = -*n,
-                        EdnAst::Float(f) => *f = -*f,
-                        _ => {
-                            return Err(syn::Error::new(
-                                span,
-                                "expected numeric literal after `-`",
-                            ));
-                        }
+            if let Some(TokenTree::Literal(_)) = iter.peek()
+                && let Some(TokenTree::Literal(lit)) = iter.next()
+            {
+                let mut parsed = parse_literal(lit, span)?;
+                match &mut parsed.kind {
+                    EdnAst::Int(n) => *n = -*n,
+                    EdnAst::Float(f) => *f = -*f,
+                    _ => {
+                        return Err(syn::Error::new(span, "expected numeric literal after `-`"));
                     }
-                    return Ok(parsed);
                 }
+                return Ok(parsed);
             }
             Ok(SpannedEdn {
                 span,
