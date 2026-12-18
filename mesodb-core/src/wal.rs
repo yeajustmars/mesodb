@@ -108,7 +108,8 @@ fn encode_wal_frame(entry: &WalEntry) -> Result<Vec<u8>> {
         )));
     }
 
-    let len = bytes.len() as u32;
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| MesoError::Serialization("WAL record exceeds u32::MAX bytes".into()))?;
     let crc = crc32fast::hash(&bytes);
 
     let mut frame = Vec::with_capacity(8 + bytes.len());
@@ -119,7 +120,10 @@ fn encode_wal_frame(entry: &WalEntry) -> Result<Vec<u8>> {
 }
 
 impl Wal {
-    #[allow(clippy::suspicious_open_options)]
+    #[allow(
+        clippy::suspicious_open_options,
+        reason = "WAL opens with read+append for crash recovery and sequential writes"
+    )]
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let p = path.as_ref().to_path_buf();
         let mut file = std::fs::OpenOptions::new()
@@ -281,9 +285,7 @@ impl Wal {
 
             let current_pos = self.file.stream_position()?;
             if len == 0 || len > MAX_WAL_FRAME_BYTES || u64::from(len) > (file_len - current_pos) {
-                eprintln!(
-                    "WAL Recovery: Found invalid frame length {len}, stopping."
-                );
+                eprintln!("WAL Recovery: Found invalid frame length {len}, stopping.");
                 break;
             }
 
@@ -406,6 +408,7 @@ impl Wal {
 
     pub fn data_dir(&self) -> PathBuf {
         self.path
-            .parent().map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf)
+            .parent()
+            .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf)
     }
 }

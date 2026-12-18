@@ -86,7 +86,16 @@ type RetiredManifestBatch = Vec<(Arc<Vec<PathBuf>>, Arc<Vec<CachedParquetFile>>,
 fn current_unix_micros() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_micros() as i64)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+}
+
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "intentional low-64-bit tie-breaker from 128-bit hash"
+)]
+fn hash_tie_u64(v: &Value) -> u64 {
+    hash_value(v) as u64
 }
 
 pub(crate) fn normalize_parsed_query(ast: &mut crate::ast::Query) {
@@ -512,7 +521,10 @@ impl MesoDb {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.ends_with(".tmp") {
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+                {
                     let _ = std::fs::remove_file(&path);
                     continue;
                 }
@@ -647,15 +659,17 @@ impl MesoDb {
         if bytes.len() < 24 || &bytes[0..8] != b"MNVT0001" {
             return None;
         }
-        let one_len = u64::from_le_bytes(bytes[8..16].try_into().ok()?) as usize;
+        let one_len = usize::try_from(u64::from_le_bytes(bytes[8..16].try_into().ok()?)).ok()?;
         let one_bytes = one_len.checked_mul(20)?;
         let many_len_offset = 16usize.checked_add(one_bytes)?;
         let many_start = many_len_offset.checked_add(8)?;
         if bytes.len() < many_start {
             return None;
         }
-        let many_len =
-            u64::from_le_bytes(bytes[many_len_offset..many_start].try_into().ok()?) as usize;
+        let many_len = usize::try_from(u64::from_le_bytes(
+            bytes[many_len_offset..many_start].try_into().ok()?,
+        ))
+        .ok()?;
         let many_bytes = many_len.checked_mul(36)?;
         let total_expected = many_start.checked_add(many_bytes)?;
         if bytes.len() != total_expected {
@@ -886,23 +900,25 @@ impl MesoDb {
         let vaet_snap = Arc::new(vaet_index.snapshot());
         let bitmap_snap = Arc::new(bitmap_store.snapshot());
 
+        let allow_jit_schema = config.storage.allow_jit_schema;
+        let backpressure_threshold = config.compactor.backpressure_threshold;
+
         let (mut transactor, recovered_batch) = Transactor::new_with_persisted_parquet(
             path,
             schema,
-            config.clone(),
+            config,
             max_persisted_tx_id,
-            Some(eavt_snap.clone()),
-            Some(avet_snap.clone()),
+            Some(Arc::clone(&eavt_snap)),
+            Some(Arc::clone(&avet_snap)),
             &initial_compacted,
             &initial_volatile,
         )?;
-        transactor.persisted_vaet = Some(vaet_snap.clone());
+        transactor.persisted_vaet = Some(Arc::clone(&vaet_snap));
 
         let recovered_schema = transactor.schema.clone();
         let recovered_timeline = transactor.timeline.clone();
         let initial_next_tx_id = transactor.current_tx_id;
         let initial_next_entity_id = transactor.next_entity_id;
-        let allow_jit_schema = config.storage.allow_jit_schema;
 
         let initial_now_vt = Arc::new(Self::load_or_hydrate_now_vt(
             &data_dir,
@@ -911,7 +927,7 @@ impl MesoDb {
             &recovered_schema,
             &eavt_snap,
         )?);
-        transactor.persisted_now_vt = Some(initial_now_vt.clone());
+        transactor.persisted_now_vt = Some(Arc::clone(&initial_now_vt));
 
         let mut initial_last_tx_time = initial_now_vt
             .one
@@ -969,7 +985,7 @@ impl MesoDb {
             bitmap_index: bitmap_snap,
             ram_overlay: Arc::new(initial_overlay),
             dirty_entities: Arc::new(initial_dirty),
-            persisted_now_vt: initial_now_vt.clone(),
+            persisted_now_vt: Arc::clone(&initial_now_vt),
             next_tx_id: initial_next_tx_id,
             next_entity_id: initial_next_entity_id,
             last_tx_time: initial_last_tx_time,
@@ -977,7 +993,7 @@ impl MesoDb {
             csr_cache: RwLock::new(AHashMap::new()),
         })));
 
-        let channel_cap = config.compactor.backpressure_threshold.max(1);
+        let channel_cap = backpressure_threshold.max(1);
         let (flush_tx, flush_rx) = mpsc::channel(channel_cap);
 
         if let Some(payload) = initial_flush_payload {
@@ -998,10 +1014,10 @@ impl MesoDb {
             max_persisted_tx_id,
             initial_now_vt,
             flush_rx,
-            transactor.clone(),
-            world_view.clone(),
-            pending_flush.clone(),
-            config,
+            Arc::clone(&transactor),
+            Arc::clone(&world_view),
+            Arc::clone(&pending_flush),
+            backpressure_threshold,
             eavt_index,
             aevt_index,
             avet_index,
@@ -1020,10 +1036,13 @@ impl MesoDb {
 
     /// Returns a lock-free snapshot of the current `WorldView`.
     pub fn world_view(&self) -> Arc<WorldView> {
-        self.world_view.read().clone()
+        Arc::clone(&self.world_view.read())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "background worker owns all storage handles and index instances"
+    )]
     fn spawn_background_worker(
         data_dir: PathBuf,
         initial_flushed_tx_id: u64,
@@ -1032,7 +1051,7 @@ impl MesoDb {
         transactor: Arc<Mutex<Transactor>>,
         world_view: Arc<RwLock<Arc<WorldView>>>,
         pending_flush: Arc<parking_lot::Mutex<PendingFlush>>,
-        config: Config,
+        backpressure_threshold: usize,
         mut eavt_index: EavtIndex,
         mut aevt_index: AevtIndex,
         mut avet_index: AvetIndex,
@@ -1104,10 +1123,10 @@ impl MesoDb {
                     let mut writer = world_view.write();
                     let world_view_mut = Arc::make_mut(&mut *writer);
 
-                    let old_compacted = world_view_mut.compacted_files.clone();
-                    let old_compacted_meta = world_view_mut.compacted_meta.clone();
-                    let old_volatile = world_view_mut.volatile_files.clone();
-                    let old_volatile_meta = world_view_mut.volatile_meta.clone();
+                    let old_compacted = Arc::clone(&world_view_mut.compacted_files);
+                    let old_compacted_meta = Arc::clone(&world_view_mut.compacted_meta);
+                    let old_volatile = Arc::clone(&world_view_mut.volatile_files);
+                    let old_volatile_meta = Arc::clone(&world_view_mut.volatile_meta);
 
                     let mut next_volatile = old_volatile.as_ref().clone();
                     next_volatile.retain(|p| !prev_volatile.contains(p));
@@ -1171,7 +1190,7 @@ impl MesoDb {
                             continue;
                         };
 
-                        let schema_snap = world_view.read().schema.clone();
+                        let schema_snap = Arc::clone(&world_view.read().schema);
                         let mut next_now_vt = (*persisted_now_vt).clone();
                         let mut flushed_snaps = None;
                         let step_res: Result<()> = (|| {
@@ -1252,12 +1271,12 @@ impl MesoDb {
 
                                 world_view_mut.ram_overlay = Arc::new(next_overlay);
                                 world_view_mut.dirty_entities = Arc::new(remaining_dirty);
-                                world_view_mut.persisted_now_vt = new_now_vt.clone();
+                                world_view_mut.persisted_now_vt = Arc::clone(&new_now_vt);
 
-                                world_view_mut.eavt_index = new_eavt_snap.clone();
+                                world_view_mut.eavt_index = Arc::clone(&new_eavt_snap);
                                 world_view_mut.aevt_index = new_aevt_snap;
-                                world_view_mut.avet_index = new_avet_snap.clone();
-                                world_view_mut.vaet_index = new_vaet_snap.clone();
+                                world_view_mut.avet_index = Arc::clone(&new_avet_snap);
+                                world_view_mut.vaet_index = Arc::clone(&new_vaet_snap);
                                 world_view_mut.bitmap_index = new_bitmap_snap;
                                 world_view_mut.csr_cache = RwLock::new(AHashMap::new());
                             }
@@ -1273,7 +1292,7 @@ impl MesoDb {
                             // 4. Refresh Transactor persisted snapshots/watermarks & checkpoint WAL
                             let mut tx_guard = transactor.lock().await;
                             if let Some((eavt_s, avet_s, vaet_s, now_vt_s)) = flushed_snaps {
-                                persisted_now_vt = now_vt_s.clone();
+                                persisted_now_vt = Arc::clone(&now_vt_s);
                                 tx_guard.persisted_eavt = Some(eavt_s);
                                 tx_guard.persisted_avet = Some(avet_s);
                                 tx_guard.persisted_vaet = Some(vaet_s);
@@ -1295,10 +1314,10 @@ impl MesoDb {
                         }
 
                         let volatile_count = world_view.read().volatile_files.len();
-                        if volatile_count >= config.compactor.backpressure_threshold {
+                        if volatile_count >= backpressure_threshold {
                             match run_compaction(
                                 compactor.clone(),
-                                world_view.clone(),
+                                Arc::clone(&world_view),
                                 last_flushed_tx_id,
                                 false,
                             )
@@ -1320,7 +1339,7 @@ impl MesoDb {
                     WorkerCommand::Compact { ack } => {
                         let res = match run_compaction(
                             compactor.clone(),
-                            world_view.clone(),
+                            Arc::clone(&world_view),
                             last_flushed_tx_id,
                             true,
                         )
@@ -1411,7 +1430,7 @@ impl MesoDb {
                                         vol_meta_mut.push(fm);
                                     }
                                     if let Some(ref new_vt) = next_now_vt_opt {
-                                        world_view_mut.persisted_now_vt = new_vt.clone();
+                                        world_view_mut.persisted_now_vt = Arc::clone(new_vt);
                                     }
                                     world_view_mut.csr_cache = RwLock::new(AHashMap::new());
                                 }
@@ -1611,8 +1630,9 @@ impl MesoDb {
                                 let world_view_mut = Arc::make_mut(&mut *writer);
 
                                 if compacted_changed {
-                                    let old_compacted = world_view_mut.compacted_files.clone();
-                                    let old_compacted_meta = world_view_mut.compacted_meta.clone();
+                                    let old_compacted = Arc::clone(&world_view_mut.compacted_files);
+                                    let old_compacted_meta =
+                                        Arc::clone(&world_view_mut.compacted_meta);
                                     world_view_mut.compacted_files = Arc::new(next_compacted);
                                     world_view_mut.compacted_meta = Arc::new(next_compacted_meta);
                                     if !retired_compacted.is_empty() {
@@ -1625,8 +1645,9 @@ impl MesoDb {
                                 }
 
                                 if volatile_changed {
-                                    let old_volatile = world_view_mut.volatile_files.clone();
-                                    let old_volatile_meta = world_view_mut.volatile_meta.clone();
+                                    let old_volatile = Arc::clone(&world_view_mut.volatile_files);
+                                    let old_volatile_meta =
+                                        Arc::clone(&world_view_mut.volatile_meta);
                                     world_view_mut.volatile_files = Arc::new(next_volatile);
                                     world_view_mut.volatile_meta = Arc::new(next_volatile_meta);
                                     if !retired_volatile.is_empty() {
@@ -1664,16 +1685,16 @@ impl MesoDb {
 
                                 world_view_mut.ram_overlay = Arc::new(next_overlay);
                                 world_view_mut.dirty_entities = Arc::new(remaining_dirty);
-                                world_view_mut.persisted_now_vt = new_now_vt.clone();
-                                world_view_mut.eavt_index = new_eavt_snap.clone();
+                                world_view_mut.persisted_now_vt = Arc::clone(&new_now_vt);
+                                world_view_mut.eavt_index = Arc::clone(&new_eavt_snap);
                                 world_view_mut.aevt_index = new_aevt_snap;
-                                world_view_mut.avet_index = new_avet_snap.clone();
-                                world_view_mut.vaet_index = new_vaet_snap.clone();
+                                world_view_mut.avet_index = Arc::clone(&new_avet_snap);
+                                world_view_mut.vaet_index = Arc::clone(&new_vaet_snap);
                                 world_view_mut.bitmap_index = new_bitmap_snap;
                                 world_view_mut.csr_cache = RwLock::new(AHashMap::new());
                             }
 
-                            persisted_now_vt = new_now_vt.clone();
+                            persisted_now_vt = Arc::clone(&new_now_vt);
 
                             tx_guard.persisted_eavt = Some(new_eavt_snap);
                             tx_guard.persisted_avet = Some(new_avet_snap);
@@ -1699,7 +1720,10 @@ impl MesoDb {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "index update mutates all 4 quartet B+Trees, bitmap store, and watermarks"
+    )]
     fn update_indexes_from_batch(
         eavt_index: &mut EavtIndex,
         aevt_index: &mut AevtIndex,
@@ -1924,14 +1948,13 @@ impl MesoDb {
     /// Zero-IO speculative "what-if" fork against the current immutable `WorldView` snapshot.
     /// Does not write to WAL, does not lock the transactor, and does not mutate live state.
     pub fn with(&self, ops: Vec<TxOp>) -> Result<SpeculativeDb> {
-        let base_view = self.world_view.read().clone();
+        let base_view = Arc::clone(&self.world_view.read());
         let now = base_view.next_speculative_timestamp();
         base_view.with_ops(ops, now)
     }
 
-    /// Zero-IO speculative fork at an explicit transaction timestamp.
     pub fn with_at(&self, ops: Vec<TxOp>, custom_now: i64) -> Result<SpeculativeDb> {
-        let base_view = self.world_view.read().clone();
+        let base_view = Arc::clone(&self.world_view.read());
         base_view.with_ops(ops, custom_now)
     }
 
@@ -2002,25 +2025,7 @@ impl MesoDb {
 
         // 2. Coalesce and dispatch sealed batches outside the lock
         if let Some(batches) = sealed_batches {
-            let max_tx_id = batches.last().map_or(report.tx_id, |(id, _)| *id);
-            let evict_tx_ids: Vec<u64> = batches.iter().map(|(id, _)| *id).collect();
-            let coalesced = if batches.len() == 1 {
-                batches
-                    .into_iter()
-                    .next()
-                    .map(|(_, b)| b)
-                    .ok_or_else(|| MesoError::Serialization("Empty sealed batch list".into()))?
-            } else {
-                let schema = batches[0].1.schema();
-                let raw_batches: Vec<RecordBatch> = batches.into_iter().map(|(_, b)| b).collect();
-                arrow::compute::concat_batches(&schema, &raw_batches).map_err(MesoError::Arrow)?
-            };
-
-            let payload = FlushPayload {
-                max_tx_id,
-                evict_tx_ids,
-                batch: coalesced,
-            };
+            let payload = Self::seal_batches(batches)?;
 
             if self
                 .flush_tx
@@ -2148,13 +2153,13 @@ impl MesoDb {
         query_str: &str,
         options: QueryOptions,
     ) -> Result<Vec<RecordBatch>> {
-        let view = self.world_view.read().clone();
+        let view = Arc::clone(&self.world_view.read());
         execute_query_on_view(&view, query_str, options).await
     }
 
     /// Builds and formats the chosen logical/physical execution plan without executing scans.
     pub fn explain(&self, query_str: &str, options: QueryOptions) -> Result<String> {
-        let view = self.world_view.read().clone();
+        let view = Arc::clone(&self.world_view.read());
         explain_query_on_view(&view, query_str, options)
     }
 
@@ -2262,38 +2267,6 @@ impl MesoDb {
         Ok(formatter::to_edn_string_for_query(&batches, &ast))
     }
 
-    fn seal_pending_flush(&self) -> Result<Option<FlushPayload>> {
-        let batches = {
-            let mut pending = self.pending_flush.lock();
-            if pending.batches.is_empty() {
-                return Ok(None);
-            }
-            pending.rows = 0;
-            pending.bytes = 0;
-            std::mem::take(&mut pending.batches)
-        };
-
-        let max_tx_id = batches.last().map_or(0, |(id, _)| *id);
-        let evict_tx_ids: Vec<u64> = batches.iter().map(|(id, _)| *id).collect();
-        let coalesced = if batches.len() == 1 {
-            batches
-                .into_iter()
-                .next()
-                .map(|(_, b)| b)
-                .ok_or_else(|| MesoError::Serialization("Empty sealed batch list".into()))?
-        } else {
-            let schema = batches[0].1.schema();
-            let raw_batches: Vec<RecordBatch> = batches.into_iter().map(|(_, b)| b).collect();
-            arrow::compute::concat_batches(&schema, &raw_batches).map_err(MesoError::Arrow)?
-        };
-
-        Ok(Some(FlushPayload {
-            max_tx_id,
-            evict_tx_ids,
-            batch: coalesced,
-        }))
-    }
-
     /// Forces all pending RAM batches to flush to disk and updates all Tier-1 quartet indexes + `BitmapStore`.
     pub async fn flush(&self) -> Result<()> {
         let payload = self.seal_pending_flush()?;
@@ -2342,6 +2315,10 @@ impl MesoDb {
         Ok(())
     }
 
+    fn seal_pending_flush(&self) -> Result<Option<FlushPayload>> {
+        Self::seal_pending_flush_from(&self.pending_flush)
+    }
+
     fn seal_pending_flush_from(
         pending_flush: &parking_lot::Mutex<PendingFlush>,
     ) -> Result<Option<FlushPayload>> {
@@ -2355,25 +2332,7 @@ impl MesoDb {
             std::mem::take(&mut pending.batches)
         };
 
-        let max_tx_id = batches.last().map_or(0, |(id, _)| *id);
-        let evict_tx_ids: Vec<u64> = batches.iter().map(|(id, _)| *id).collect();
-        let coalesced = if batches.len() == 1 {
-            batches
-                .into_iter()
-                .next()
-                .map(|(_, b)| b)
-                .ok_or_else(|| MesoError::Serialization("Empty sealed batch list".into()))?
-        } else {
-            let schema = batches[0].1.schema();
-            let raw_batches: Vec<RecordBatch> = batches.into_iter().map(|(_, b)| b).collect();
-            arrow::compute::concat_batches(&schema, &raw_batches).map_err(MesoError::Arrow)?
-        };
-
-        Ok(Some(FlushPayload {
-            max_tx_id,
-            evict_tx_ids,
-            batch: coalesced,
-        }))
+        Self::seal_batches(batches).map(Some)
     }
 
     fn filter_batch_by_evictions(
@@ -2419,6 +2378,28 @@ impl MesoDb {
         ack_rx
             .await
             .map_err(|_| MesoError::Serialization("Background eviction aborted".into()))?
+    }
+
+    fn seal_batches(batches: Vec<(u64, RecordBatch)>) -> Result<FlushPayload> {
+        let max_tx_id = batches.last().map_or(0, |(id, _)| *id);
+        let evict_tx_ids: Vec<u64> = batches.iter().map(|(id, _)| *id).collect();
+        let coalesced = if batches.len() == 1 {
+            batches
+                .into_iter()
+                .next()
+                .map(|(_, b)| b)
+                .ok_or_else(|| MesoError::Serialization("Empty sealed batch list".into()))?
+        } else {
+            let schema = batches[0].1.schema();
+            let raw_batches: Vec<RecordBatch> = batches.into_iter().map(|(_, b)| b).collect();
+            arrow::compute::concat_batches(&schema, &raw_batches).map_err(MesoError::Arrow)?
+        };
+
+        Ok(FlushPayload {
+            max_tx_id,
+            evict_tx_ids,
+            batch: coalesced,
+        })
     }
 }
 
@@ -2769,7 +2750,7 @@ impl WorldView {
             }
 
             let v_sort = encode_value_sort_key(v);
-            let v_tie = hash_value(v) as u64;
+            let v_tie = hash_tie_u64(v);
             for (&(_, _, _, e), opt_val) in self
                 .ram_overlay
                 .avet
@@ -2901,7 +2882,7 @@ impl WorldView {
         }
 
         let v_sort = encode_value_sort_key(v);
-        let v_tie = hash_value(v) as u64;
+        let v_tie = hash_tie_u64(v);
         let mut ram_iter = self
             .ram_overlay
             .avet
@@ -2966,7 +2947,7 @@ impl WorldView {
         let mut merged: BTreeMap<(u64, u64, EntityId), Value> = BTreeMap::new();
         for (e, v) in self.avet_index.range_scan_values(a, v_min, v_max)? {
             let v_sort = encode_value_sort_key(&v);
-            let v_tie = hash_value(&v) as u64;
+            let v_tie = hash_tie_u64(&v);
             merged.insert((v_sort, v_tie, e), v);
         }
 
@@ -3044,25 +3025,27 @@ impl WorldView {
         let mut di = 0usize;
         while di < disk_vec.len() {
             let de = disk_vec[di];
-            if let Some(&(&(_, _, re), &is_live)) = ram_iter.peek() { match de.cmp(&re) {
-                std::cmp::Ordering::Less => {
-                    out.push(de);
-                    di += 1;
-                }
-                std::cmp::Ordering::Equal => {
-                    if is_live {
-                        out.push(re);
+            if let Some(&(&(_, _, re), &is_live)) = ram_iter.peek() {
+                match de.cmp(&re) {
+                    std::cmp::Ordering::Less => {
+                        out.push(de);
+                        di += 1;
                     }
-                    di += 1;
-                    ram_iter.next();
-                }
-                std::cmp::Ordering::Greater => {
-                    if is_live {
-                        out.push(re);
+                    std::cmp::Ordering::Equal => {
+                        if is_live {
+                            out.push(re);
+                        }
+                        di += 1;
+                        ram_iter.next();
                     }
-                    ram_iter.next();
+                    std::cmp::Ordering::Greater => {
+                        if is_live {
+                            out.push(re);
+                        }
+                        ram_iter.next();
+                    }
                 }
-            } } else {
+            } else {
                 out.extend_from_slice(&disk_vec[di..]);
                 return Ok(());
             }
@@ -3167,8 +3150,8 @@ impl PartialEq for QueryInput {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (QueryInput::Scalar(a), QueryInput::Scalar(b)) => a == b,
-            (QueryInput::Collection(a), QueryInput::Collection(b)) => a == b,
-            (QueryInput::Tuple(a), QueryInput::Tuple(b)) => a == b,
+            (QueryInput::Collection(a), QueryInput::Collection(b))
+            | (QueryInput::Tuple(a), QueryInput::Tuple(b)) => a == b,
             (QueryInput::Relation(a), QueryInput::Relation(b)) => a == b,
             (QueryInput::Rules(a), QueryInput::Rules(b)) => a == b,
             (QueryInput::Database(a), QueryInput::Database(b)) => Arc::ptr_eq(a, b),
@@ -3218,21 +3201,25 @@ impl AttributeSpec {
         }
     }
 
+    #[must_use]
     pub fn unique(mut self, unique: UniqueMode) -> Self {
         self.unique = unique;
         self
     }
 
+    #[must_use]
     pub fn cardinality(mut self, cardinality: Cardinality) -> Self {
         self.cardinality = cardinality;
         self
     }
 
+    #[must_use]
     pub fn is_component(mut self, is_component: bool) -> Self {
         self.is_component = is_component;
         self
     }
 
+    #[must_use]
     pub fn no_history(mut self, no_history: bool) -> Self {
         self.no_history = no_history;
         self

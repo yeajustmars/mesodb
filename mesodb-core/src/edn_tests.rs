@@ -45,7 +45,7 @@ fn test_parse_transaction_matrix_compilation() {
     assert!(facts[0].op);
     assert_eq!(facts[0].e, 100);
     assert_eq!(facts[0].ident, ":employee/salary");
-    assert_eq!(facts[0].v, Value::Int64(145000));
+    assert_eq!(facts[0].v, Value::Int64(145_000));
     assert_eq!(facts[0].valid_time, None);
 
     // Core compilation validation - Fact 1

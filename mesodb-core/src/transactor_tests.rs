@@ -2,7 +2,7 @@
 
 use super::*;
 
-async fn setup_transactor() -> (Transactor, tempfile::TempDir) {
+fn setup_transactor() -> (Transactor, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let wal_path = dir.path().join("wal");
 
@@ -18,7 +18,7 @@ async fn setup_transactor() -> (Transactor, tempfile::TempDir) {
 
 #[tokio::test]
 async fn test_tx_bitemporal_interval_closing() {
-    let (mut t, _f) = setup_transactor().await;
+    let (mut t, _f) = setup_transactor();
     // 1. Assert Alice
     let _ = t
         .transact_at(
@@ -56,7 +56,7 @@ async fn test_tx_bitemporal_interval_closing() {
 
 #[tokio::test]
 async fn test_tx_unique_constraint_enforcement() {
-    let (mut t, _f) = setup_transactor().await;
+    let (mut t, _f) = setup_transactor();
     t.transact(vec![Fact {
         e: 1,
         ident: ":user/email".into(),
@@ -82,7 +82,7 @@ async fn test_tx_unique_constraint_enforcement() {
 #[tokio::test]
 async fn test_engine_raw_bitemporal_arrow_output() {
     use arrow::array::{BooleanArray, StringArray, TimestampMicrosecondArray};
-    let (mut t, _f) = setup_transactor().await;
+    let (mut t, _f) = setup_transactor();
 
     // 1. Assert Alice at T=100
     t.transact_at(
@@ -198,7 +198,7 @@ async fn test_jit_schema_durability_and_recovery() {
 
 #[tokio::test]
 async fn test_atomic_compare_and_swap() {
-    let (mut t, _f) = setup_transactor().await;
+    let (mut t, _f) = setup_transactor();
 
     // 1. Initial State: Alice is 29
     t.transact(vec![Fact {
@@ -240,7 +240,7 @@ async fn test_atomic_compare_and_swap() {
 
 #[tokio::test]
 async fn test_cas_transaction_atomicity() {
-    let (mut t, _f) = setup_transactor().await;
+    let (mut t, _f) = setup_transactor();
 
     // 1. Setup Initial Bank Balances
     t.transact(vec![
@@ -301,7 +301,7 @@ async fn test_cas_transaction_atomicity() {
 
 #[tokio::test]
 async fn test_cas_retractions_and_missing_values() {
-    let (mut t, _f) = setup_transactor().await;
+    let (mut t, _f) = setup_transactor();
 
     t.transact(vec![Fact {
         e: 1,
@@ -347,7 +347,7 @@ async fn test_cas_retractions_and_missing_values() {
 #[tokio::test]
 async fn test_explicit_valid_time_ingestion() {
     use arrow::array::TimestampMicrosecondArray;
-    let (mut t, _f) = setup_transactor().await;
+    let (mut t, _f) = setup_transactor();
 
     let historical_time = 5000; // Deep in the past
 
@@ -377,9 +377,9 @@ async fn test_explicit_valid_time_ingestion() {
 #[tokio::test]
 async fn test_bitemporal_past_valid_time() {
     use arrow::array::TimestampMicrosecondArray;
-    let (mut t, _f) = setup_transactor().await;
+    let (mut t, _f) = setup_transactor();
 
-    let past_time = 1500000000000; // Explicit past timestamp
+    let past_time = 1_500_000_000_000; // Explicit past timestamp
 
     let report = t
         .transact(vec![Fact {
@@ -409,9 +409,9 @@ async fn test_bitemporal_past_valid_time() {
 #[tokio::test]
 async fn test_bitemporal_future_valid_time() {
     use arrow::array::TimestampMicrosecondArray;
-    let (mut t, _f) = setup_transactor().await;
+    let (mut t, _f) = setup_transactor();
 
-    let future_time = 2500000000000; // Explicit future timestamp
+    let future_time = 2_500_000_000_000; // Explicit future timestamp
 
     let report = t
         .transact(vec![Fact {
@@ -441,7 +441,7 @@ async fn test_bitemporal_future_valid_time() {
 #[tokio::test]
 async fn test_bitemporal_mixed_valid_times_batch() {
     use arrow::array::TimestampMicrosecondArray;
-    let (mut t, _f) = setup_transactor().await;
+    let (mut t, _f) = setup_transactor();
 
     let past_1 = 1000;
     let future_1 = 8_000_000_000_000_000; // Far future (Year ~2223)
@@ -519,7 +519,7 @@ async fn test_bitemporal_mixed_valid_times_batch() {
 
 #[tokio::test]
 async fn test_bitemporal_contextual_uniqueness() {
-    let (mut t, _f) = setup_transactor().await;
+    let (mut t, _f) = setup_transactor();
 
     // 1. Alice claims an email starting at T=100
     t.transact(vec![Fact {
@@ -637,7 +637,7 @@ fn phase5a_tx_schema() -> SchemaMap {
     schema
 }
 
-async fn setup_phase5a_transactor() -> (Transactor, tempfile::TempDir) {
+fn setup_phase5a_transactor() -> (Transactor, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let wal_path = dir.path().join("wal");
     let (tx, _) = Transactor::new(wal_path, phase5a_tx_schema(), Config::default()).unwrap();
@@ -714,7 +714,7 @@ fn test_from_conversions_for_fact_entity_ref_and_tx_value() {
 
 #[tokio::test]
 async fn test_tx_ops_reified_tx_entity_id_zero_in_subject_and_ref_value() {
-    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let (mut t, _dir) = setup_phase5a_transactor();
     let report = t
         .transact_ops_at(
             vec![
@@ -750,7 +750,7 @@ async fn test_tx_ops_reified_tx_entity_id_zero_in_subject_and_ref_value() {
 
 #[tokio::test]
 async fn test_monotonic_entity_id_allocator_avoids_low_and_high_manual_ids() {
-    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let (mut t, _dir) = setup_phase5a_transactor();
     assert_eq!(t.next_entity_id, MIN_AUTO_ENTITY_ID);
 
     // Manual low ID (42) must not pull allocator below MIN_AUTO_ENTITY_ID
@@ -836,7 +836,7 @@ async fn test_allocator_hydrates_from_wal_and_persisted_eavt_snapshot() {
 
 #[tokio::test]
 async fn test_lookup_ref_resolution_in_subject_and_value_positions() {
-    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let (mut t, _dir) = setup_phase5a_transactor();
     let r1 = t
         .transact_ops_at(
             vec![
@@ -886,7 +886,7 @@ async fn test_lookup_ref_resolution_in_subject_and_value_positions() {
 
 #[tokio::test]
 async fn test_lookup_ref_rejects_non_unique_undefined_and_missing_value() {
-    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let (mut t, _dir) = setup_phase5a_transactor();
 
     // Non-unique attribute
     let err_non_unique = t.transact_ops(vec![TxOp::Add {
@@ -921,7 +921,7 @@ async fn test_lookup_ref_rejects_non_unique_undefined_and_missing_value() {
 
 #[tokio::test]
 async fn test_unique_identity_upsert_vs_unique_value_conflict() {
-    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let (mut t, _dir) = setup_phase5a_transactor();
 
     let r1 = t
         .transact_ops_at(
@@ -996,7 +996,7 @@ async fn test_unique_identity_upsert_vs_unique_value_conflict() {
 
 #[tokio::test]
 async fn test_conflicting_identity_upserts_on_same_tempid_abort_atomically() {
-    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let (mut t, _dir) = setup_phase5a_transactor();
 
     let r1 = t
         .transact_ops_at(
@@ -1063,7 +1063,7 @@ async fn test_conflicting_identity_upserts_on_same_tempid_abort_atomically() {
 
 #[tokio::test]
 async fn test_tx_op_cas_nil_expects_absent_and_supports_jit_schema() {
-    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let (mut t, _dir) = setup_phase5a_transactor();
 
     // CAS with old_v: None on an unknown attribute creates JIT attribute and sets value
     t.transact_ops_at(
@@ -1114,7 +1114,7 @@ async fn test_tx_op_cas_nil_expects_absent_and_supports_jit_schema() {
 
 #[tokio::test]
 async fn test_tx_op_cas_cardinality_many_swaps_value_and_checks_absent() {
-    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let (mut t, _dir) = setup_phase5a_transactor();
     let a_tag = t.schema.get_id(":user/tag").unwrap();
 
     // old_v: None succeeds when many-attribute has no values
@@ -1173,7 +1173,7 @@ async fn test_tx_op_cas_cardinality_many_swaps_value_and_checks_absent() {
 
 #[tokio::test]
 async fn test_retract_entity_cascades_components_and_cleans_incoming_refs() {
-    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let (mut t, _dir) = setup_phase5a_transactor();
 
     // Graph:
     //   External(10) --:user/friend--> Parent(1)
@@ -1273,7 +1273,7 @@ async fn test_retract_entity_cascades_components_and_cleans_incoming_refs() {
 
 #[tokio::test]
 async fn test_retract_entity_cyclic_component_graph_terminates_cleanly() {
-    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let (mut t, _dir) = setup_phase5a_transactor();
 
     // Deliberate component cycle: 1 -> 2 -> 1
     t.transact_ops_at(
@@ -1328,7 +1328,7 @@ async fn test_retract_entity_cyclic_component_graph_terminates_cleanly() {
 
 #[tokio::test]
 async fn test_retract_range_cancels_mid_interval_assertions_and_resumes_at_end() {
-    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let (mut t, _dir) = setup_phase5a_transactor();
     let a_price = t.schema.get_id(":price/amount").unwrap();
 
     // Timeline: t=100 -> 10, t=200 -> 20, t=300 -> 30
@@ -1386,7 +1386,7 @@ async fn test_retract_range_cancels_mid_interval_assertions_and_resumes_at_end()
 
 #[tokio::test]
 async fn test_retract_range_cardinality_many_and_boundary_validation() {
-    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let (mut t, _dir) = setup_phase5a_transactor();
     let a_tag = t.schema.get_id(":user/tag").unwrap();
 
     t.transact_ops_at(
@@ -1469,7 +1469,7 @@ async fn test_retract_range_cardinality_many_and_boundary_validation() {
 
 #[tokio::test]
 async fn test_batch_overlay_retroactive_write_does_not_shadow_newer_committed_base() {
-    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let (mut t, _dir) = setup_phase5a_transactor();
     let a_name = t.schema.get_id(":user/name").unwrap();
 
     // Commit base value "newer" at t=300
@@ -1521,7 +1521,7 @@ async fn test_batch_overlay_retroactive_write_does_not_shadow_newer_committed_ba
 
 #[tokio::test]
 async fn test_batch_overlay_chained_cas_and_same_tx_unique_transfer() {
-    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let (mut t, _dir) = setup_phase5a_transactor();
     let a_name = t.schema.get_id(":user/name").unwrap();
     let a_ssn = t.schema.get_id(":user/ssn").unwrap();
 
@@ -1617,7 +1617,7 @@ async fn test_transact_schema_full_persists_unique_identity_and_component_to_wal
 
 #[tokio::test]
 async fn test_transactor_evict_entity_clears_indices_and_frees_unique_key() {
-    let (mut t, _dir) = setup_phase5a_transactor().await;
+    let (mut t, _dir) = setup_phase5a_transactor();
     let a_ssn = t.schema.get_id(":user/ssn").unwrap();
     let a_friend = t.schema.get_id(":user/friend").unwrap();
 

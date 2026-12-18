@@ -203,8 +203,8 @@ impl SchemaMap {
             no_history,
         });
 
-        self.by_ident.insert(ident.to_string(), attr.clone());
-        self.by_id.insert(id, attr.clone());
+        self.by_ident.insert(ident.to_string(), Arc::clone(&attr));
+        self.by_id.insert(id, Arc::clone(&attr));
 
         attr
     }
@@ -241,18 +241,17 @@ impl SchemaMap {
             .by_ident
             .get(ident)
             .ok_or_else(|| MesoError::Serialization(format!("Attribute {ident} not found")))?;
-
         match (&attr.value_type, value) {
-            (ValueType::Int64, Value::Int64(_)) => Ok(()),
-            (ValueType::String, Value::String(_)) => Ok(()),
-            (ValueType::Boolean, Value::Boolean(_)) => Ok(()),
-            (ValueType::Float64, Value::Float64(_)) => Ok(()),
-            (ValueType::Uuid, Value::Uuid(_)) => Ok(()),
-            (ValueType::Ref, Value::Ref(_)) => Ok(()),
-            (ValueType::Timestamp, Value::Timestamp(_)) => Ok(()),
-            (ValueType::Keyword, Value::Keyword(_)) => Ok(()),
-            (ValueType::Decimal, Value::Decimal { .. }) => Ok(()),
-            (ValueType::Bytes, Value::Bytes(_)) => Ok(()),
+            (ValueType::Int64, Value::Int64(_))
+            | (ValueType::String, Value::String(_))
+            | (ValueType::Boolean, Value::Boolean(_))
+            | (ValueType::Float64, Value::Float64(_))
+            | (ValueType::Uuid, Value::Uuid(_))
+            | (ValueType::Ref, Value::Ref(_))
+            | (ValueType::Timestamp, Value::Timestamp(_))
+            | (ValueType::Keyword, Value::Keyword(_))
+            | (ValueType::Decimal, Value::Decimal { .. })
+            | (ValueType::Bytes, Value::Bytes(_)) => Ok(()),
             (expected, found) => Err(MesoError::Serialization(format!(
                 "Type mismatch for {ident}: expected {expected:?}, found {found:?}"
             ))),
@@ -266,7 +265,7 @@ impl SchemaMap {
         }
         let arc_attr = Arc::new(attr);
         self.by_ident
-            .insert(arc_attr.ident.clone(), arc_attr.clone());
+            .insert(arc_attr.ident.clone(), Arc::clone(&arc_attr));
         self.by_id.insert(arc_attr.id, arc_attr);
     }
 }

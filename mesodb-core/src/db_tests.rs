@@ -189,10 +189,13 @@ async fn test_future_dated_fact_does_not_pollute_now_indexes() {
     let a_name = schema.get_id(":user/name").unwrap();
 
     let db = MesoDb::open(&wal_path, schema, Config::default()).unwrap();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_micros() as i64;
+    let now = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros(),
+    )
+    .unwrap();
     let future_vt = now + 10_000_000_000;
 
     db.transact_at(
@@ -2098,10 +2101,7 @@ async fn test_phase5a_scan_manifest_gcs_older_generations_and_open_cleans_tmp_fi
 
     let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::default()).unwrap();
     for f in &stale_files {
-        assert!(
-            !f.exists(),
-            "Stale tmp file {f:?} must be cleaned on open"
-        );
+        assert!(!f.exists(), "Stale tmp file {f:?} must be cleaned on open");
     }
     db.shutdown().await.unwrap();
 }

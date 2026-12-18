@@ -97,10 +97,10 @@ fn cmp_decimal(m1: i128, s1: u8, m2: i128, s2: u8) -> Ordering {
         return Ordering::Equal;
     }
     match (m1.cmp(&0), m2.cmp(&0)) {
-        (Ordering::Less, Ordering::Equal | Ordering::Greater) => return Ordering::Less,
-        (Ordering::Equal, Ordering::Greater) => return Ordering::Less,
-        (Ordering::Equal | Ordering::Greater, Ordering::Less) => return Ordering::Greater,
-        (Ordering::Greater, Ordering::Equal) => return Ordering::Greater,
+        (Ordering::Less, Ordering::Equal | Ordering::Greater)
+        | (Ordering::Equal, Ordering::Greater) => return Ordering::Less,
+        (Ordering::Equal | Ordering::Greater, Ordering::Less)
+        | (Ordering::Greater, Ordering::Equal) => return Ordering::Greater,
         _ => {}
     }
 
@@ -189,15 +189,15 @@ impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Value::Boolean(a), Value::Boolean(b)) => a == b,
-            (Value::Int64(a), Value::Int64(b)) => a == b,
+            (Value::Int64(a), Value::Int64(b)) | (Value::Timestamp(a), Value::Timestamp(b)) => {
+                a == b
+            }
             (Value::Float64(a), Value::Float64(b)) => {
                 canonicalize_f64(*a).to_bits() == canonicalize_f64(*b).to_bits()
             }
-            (Value::String(a), Value::String(b)) => a == b,
+            (Value::String(a), Value::String(b)) | (Value::Keyword(a), Value::Keyword(b)) => a == b,
             (Value::Ref(a), Value::Ref(b)) => a == b,
-            (Value::Timestamp(a), Value::Timestamp(b)) => a == b,
             (Value::Uuid(a), Value::Uuid(b)) => a == b,
-            (Value::Keyword(a), Value::Keyword(b)) => a == b,
             (
                 Value::Decimal {
                     mantissa: m1,
@@ -221,15 +221,17 @@ impl Ord for Value {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Value::Boolean(a), Value::Boolean(b)) => a.cmp(b),
-            (Value::Int64(a), Value::Int64(b)) => a.cmp(b),
+            (Value::Int64(a), Value::Int64(b)) | (Value::Timestamp(a), Value::Timestamp(b)) => {
+                a.cmp(b)
+            }
             (Value::Float64(a), Value::Float64(b)) => {
                 canonicalize_f64(*a).total_cmp(&canonicalize_f64(*b))
             }
-            (Value::String(a), Value::String(b)) => a.cmp(b),
+            (Value::String(a), Value::String(b)) | (Value::Keyword(a), Value::Keyword(b)) => {
+                a.cmp(b)
+            }
             (Value::Ref(a), Value::Ref(b)) => a.cmp(b),
-            (Value::Timestamp(a), Value::Timestamp(b)) => a.cmp(b),
             (Value::Uuid(a), Value::Uuid(b)) => a.cmp(b),
-            (Value::Keyword(a), Value::Keyword(b)) => a.cmp(b),
             (
                 Value::Decimal {
                     mantissa: m1,

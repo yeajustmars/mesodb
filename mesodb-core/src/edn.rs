@@ -169,9 +169,8 @@ impl<'a> EdnLexer<'a> {
     fn next_token(&mut self) -> Result<Option<RawToken<'a>>> {
         self.skip_whitespace_and_commas();
 
-        let start_char = match self.peek_char() {
-            Some(&c) => c,
-            None => return Ok(None),
+        let Some(&start_char) = self.peek_char() else {
+            return Ok(None);
         };
 
         match start_char {
@@ -302,9 +301,9 @@ fn next_arg_token<'a>(lexer: &mut EdnLexer<'a>, err_msg: &str) -> Result<RawToke
     }
 }
 
-fn expect_keyword(tok: RawToken<'_>, err_msg: &str) -> Result<String> {
+fn expect_keyword(tok: &RawToken<'_>, err_msg: &str) -> Result<String> {
     match tok {
-        RawToken::Keyword(k) => Ok(k.to_string()),
+        RawToken::Keyword(k) => Ok((*k).to_string()),
         _ => Err(MesoError::Serialization(err_msg.into())),
     }
 }
@@ -319,7 +318,7 @@ fn expect_closing_bracket(lexer: &mut EdnLexer<'_>, err_msg: &str) -> Result<()>
 /// Parses a 2-element lookup ref `[:attr val]` after the opening `[` has been consumed.
 fn parse_lookup_ref(lexer: &mut EdnLexer<'_>) -> Result<EntityRef> {
     let attr_tok = next_arg_token(lexer, "Lookup ref requires attribute keyword")?;
-    let attr = expect_keyword(attr_tok, "Lookup ref first element must be a keyword")?;
+    let attr = expect_keyword(&attr_tok, "Lookup ref first element must be a keyword")?;
     let val_tok = next_arg_token(lexer, "Lookup ref requires a value element")?;
     let val = token_to_value(val_tok)?;
     expect_closing_bracket(lexer, "Lookup ref must be a 2-element vector [:attr value]")?;
@@ -328,7 +327,7 @@ fn parse_lookup_ref(lexer: &mut EdnLexer<'_>) -> Result<EntityRef> {
 
 fn parse_entity_ref(tok: RawToken<'_>, lexer: &mut EdnLexer<'_>) -> Result<EntityRef> {
     match tok {
-        RawToken::Int(i) if i >= 0 => Ok(EntityRef::Id(i as u64)),
+        RawToken::Int(i) if i >= 0 => Ok(EntityRef::Id(i.cast_unsigned())),
         RawToken::Int(i) => Ok(EntityRef::TempId(i.to_string())),
         RawToken::String(s) => Ok(EntityRef::TempId(s.into_owned())),
         RawToken::LeftBracket => parse_lookup_ref(lexer),
@@ -371,9 +370,9 @@ fn parse_optional_valid_time_and_close(lexer: &mut EdnLexer<'_>) -> Result<Optio
     }
 }
 
-fn parse_timestamp_token(tok: RawToken<'_>, err_msg: &str) -> Result<i64> {
+fn parse_timestamp_token(tok: &RawToken<'_>, err_msg: &str) -> Result<i64> {
     match tok {
-        RawToken::Inst(t) | RawToken::Int(t) => Ok(t),
+        RawToken::Inst(t) | RawToken::Int(t) => Ok(*t),
         _ => Err(MesoError::Serialization(err_msg.into())),
     }
 }
@@ -499,15 +498,12 @@ fn parse_op_vector(
     allow_extended_ops: bool,
 ) -> Result<()> {
     let op_tok = next_arg_token(lexer, "Empty transaction clause vector")?;
-    let op_kw = match op_tok {
-        RawToken::Keyword(k) => k,
-        _ => {
-            return Err(MesoError::Serialization(if allow_extended_ops {
-                "First argument in a transaction clause must be an operation keyword".into()
-            } else {
-                "First argument in a fact clause must be either :db/add or :db/retract".into()
-            }));
-        }
+    let RawToken::Keyword(op_kw) = op_tok else {
+        return Err(MesoError::Serialization(if allow_extended_ops {
+            "First argument in a transaction clause must be an operation keyword".into()
+        } else {
+            "First argument in a fact clause must be either :db/add or :db/retract".into()
+        }));
     };
 
     match op_kw {
@@ -522,8 +518,10 @@ fn parse_op_vector(
                 lexer,
                 "Fact clauses require at least 4 arguments: [op e a v]",
             )?;
-            let ident =
-                expect_keyword(a_tok, "Fact attribute field must be a valid keyword string")?;
+            let ident = expect_keyword(
+                &a_tok,
+                "Fact attribute field must be a valid keyword string",
+            )?;
             let v_tok = next_arg_token(
                 lexer,
                 "Fact clauses require at least 4 arguments: [op e a v]",
@@ -555,7 +553,7 @@ fn parse_op_vector(
             let e_tok = next_arg_token(lexer, ":db/cas requires [:db/cas e a old-v new-v]")?;
             let e = parse_entity_ref(e_tok, lexer)?;
             let a_tok = next_arg_token(lexer, ":db/cas requires [:db/cas e a old-v new-v]")?;
-            let ident = expect_keyword(a_tok, ":db/cas attribute must be a keyword")?;
+            let ident = expect_keyword(&a_tok, ":db/cas attribute must be a keyword")?;
             let old_tok = next_arg_token(lexer, ":db/cas requires [:db/cas e a old-v new-v]")?;
             let old_v = match old_tok {
                 RawToken::Nil => None,
@@ -592,13 +590,13 @@ fn parse_op_vector(
                 lexer,
                 ":db/retractRange requires [:db/retractRange e a valid-from valid-to]",
             )?;
-            let ident = expect_keyword(a_tok, ":db/retractRange attribute must be a keyword")?;
+            let ident = expect_keyword(&a_tok, ":db/retractRange attribute must be a keyword")?;
             let from_tok = next_arg_token(
                 lexer,
                 ":db/retractRange requires [:db/retractRange e a valid-from valid-to]",
             )?;
             let valid_from = parse_timestamp_token(
-                from_tok,
+                &from_tok,
                 ":db/retractRange valid-from must be an #inst or integer timestamp",
             )?;
             let to_tok = next_arg_token(
@@ -606,7 +604,7 @@ fn parse_op_vector(
                 ":db/retractRange requires [:db/retractRange e a valid-from valid-to]",
             )?;
             let valid_to = parse_timestamp_token(
-                to_tok,
+                &to_tok,
                 ":db/retractRange valid-to must be an #inst or integer timestamp",
             )?;
             expect_closing_bracket(
@@ -657,13 +655,10 @@ fn parse_entity_map(
                 let key_tok = lexer.next_token()?.ok_or_else(|| {
                     MesoError::Serialization("Unexpected EOF in entity map".into())
                 })?;
-                let key = match key_tok {
-                    RawToken::Keyword(k) => k,
-                    _ => {
-                        return Err(MesoError::Serialization(
-                            "Entity map keys must be keywords".into(),
-                        ));
-                    }
+                let RawToken::Keyword(key) = key_tok else {
+                    return Err(MesoError::Serialization(
+                        "Entity map keys must be keywords".into(),
+                    ));
                 };
 
                 let val_tok = lexer.next_token()?.ok_or_else(|| {
@@ -706,7 +701,9 @@ fn parse_entity_map(
         }
     }
 
-    let e = if let Some(er) = entity_ref { er } else {
+    let e = if let Some(er) = entity_ref {
+        er
+    } else {
         let id = *anon_counter;
         *anon_counter += 1;
         EntityRef::TempId(format!("__anon_{id}"))

@@ -255,12 +255,14 @@ async fn test_wal_checkpoint_pruning() {
         WalEntry::SchemaMutation(m) => match m {
             crate::schema::SchemaMutation::AddAttribute { tx_id, .. } => assert_eq!(*tx_id, 2),
         },
-        _ => panic!("Expected first retained entry to be a SchemaMutation"),
+        WalEntry::DataBatch(_) => panic!("Expected first retained entry to be a SchemaMutation"),
     }
 
     match &recovered[1] {
         WalEntry::DataBatch(datoms) => assert_eq!(datoms[0].t, 3),
-        _ => panic!("Expected second retained entry to be the newer DataBatch"),
+        WalEntry::SchemaMutation(_) => {
+            panic!("Expected second retained entry to be the newer DataBatch")
+        }
     }
 }
 
@@ -274,10 +276,10 @@ async fn test_wal_group_commit_batching() {
         let batch = vec![Datom::assert(
             i,
             10,
-            Value::Int64(i as i64),
+            Value::Int64(i.cast_signed()),
             i,
-            1000 + i as i64,
-            1000 + i as i64,
+            1000 + i.cast_signed(),
+            1000 + i.cast_signed(),
         )];
         wal.append_entry(&WalEntry::DataBatch(batch), &WalSyncMode::Strict)
             .unwrap();
@@ -411,7 +413,9 @@ async fn test_wal_evict_entity_scrubs_subject_and_incoming_refs_preserving_schem
             assert_eq!(datoms[0].e, 1);
             assert_eq!(datoms[0].v, Value::String("keep_me".into()));
         }
-        other => panic!("Expected filtered DataBatch, got {other:?}"),
+        other @ WalEntry::SchemaMutation(_) => {
+            panic!("Expected filtered DataBatch, got {other:?}")
+        }
     }
 }
 

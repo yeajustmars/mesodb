@@ -547,8 +547,7 @@ fn infer_value_type(v: &Value) -> ValueType {
         Value::Uuid(_) => ValueType::Uuid,
         Value::Keyword(_) => ValueType::Keyword,
         Value::Decimal { .. } => ValueType::Decimal,
-        Value::Bytes(_) => ValueType::Bytes,
-        Value::List(_) => ValueType::Bytes,
+        Value::Bytes(_) | Value::List(_) => ValueType::Bytes,
     }
 }
 
@@ -564,7 +563,7 @@ fn coerce_literal_for_attr(
     match val {
         Value::Ref(id) => Ok(Value::Ref(if id == 0 { tx_id } else { id })),
         Value::Int64(i) if i >= 0 => {
-            let id = i as u64;
+            let id = i.cast_unsigned();
             Ok(Value::Ref(if id == 0 { tx_id } else { id }))
         }
         Value::Int64(neg) => {
@@ -621,7 +620,7 @@ fn resolve_lookup_ref_against_reader<R: TxStateReader>(
     let coerced = if attr.value_type == ValueType::Ref {
         match val {
             Value::Int64(i) if *i >= 0 => {
-                let id = *i as u64;
+                let id = (*i).cast_unsigned();
                 Value::Ref(if id == 0 { tx_id } else { id })
             }
             Value::Ref(0) => Value::Ref(tx_id),
@@ -760,7 +759,7 @@ pub(crate) fn plan_ops<R: TxStateReader>(
                     if attr.value_type == ValueType::Ref {
                         match val {
                             Value::Int64(i) if *i >= 0 => {
-                                let id = *i as u64;
+                                let id = (*i).cast_unsigned();
                                 Some(Value::Ref(if id == 0 { ctx.tx_id } else { id }))
                             }
                             Value::Int64(neg) => tempid_map
@@ -860,7 +859,7 @@ pub(crate) fn plan_ops<R: TxStateReader>(
                                 allocate_if_tempid(&EntityRef::TempId(neg.to_string()))?;
                             }
                             Value::Int64(pos) if *pos > 0 => {
-                                allocate_if_tempid(&EntityRef::Id(*pos as u64))?;
+                                allocate_if_tempid(&EntityRef::Id((*pos).cast_unsigned()))?;
                             }
                             Value::Ref(id) => allocate_if_tempid(&EntityRef::Id(*id))?,
                             _ => {}
@@ -881,7 +880,7 @@ pub(crate) fn plan_ops<R: TxStateReader>(
                             allocate_if_tempid(&EntityRef::TempId(neg.to_string()))?;
                         }
                         Value::Int64(pos) if *pos > 0 => {
-                            allocate_if_tempid(&EntityRef::Id(*pos as u64))?;
+                            allocate_if_tempid(&EntityRef::Id((*pos).cast_unsigned()))?;
                         }
                         Value::Ref(id) => allocate_if_tempid(&EntityRef::Id(*id))?,
                         _ => {}
@@ -910,7 +909,7 @@ pub(crate) fn plan_ops<R: TxStateReader>(
             && let Some(vt) = inferred_type
         {
             let attr = working_schema.add_attribute(ident, vt, false);
-            new_jit_attrs.push(attr.clone());
+            new_jit_attrs.push(Arc::clone(&attr));
             return Ok(attr);
         }
         Err(MesoError::Serialization(format!(
@@ -1607,7 +1606,10 @@ impl Transactor {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "startup hydration accepts persisted snapshots and Parquet manifests"
+    )]
     pub fn new_with_persisted_parquet<P: AsRef<Path>>(
         wal_path: P,
         mut schema: SchemaMap,
@@ -1964,7 +1966,7 @@ impl Transactor {
     fn current_unix_micros() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_micros() as i64)
+            .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
     }
 
     pub fn transact(&mut self, facts: Vec<Fact>) -> Result<TxReport> {
@@ -2255,7 +2257,7 @@ impl Transactor {
                         found: Value::Int64(i),
                     });
                 }
-                fact.v = Value::Ref(i as u64);
+                fact.v = Value::Ref(i.cast_unsigned());
             }
 
             self.schema.validate_value(&fact.ident, &fact.v)?;
