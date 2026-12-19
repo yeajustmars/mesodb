@@ -37,7 +37,7 @@ async fn test_mid_flight_compaction_race() {
         facts.push(Fact {
             e: i,
             ident: ":node/name".into(),
-            v: Value::String(format!("Node_{}", i)),
+            v: Value::String(format!("Node_{i}")),
             op: true,
             cas_old_v: None,
             valid_time: None,
@@ -56,7 +56,7 @@ async fn test_mid_flight_compaction_race() {
     }
     db.transact(facts).await.unwrap();
 
-    let rules = r#"
+    let rules = r"
     [
         [(ancestor ?child ?parent)
          [?child :node/parent ?parent]]
@@ -65,10 +65,10 @@ async fn test_mid_flight_compaction_race() {
          [?child :node/parent ?parent]
          (ancestor ?parent ?ancestor)]
     ]
-    "#;
+    ";
 
     // "Find ALL ancestors (recursive) for Node 50"
-    let query = r#"[:find ?ancestor_name :where (ancestor 50 ?a) [?a :node/name ?ancestor_name]]"#;
+    let query = r"[:find ?ancestor_name :where (ancestor 50 ?a) [?a :node/name ?ancestor_name]]";
     let opts = QueryOptions {
         rules: Some(rules.into()),
         ..Default::default()
@@ -77,13 +77,13 @@ async fn test_mid_flight_compaction_race() {
     // 2. Spawn a background task to aggressively spam transactions.
     // This forces continuous Option A background compactions and lock-free
     // WorldView pointer swaps exactly while the recursive query is processing.
-    let bg_db = db.clone();
+    let bg_db = Arc::clone(&db);
     let bg_task = tokio::spawn(async move {
         for i in 1000..2000 {
             let spam_facts = vec![Fact {
                 e: i,
                 ident: ":node/name".into(),
-                v: Value::String(format!("Spam_{}", i)),
+                v: Value::String(format!("Spam_{i}")),
                 op: true,
                 cas_old_v: None,
                 valid_time: None,

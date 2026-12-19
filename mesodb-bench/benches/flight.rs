@@ -1,3 +1,7 @@
+// mesodb-bench/benches/flight.rs
+
+use mesodb_bench as _; // Use compiler/allocator settings from ../src/lib.rs.
+
 use arrow_flight::FlightDescriptor;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::flight_service_server::FlightServiceServer;
@@ -19,6 +23,7 @@ use mesodb_core::wire::WireBatchBuilder;
 use mesodb_server::flight::MesoFlightServer;
 
 async fn setup_bench_server() -> (
+    tempfile::TempDir,
     tokio::task::JoinHandle<()>,
     FlightServiceClient<Channel>,
     Arc<MesoDb>,
@@ -30,11 +35,14 @@ async fn setup_bench_server() -> (
 
     let db =
         Arc::new(MesoDb::open(dir.path().join("bench.db"), schema, Config::default()).unwrap());
-    let flight_service = MesoFlightServer::new(db.clone());
+    let flight_service = MesoFlightServer::new(Arc::clone(&db));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let stream = TcpListenerStream::new(listener);
+    let stream = TcpListenerStream::new(listener).map_ok(|socket| {
+        let _ = socket.set_nodelay(true);
+        socket
+    });
 
     let server_handle = tokio::spawn(async move {
         Server::builder()
@@ -46,20 +54,21 @@ async fn setup_bench_server() -> (
 
     tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
-    let url = format!("http://{}", addr);
+    let url = format!("http://{addr}");
     let channel = tonic::transport::Endpoint::new(url)
         .unwrap()
+        .tcp_nodelay(true)
         .connect()
         .await
         .unwrap();
     let client = FlightServiceClient::new(channel);
 
-    (server_handle, client, db)
+    (dir, server_handle, client, db)
 }
 
 fn bench_flight_ipc(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let (_server_handle, client, _db) = rt.block_on(setup_bench_server());
+    let (_dir, _server_handle, client, _db) = rt.block_on(setup_bench_server());
 
     let mut group = c.benchmark_group("Arrow Flight IPC");
 
@@ -69,12 +78,12 @@ fn bench_flight_ipc(c: &mut Criterion) {
     group.bench_function("do_put_1000_facts", |b| {
         b.to_async(&rt).iter(|| async {
             let mut builder = WireBatchBuilder::new(1000);
-            for i in 0..1000 {
+            for i in 0u64..1000 {
                 builder
                     .append(&Fact {
-                        e: i as u64,
+                        e: i,
                         ident: ":bench/value".into(),
-                        v: Value::Int64(i as i64),
+                        v: Value::Int64(i.cast_signed()),
                         op: true,
                         cas_old_v: None,
                         valid_time: None,
@@ -102,12 +111,12 @@ fn bench_flight_ipc(c: &mut Criterion) {
     // Pre-populate some data so the query actually has work to do
     rt.block_on(async {
         let mut builder = WireBatchBuilder::new(100);
-        for i in 0..100 {
+        for i in 0u64..100 {
             builder
                 .append(&Fact {
-                    e: i as u64,
+                    e: i,
                     ident: ":bench/value".into(),
-                    v: Value::Int64(i as i64),
+                    v: Value::Int64(i.cast_signed()),
                     op: true,
                     cas_old_v: None,
                     valid_time: None,
@@ -131,10 +140,11 @@ fn bench_flight_ipc(c: &mut Criterion) {
     });
 
     let query_dto = mesodb_server::dto::QueryRequest {
-        query: r#"[:find (sum ?val) :where [?e :bench/value ?val]]"#.to_string(),
+        query: r"[:find (sum ?val) :where [?e :bench/value ?val]]".to_string(),
         as_of: None,
         rules: None,
-        format: Default::default(),
+        format: None,
+        ..Default::default()
     };
     let query_bytes = serde_json::to_vec(&query_dto).unwrap();
 

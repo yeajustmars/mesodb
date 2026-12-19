@@ -7,9 +7,7 @@ use reqwest::Client;
 use mesodb_doc::print_doc_to_terminal;
 
 mod commands;
-mod edn;
 mod repl;
-mod tutor;
 
 #[derive(Parser, Debug)]
 #[command(name = "mesodb", version, about = "MesoDB Interactive Thin Client")]
@@ -32,7 +30,6 @@ enum Commands {
 pub enum SessionState {
     Disconnected,
     Connected { uri: String, client: Client },
-    Tutor(Box<tutor::TutorSession>),
 }
 
 #[tokio::main]
@@ -63,7 +60,9 @@ async fn main() -> color_eyre::Result<()> {
             SessionState::Connected { uri, client } => {
                 let _ = commands::query::execute(client, uri, &q, None).await;
             }
-            _ => eprintln!("Error: Cannot execute shell query without a connection URI."),
+            SessionState::Disconnected => {
+                eprintln!("Error: Cannot execute shell query without a connection URI.");
+            }
         }
         return Ok(());
     }
@@ -87,7 +86,6 @@ async fn main() -> color_eyre::Result<()> {
         let prompt_str = match &session {
             SessionState::Disconnected => "meso(offline)".to_string(),
             SessionState::Connected { .. } => "meso(active)".to_string(),
-            SessionState::Tutor(_) => "meso(tutor)".to_string(), // Update this line!
         };
 
         let prompt = repl::MesoPrompt::new(prompt_str);
@@ -108,15 +106,6 @@ async fn main() -> color_eyre::Result<()> {
                     break;
                 }
 
-                // 2. State Interceptors (Tutor gets first dibs)
-                if let SessionState::Tutor(ref mut tutor_session) = session {
-                    let is_active = tutor_session.process_input(input).await; // <-- Added .await
-                    if !is_active {
-                        session = SessionState::Disconnected;
-                    }
-                    continue;
-                }
-
                 // 3. Normal Meta-Commands (Shell Control)
                 if input.starts_with('.') {
                     match cmd {
@@ -124,15 +113,9 @@ async fn main() -> color_eyre::Result<()> {
                         ".doc" => {
                             // TODO: handle unicode strings (even though they're not valid here)
                             let name = input.get(5..).expect("Failed to get doc substring");
-                            print_doc_to_terminal(name)?
+                            print_doc_to_terminal(name)?;
                         }
                         ".help" => println!("TODO: impl help"),
-                        ".learn" => {
-                            let session_machine =
-                                tutor::TutorSession::new(tutor::hr_story::build()).await;
-                            session_machine.start();
-                            session = SessionState::Tutor(Box::new(session_machine)); // Box it!
-                        }
                         _ => eprintln!("Unknown shell command. Type .doc for help."),
                     }
                     continue;
@@ -141,8 +124,7 @@ async fn main() -> color_eyre::Result<()> {
                 // 4. Database Execution (Auto-Routing)
                 if input.starts_with('[') {
                     // Datalog queries usually start with [:find
-                    let is_query = input.replace(" ", "").starts_with("[:find");
-
+                    let is_query = input.replace(' ', "").starts_with("[:find");
                     match &session {
                         SessionState::Connected { uri, client } => {
                             if is_query {
@@ -152,9 +134,8 @@ async fn main() -> color_eyre::Result<()> {
                             }
                         }
                         SessionState::Disconnected => {
-                            eprintln!("⚠️ Not Connected. Use .connect :host <uri> or .learn.")
+                            eprintln!("⚠️ Not Connected. Use .connect :host <uri> or .learn.");
                         }
-                        SessionState::Tutor(_) => unreachable!(), // Already handled by Block 2
                     }
                 } else {
                     eprintln!(
@@ -165,14 +146,13 @@ async fn main() -> color_eyre::Result<()> {
             }
             Ok(Signal::CtrlC) => {
                 println!("^C");
-                continue;
             }
             Ok(Signal::CtrlD) => {
                 println!("Graceful exit requested (EOF).");
                 break;
             }
             Err(err) => {
-                eprintln!("Error: {:?}", err);
+                eprintln!("Error: {err:?}");
                 break;
             }
         }

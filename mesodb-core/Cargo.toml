@@ -1,6 +1,6 @@
 [package]
 name = "mesodb-core"
-description.workspace = true
+description = "MesoDB core database library"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -11,7 +11,8 @@ ahash.workspace = true
 arrow.workspace = true
 bytemuck.workspace = true
 chrono.workspace = true
-datafusion.workspace = true
+crc32fast.workspace = true
+fs2.workspace = true
 memmap2.workspace = true
 ordered-float.workspace = true
 parking_lot.workspace = true
@@ -28,3 +29,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[lints]
+workspace = true

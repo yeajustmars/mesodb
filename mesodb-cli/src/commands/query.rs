@@ -9,17 +9,17 @@ pub async fn execute(
     query: &str,
     as_of: Option<i64>, // We will upgrade this to accept #inst Strings in Step 4
 ) -> color_eyre::Result<()> {
-    let url = format!("{}/query", base_url);
+    let url = format!("{base_url}/query");
 
     // 1. Construct the native EDN map payload
     let as_of_edn = match as_of {
-        Some(t) => format!(" :as-of {}", t),
-        None => "".to_string(),
+        Some(t) => format!(" :as-of {t}"),
+        None => String::new(),
     };
 
     // Naive escape for internal quotes in the query string
     let escaped_query = query.replace('"', "\\\"");
-    let payload = format!("{{:query \"{}\"{}}}", escaped_query, as_of_edn);
+    let payload = format!("{{:query \"{escaped_query}\"{as_of_edn}}}");
 
     // 2. Stream the EDN payload to the server
     let res = client
@@ -35,9 +35,9 @@ pub async fn execute(
     // 3. Handle response
     if status.is_success() {
         // TODO: We need an EDN parser here to rebuild the `comfy-table`!
-        println!("✅ Query Result (Raw EDN):\n{}", body_text);
+        println!("✅ Query Result (Raw EDN):\n{body_text}");
     } else {
-        eprintln!("❌ Error ({}): {}", status, body_text);
+        eprintln!("❌ Error ({status}): {body_text}");
     }
 
     Ok(())

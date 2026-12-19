@@ -4,12 +4,16 @@ WHITESPACE = _{ " " | "\t" | "\r" | "\n" | "," }
 COMMENT    = _{ ";" ~ (!"\n" ~ ANY)* }
 
 // --- Primitives ---
+kw_end   = _{ !(ASCII_ALPHANUMERIC | "_" | "-" | "?" | "!") }
+opt_end  = _{ !(ASCII_ALPHANUMERIC | "_" | "-" | "?" | "!" | "/") }
 ident    = @{ ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_" | "-")* }
+kw_local = @{ "_"? ~ ident }
 variable = @{ "?" ~ ident }
-keyword  = @{ ":" ~ ident ~ ("/" ~ ident)? }
-blank    = { "_" }
-boolean  = { "true" | "false" }
-data_src = { "$" | "%" }
+keyword  = @{ ":" ~ ident ~ ("/" ~ kw_local)? }
+blank    = @{ "_" ~ kw_end }
+boolean  = @{ ("true" | "false") ~ kw_end }
+db_src   = @{ "$" ~ (ASCII_ALPHANUMERIC | "_" | "-")* }
+data_src = @{ db_src | "%" }
 
 float    = @{ "-"? ~ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ }
 integer  = @{ "-"? ~ ASCII_DIGIT+ }
@@ -18,42 +22,121 @@ escape   = @{ "\\" ~ ANY }
 inner    = @{ (escape | (!("\"" | "\\") ~ ANY))* }
 string   = ${ "\"" ~ inner ~ "\"" }
 
-term = { blank | boolean | variable | keyword | string | float | integer | data_src }
+inst_lit = { "#inst" ~ string }
+uuid_lit = { "#uuid" ~ string }
+
+vector_lit = { "[" ~ term* ~ "]" }
+
+term = {
+    inst_lit
+    | uuid_lit
+    | blank
+    | boolean
+    | variable
+    | keyword
+    | string
+    | float
+    | integer
+    | data_src
+    | vector_lit
+}
 
 // --- Find Clause ---
-wildcard     = { "*" }
-pull_attr    = { wildcard | pull_map | keyword }
-pull_map     = { "{" ~ keyword ~ pull_pattern ~ "}" }
-pull_pattern = { "[" ~ pull_attr+ ~ "]" }
-pull_expr    = { "(" ~ "pull" ~ variable ~ pull_pattern ~ ")" }
-aggr_expr    = { "(" ~ ident ~ variable ~ ")" }
+wildcard         = { "*" }
+kw_as            = @{ ":as" ~ opt_end }
+kw_default       = @{ ":default" ~ opt_end }
+kw_limit         = @{ ":limit" ~ opt_end }
+pull_opt_kw      = @{ kw_as | kw_default | kw_limit }
+pull_keyword     = @{ !pull_opt_kw ~ keyword }
+pull_ellipsis    = @{ "..." }
+
+pull_opt_as      = { kw_as ~ (keyword | string) }
+pull_opt_default = { kw_default ~ term }
+pull_opt_limit   = { kw_limit ~ integer }
+pull_opt         = { pull_opt_as | pull_opt_default | pull_opt_limit }
+
+pull_attr_vec    = { "[" ~ pull_keyword ~ pull_opt+ ~ "]" }
+pull_attr_spec   = { pull_attr_vec | pull_keyword }
+
+pull_recursion   = { pull_pattern | pull_ellipsis | integer }
+pull_map_entry   = { pull_attr_spec ~ pull_recursion }
+pull_map         = { "{" ~ pull_map_entry+ ~ "}" }
+
+pull_attr        = { wildcard | pull_map | pull_attr_vec | pull_keyword }
+pull_pattern     = { pull_attr_vec | ("[" ~ pull_attr+ ~ "]") }
+pull_target      = { variable | integer }
+pull_expr        = { "(" ~ "pull" ~ pull_target ~ pull_pattern ~ ")" }
+aggr_expr        = { "(" ~ ident ~ integer? ~ variable ~ ")" }
 
 find_elem    = { pull_expr | aggr_expr | variable }
-find_clause  = { ":find" ~ find_elem+ }
+find_coll    = { "[" ~ find_elem ~ "..." ~ "]" }
+find_tuple   = { "[" ~ find_elem+ ~ "]" }
+find_scalar  = { find_elem ~ "." }
+find_rel     = { find_elem+ }
+find_spec    = { find_coll | find_tuple | find_scalar | find_rel }
+find_clause  = { ":find" ~ find_spec }
+
+// --- Return Keys & With Clauses ---
+keys_clause  = { ":keys" ~ ident+ }
+strs_clause  = { ":strs" ~ ident+ }
+syms_clause  = { ":syms" ~ ident+ }
+with_clause  = { ":with" ~ variable+ }
 
 // --- In Clause ---
 in_collection = { "[" ~ variable ~ "..." ~ "]" }
 in_tuple      = { "[" ~ variable+ ~ "]" }
-in_rel        = { "[[" ~ variable+ ~ "]]" }
+in_rel        = { "[" ~ "[" ~ variable+ ~ "]" ~ "]" }
 in_elem       = { data_src | in_rel | in_collection | in_tuple | variable }
 in_clause     = { ":in" ~ in_elem+ }
 
+// --- Query Modifiers ---
+sort_dir        = @{ (":asc" | ":desc") ~ kw_end }
+order_by_item   = { "[" ~ variable ~ sort_dir? ~ "]" }
+order_by_clause = { ":order-by" ~ "[" ~ order_by_item+ ~ "]" }
+limit_clause    = { ":limit" ~ integer }
+offset_clause   = { ":offset" ~ integer }
+timeout_clause  = { ":timeout" ~ integer }
+
 // --- Where Clause ---
-data_pattern   = { "[" ~ term ~ term ~ term? ~ term? ~ term? ~ "]" }
-rule_expr      = { "(" ~ ident ~ term+ ~ ")" }
-operator       = { "<=" | ">=" | "!=" | "<" | ">" | "=" | "+" | "-" | "*" | "/" | ident }
-fn_expr        = { "(" ~ operator ~ term+ ~ ")" }
-binding_rel    = { "[[" ~ variable+ ~ "]]" }
+lookup_ref     = { "[" ~ keyword ~ term ~ "]" }
+e_term         = { lookup_ref | term }
+data_pattern   = { "[" ~ db_src? ~ e_term ~ term ~ term? ~ term? ~ term? ~ "]" }
+
+fn_name = @{
+    "not="
+    | "<="
+    | ">="
+    | "!="
+    | "<>"
+    | "=="
+    | "<"
+    | ">"
+    | "="
+    | "+"
+    | "-"
+    | "*"
+    | "/"
+    | ((ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_" | "-" | "?" | "!")*)
+}
+fn_expr        = { "(" ~ fn_name ~ term* ~ ")" }
+binding_rel    = { "[" ~ "[" ~ variable+ ~ "]" ~ "]" }
+binding_coll   = { "[" ~ variable ~ "..." ~ "]" }
 binding_tuple  = { "[" ~ variable+ ~ "]" }
 binding_scalar = { variable }
-binding        = { binding_rel | binding_tuple | binding_scalar }
+binding        = { binding_rel | binding_coll | binding_tuple | binding_scalar }
 fn_clause      = { "[" ~ fn_expr ~ binding? ~ "]" }
 
-// --- Logic Branching ---
+subquery_expr   = { "(" ~ "q" ~ query_body ~ term* ~ ")" }
+subquery_clause = { "[" ~ subquery_expr ~ binding ~ "]" }
+
+// --- Logic Branching & Rules ---
 join_vars    = { "[" ~ variable+ ~ "]" }
-or_clause    = { "(" ~ ("or-join" | "or") ~ join_vars? ~ where_elem+ ~ ")" }
-not_clause   = { "(" ~ ("not-join" | "not") ~ join_vars? ~ where_elem+ ~ ")" }
-where_elem   = { fn_clause | data_pattern | rule_expr | or_clause | not_clause }
+and_clause   = { "(" ~ "and" ~ where_elem+ ~ ")" }
+or_clause    = { "(" ~ (("or-join" ~ join_vars) | "or") ~ where_elem+ ~ ")" }
+not_clause   = { "(" ~ (("not-join" ~ join_vars) | "not") ~ where_elem+ ~ ")" }
+rule_expr    = { "(" ~ ident ~ term+ ~ ")" }
+
+where_elem   = { subquery_clause | fn_clause | data_pattern | or_clause | not_clause | and_clause | rule_expr }
 where_clause = { ":where" ~ where_elem+ }
 
 // --- Rules ---
@@ -62,4 +145,17 @@ rule_def     = { "[" ~ rule_head ~ where_elem+ ~ "]" }
 ruleset      = { SOI ~ "[" ~ rule_def+ ~ "]" ~ EOI }
 
 // --- Root ---
-query        = { SOI ~ "[" ~ find_clause ~ in_clause? ~ where_clause ~ "]" ~ EOI }
+query_clause = _{
+    keys_clause
+    | strs_clause
+    | syms_clause
+    | with_clause
+    | in_clause
+    | where_clause
+    | order_by_clause
+    | limit_clause
+    | offset_clause
+    | timeout_clause
+}
+query_body = { "[" ~ find_clause ~ query_clause* ~ "]" }
+query      = { SOI ~ query_body ~ EOI }

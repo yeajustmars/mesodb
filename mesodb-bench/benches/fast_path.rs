@@ -1,5 +1,7 @@
 // mesodb-bench/benches/fast_path.rs
 
+use mesodb_bench as _; // Use compiler/allocator settings from ../src/lib.rs.
+
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 use std::sync::Arc;
@@ -22,7 +24,6 @@ fn setup_fast_path_db(dir: &TempDir, num_entities: usize) -> Arc<MesoDb> {
     config.storage.wal_sync_mode = WalSyncMode::Background;
     config.storage.memtable_max_rows = 10_000;
 
-    // CRITICAL FIX: Set to 1 so every 10k batch forces RAM eviction and clears the dirty set
     config.compactor.backpressure_threshold = 1;
 
     let db = Arc::new(MesoDb::open(dir.path().join("fast_path.db"), schema, config).unwrap());
@@ -33,7 +34,7 @@ fn setup_fast_path_db(dir: &TempDir, num_entities: usize) -> Arc<MesoDb> {
         facts.push(Fact {
             e,
             ident: ":user/name".into(),
-            v: Value::String(format!("User_{}", i)),
+            v: Value::String(format!("User_{i}")),
             op: true,
             cas_old_v: None,
             valid_time: None,
@@ -41,7 +42,7 @@ fn setup_fast_path_db(dir: &TempDir, num_entities: usize) -> Arc<MesoDb> {
         facts.push(Fact {
             e,
             ident: ":user/age".into(),
-            v: Value::Int64(20 + (i % 60) as i64),
+            v: Value::Int64(20 + i64::try_from(i % 60).unwrap()),
             op: true,
             cas_old_v: None,
             valid_time: None,
@@ -63,7 +64,7 @@ fn setup_fast_path_db(dir: &TempDir, num_entities: usize) -> Arc<MesoDb> {
         }
 
         // Wait for the background worker to finish compaction and RAM eviction
-        tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
+        db.flush().await.unwrap();
     });
 
     db
@@ -80,7 +81,11 @@ fn bench_fast_path(c: &mut Criterion) {
 
     // 1. Tier 1 Fast-Path Single Entity Pull (O(1) Lock-Free B-Tree Read)
     group.bench_function("Tier 1/Fast-Path Single Entity Pull", |b| {
-        let query = r#"[:find (pull ?e [:user/name :user/age]) :where [500 :user/name _]]"#;
+        let query = r"
+            [:find (pull ?e [:user/name :user/age])
+             :where [(ground 500) ?e]
+                    [?e :user/name _]]
+            ";
         b.to_async(&rt).iter(|| async {
             let res = db.query_json(black_box(query)).await.unwrap();
             black_box(res);
@@ -89,7 +94,7 @@ fn bench_fast_path(c: &mut Criterion) {
 
     // 2. Tier 1 Fast-Path Multi-Attribute EAV Lookup
     group.bench_function("Tier 1/Fast-Path Multi-Attribute Lookup", |b| {
-        let query = r#"[:find ?n ?a :where [500 :user/name ?n] [500 :user/age ?a]]"#;
+        let query = r"[:find ?n ?a :where [500 :user/name ?n] [500 :user/age ?a]]";
         b.to_async(&rt).iter(|| async {
             let res = db.query(black_box(query)).await.unwrap();
             black_box(res);
@@ -141,7 +146,7 @@ fn bench_fast_path(c: &mut Criterion) {
 
     // 6. Pattern 6: Entity ID Range Scan
     group.bench_function("Tier 1/Fast-Path Entity Range Scan", |b| {
-        let query = r#"[:find ?n :where [?e :user/name ?n] [(>= ?e 1000)] [(<= ?e 2000)]]"#;
+        let query = r"[:find ?n :where [?e :user/name ?n] [(>= ?e 1000)] [(<= ?e 2000)]]";
         b.to_async(&rt).iter(|| async {
             let res = db.query(black_box(query)).await.unwrap();
             black_box(res);
@@ -150,7 +155,39 @@ fn bench_fast_path(c: &mut Criterion) {
 
     // 7. Pattern 7: Value Range Scan (AvtIndex)
     group.bench_function("Tier 3/Fast-Path Value Range Scan", |b| {
-        let query = r#"[:find ?e :where [?e :user/age ?age] [(>= ?age 30)] [(<= ?age 40)]]"#;
+        let query = r"[:find ?e :where [?e :user/age ?age] [(>= ?age 30)] [(<= ?age 40)]]";
+        b.to_async(&rt).iter(|| async {
+            let res = db.query(black_box(query)).await.unwrap();
+            black_box(res);
+        });
+    });
+
+    // 8. Tier 1 Live RAM Overlay Point Lookup (Unflushed)
+    rt.block_on(async {
+        db.transact(vec![
+            Fact {
+                e: 500,
+                ident: ":user/name".into(),
+                v: Value::String("User_500_Live".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+            Fact {
+                e: 500,
+                ident: ":user/age".into(),
+                v: Value::Int64(99),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            },
+        ])
+        .await
+        .unwrap();
+    });
+
+    group.bench_function("Tier 1/Live RAM Overlay Point Lookup (Unflushed)", |b| {
+        let query = r"[:find ?n ?a :where [500 :user/name ?n] [500 :user/age ?a]]";
         b.to_async(&rt).iter(|| async {
             let res = db.query(black_box(query)).await.unwrap();
             black_box(res);

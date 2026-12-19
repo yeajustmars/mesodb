@@ -1,29 +1,59 @@
 // mesodb-core/src/db.rs
 
-use arrow::{array::Array, record_batch::RecordBatch};
-use datafusion::prelude::*;
-use parking_lot::RwLock;
+//! Primary [`MesoDb`] database handle, lock-free [`WorldView`] snapshots, and zero-IO [`SpeculativeDb`] forks.
+
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::create_dir_all,
     path::{Path, PathBuf},
     sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+use ahash::{AHashMap, AHashSet};
+use arrow::{array::Array, record_batch::RecordBatch};
+use parking_lot::RwLock;
+use roaring::RoaringTreemap;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::{
-    bitmap::BitmapStore,
-    btree::NowIndex,
+    bitmap::{BitmapSnapshot, BitmapStore, hash_value},
+    btree::{
+        AevtIndex, AevtSnapshot, AvetIndex, AvetSnapshot, EavtIndex, EavtSnapshot, VaetIndex,
+        VaetSnapshot,
+    },
     config::Config,
+    edn::parse_transaction_ops,
     error::MesoError,
     formatter,
-    memtable::MemTable,
+    index::IndexManager,
+    lock::DirLock,
+    memtable::{
+        COL_A, COL_E, COL_OP, COL_TX_TIME, COL_V_BOOL, COL_V_BYTES, COL_V_DEC, COL_V_FLOAT,
+        COL_V_INT, COL_V_KW, COL_V_REF, COL_V_STR, COL_V_TIME, COL_V_UUID, COL_VALID_FROM,
+        MemTable,
+    },
+    overlay::{NowVtTracker, RamOverlay},
+    page::encode_value_sort_key,
     parser,
     planner::QueryPlanner,
-    schema::{Attribute, SchemaMap, SchemaTimeline, ValueType},
-    storage::BackgroundCompactor,
-    transactor::{Fact, Transactor, TxReport},
-    types::{Result, Value},
+    schema::{Attribute, Cardinality, SchemaMap, SchemaTimeline, UniqueMode, ValueType},
+    storage::{
+        BackgroundCompactor, ParquetEvictOutcome, evict_entity_from_parquet,
+        parse_parquet_stem_tx_and_gen,
+    },
+    temporal::CachedParquetFile,
+    transactor::{
+        Fact, ResolvedMany, ResolvedOne, Transactor, TxOp, TxPlanContext, TxReport, TxStateReader,
+        plan_ops,
+    },
+    types::{AttributeId, EntityId, Result, Value, decode_decimal_bytes},
+    wcoj::{CsrGraph, build_csr_from_view},
 };
+
+#[cfg(test)]
+#[path = "tests/db_tests.rs"]
+mod tests;
 
 struct PendingFlush {
     batches: Vec<(u64, RecordBatch)>,
@@ -45,33 +75,484 @@ enum WorkerCommand {
     Compact {
         ack: tokio::sync::oneshot::Sender<Result<()>>,
     },
+    Evict {
+        entity_id: EntityId,
+        ack: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     Shutdown {
         ack: tokio::sync::oneshot::Sender<()>,
     },
 }
 
+type RetiredManifestBatch = Vec<(Arc<Vec<PathBuf>>, Arc<Vec<CachedParquetFile>>, Vec<PathBuf>)>;
+
+fn current_unix_micros() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+}
+
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "intentional low-64-bit tie-breaker from 128-bit hash"
+)]
+fn hash_tie_u64(v: &Value) -> u64 {
+    hash_value(v) as u64
+}
+
+pub(crate) fn normalize_parsed_query(ast: &mut crate::ast::Query) {
+    for fs in &ast.find {
+        if let crate::ast::FindSpec::Pull(target, _) = fs
+            && let Some(id_str) = target.strip_prefix("__lit_e_")
+            && let Ok(id) = id_str.parse::<i64>()
+        {
+            ast.where_clauses.push(crate::ast::WhereClause::Function {
+                fn_name: "ground".to_string(),
+                args: vec![crate::ast::Term::Integer(id)],
+                binding: Some(crate::ast::Binding::Scalar(target.clone())),
+            });
+        }
+    }
+}
+
+async fn execute_query_on_view(
+    view: &WorldView,
+    query_str: &str,
+    options: QueryOptions,
+) -> Result<Vec<RecordBatch>> {
+    let mut ast = parser::parse_query(query_str)?;
+    normalize_parsed_query(&mut ast);
+
+    let ruleset = match &options.rules {
+        Some(r) => Some(parser::parse_ruleset(r)?),
+        None => None,
+    };
+
+    let planner = QueryPlanner::new(
+        view,
+        options.format,
+        options.as_of,
+        options.as_of_tx,
+        options.history,
+        ruleset,
+        &options.inputs,
+    )
+    .with_as_of_tx_time(options.as_of_tx_time);
+
+    planner.execute(&ast).await
+}
+
+fn explain_query_on_view(
+    view: &WorldView,
+    query_str: &str,
+    options: QueryOptions,
+) -> Result<String> {
+    let mut ast = parser::parse_query(query_str)?;
+    normalize_parsed_query(&mut ast);
+
+    let ruleset = match &options.rules {
+        Some(r) => Some(parser::parse_ruleset(r)?),
+        None => None,
+    };
+
+    let planner = QueryPlanner::new(
+        view,
+        options.format,
+        options.as_of,
+        options.as_of_tx,
+        options.history,
+        ruleset,
+        &options.inputs,
+    )
+    .with_as_of_tx_time(options.as_of_tx_time);
+
+    planner.explain(&ast)
+}
+
+/// Transient, `IndexManager`-backed read view hydrated from `WorldView.ram_batches`
+/// + persisted Tier-1 snapshots for exact `Transactor`-parity validation inside `db.with()`.
+struct WorldViewTxReader<'a> {
+    view: &'a WorldView,
+    indices: IndexManager,
+    touched_one: AHashMap<(EntityId, AttributeId), i64>,
+    touched_many: AHashMap<(EntityId, AttributeId, Value), i64>,
+    touched_unique: AHashMap<(AttributeId, Value), i64>,
+}
+
+impl<'a> WorldViewTxReader<'a> {
+    fn from_view(view: &'a WorldView) -> Result<Self> {
+        let mut indices = IndexManager::new();
+        let mut touched_one: AHashMap<(EntityId, AttributeId), i64> = AHashMap::new();
+        let mut touched_many: AHashMap<(EntityId, AttributeId, Value), i64> = AHashMap::new();
+        let mut touched_unique: AHashMap<(AttributeId, Value), i64> = AHashMap::new();
+
+        for (_, batch) in view.ram_batches.iter() {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            for row in crate::storage::decode_batch_rows(batch)? {
+                let Some(attr) = view.schema.get_by_id(row.a) else {
+                    continue;
+                };
+                let is_unique = attr.is_unique();
+                if attr.cardinality == Cardinality::Many {
+                    touched_many
+                        .entry((row.e, row.a, row.v.clone()))
+                        .and_modify(|min_vt| *min_vt = (*min_vt).min(row.valid_from))
+                        .or_insert(row.valid_from);
+                    if is_unique {
+                        touched_unique
+                            .entry((row.a, row.v.clone()))
+                            .and_modify(|min_vt| *min_vt = (*min_vt).min(row.valid_from))
+                            .or_insert(row.valid_from);
+                    }
+                    if row.op {
+                        indices.insert_many_with_unique(
+                            row.e,
+                            row.a,
+                            row.v,
+                            is_unique,
+                            row.valid_from,
+                        );
+                    } else {
+                        indices.remove_many_with_unique(
+                            row.e,
+                            row.a,
+                            row.v,
+                            is_unique,
+                            row.valid_from,
+                        );
+                    }
+                } else {
+                    touched_one
+                        .entry((row.e, row.a))
+                        .and_modify(|min_vt| *min_vt = (*min_vt).min(row.valid_from))
+                        .or_insert(row.valid_from);
+                    if is_unique {
+                        touched_unique
+                            .entry((row.a, row.v.clone()))
+                            .and_modify(|min_vt| *min_vt = (*min_vt).min(row.valid_from))
+                            .or_insert(row.valid_from);
+                    }
+                    if row.op {
+                        indices.insert(row.e, row.a, row.v, is_unique, row.valid_from);
+                    } else {
+                        indices.remove(row.e, row.a, &row.v, is_unique, row.valid_from);
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            view,
+            indices,
+            touched_one,
+            touched_many,
+            touched_unique,
+        })
+    }
+}
+
+impl TxStateReader for WorldViewTxReader<'_> {
+    fn resolve_current_value_with_vt(
+        &self,
+        e: EntityId,
+        a: AttributeId,
+        valid_time: i64,
+    ) -> Result<ResolvedOne> {
+        let disk_vt = self.view.persisted_now_vt.one.get(&(e, a)).copied();
+
+        if let Some(&min_vt) = self.touched_one.get(&(e, a))
+            && min_vt <= valid_time
+            && let Some((mem_vt, mem_opt_v)) = self
+                .indices
+                .eavt
+                .get(&(e, a))
+                .and_then(|tl| tl.iter().rev().find(|(t, _)| *t <= valid_time))
+        {
+            let disk_supersedes = disk_vt.is_some_and(|d_vt| d_vt > *mem_vt && d_vt <= valid_time);
+            if !disk_supersedes {
+                return Ok(ResolvedOne {
+                    value: mem_opt_v.clone(),
+                    valid_time: Some(*mem_vt),
+                });
+            }
+        }
+
+        if disk_vt.is_some_and(|d_vt| d_vt > valid_time) {
+            return Ok(ResolvedOne {
+                value: None,
+                valid_time: None,
+            });
+        }
+        Ok(ResolvedOne {
+            value: self.view.eavt_index.get_one(e, a)?,
+            valid_time: disk_vt,
+        })
+    }
+
+    fn resolve_has_many_with_vt(
+        &self,
+        e: EntityId,
+        a: AttributeId,
+        v: &Value,
+        valid_time: i64,
+    ) -> Result<ResolvedMany> {
+        let disk_vt = self
+            .view
+            .persisted_now_vt
+            .many
+            .get(&(e, a, hash_value(v)))
+            .copied();
+
+        if let Some(&min_vt) = self.touched_many.get(&(e, a, v.clone()))
+            && min_vt <= valid_time
+            && let Some((mem_vt, mem_opt_present)) = self
+                .indices
+                .eavt_many
+                .get(&(e, a, v.clone()))
+                .and_then(|tl| tl.iter().rev().find(|(t, _)| *t <= valid_time))
+        {
+            let disk_supersedes = disk_vt.is_some_and(|d_vt| d_vt > *mem_vt && d_vt <= valid_time);
+            if !disk_supersedes {
+                return Ok(ResolvedMany {
+                    present: mem_opt_present.is_some(),
+                    valid_time: Some(*mem_vt),
+                });
+            }
+        }
+
+        if disk_vt.is_some_and(|d_vt| d_vt > valid_time) {
+            return Ok(ResolvedMany {
+                present: false,
+                valid_time: None,
+            });
+        }
+        let disk_vals = self.view.eavt_index.get_many(e, a)?;
+        Ok(ResolvedMany {
+            present: disk_vals.iter().any(|dv| dv == v),
+            valid_time: disk_vt,
+        })
+    }
+
+    fn resolve_unique_owner(
+        &self,
+        a: AttributeId,
+        v: &Value,
+        valid_time: i64,
+    ) -> Result<Option<EntityId>> {
+        let is_many = self.view.is_card_many(a);
+
+        if let Some(&min_vt) = self.touched_unique.get(&(a, v.clone()))
+            && min_vt <= valid_time
+            && let Some(owner) = self.indices.get_owner_of_unique_at(a, v, valid_time)
+        {
+            let still_held = if is_many {
+                self.resolve_has_many_with_vt(owner, a, v, valid_time)?
+                    .present
+            } else {
+                self.resolve_current_value_with_vt(owner, a, valid_time)?
+                    .value
+                    .as_ref()
+                    == Some(v)
+            };
+            if still_held {
+                return Ok(Some(owner));
+            }
+        }
+
+        for owner in self.view.avet_index.get_exact(a, v)? {
+            let still_held = if is_many {
+                self.resolve_has_many_with_vt(owner, a, v, valid_time)?
+                    .present
+            } else {
+                self.resolve_current_value_with_vt(owner, a, valid_time)?
+                    .value
+                    .as_ref()
+                    == Some(v)
+            };
+            if still_held {
+                return Ok(Some(owner));
+            }
+        }
+        Ok(None)
+    }
+
+    fn get_future_unique_conflict(
+        &self,
+        a: AttributeId,
+        v: &Value,
+        requester: EntityId,
+        valid_time: i64,
+    ) -> Option<EntityId> {
+        self.indices
+            .get_future_unique_conflict(a, v, requester, valid_time)
+    }
+
+    fn current_forward_attrs(
+        &self,
+        e: EntityId,
+        valid_time: i64,
+        schema: &SchemaMap,
+    ) -> Result<Vec<(AttributeId, Value)>> {
+        let mut one_attrs: AHashSet<AttributeId> = AHashSet::new();
+        let mut many_candidates: AHashSet<(AttributeId, Value)> = AHashSet::new();
+
+        for (a, v) in self.view.eavt_index.scan_entity(e)? {
+            let is_many = schema
+                .get_by_id(a)
+                .is_some_and(|attr| attr.cardinality == Cardinality::Many);
+            if is_many {
+                many_candidates.insert((a, v));
+            } else {
+                one_attrs.insert(a);
+            }
+        }
+
+        for (a, opt_v) in self.indices.entity_attr_candidates(e) {
+            match opt_v {
+                None => {
+                    one_attrs.insert(a);
+                }
+                Some(v) => {
+                    many_candidates.insert((a, v));
+                }
+            }
+        }
+
+        let mut live = Vec::new();
+        for a in one_attrs {
+            if let Some(v) = self.resolve_current_value_with_vt(e, a, valid_time)?.value {
+                live.push((a, v));
+            }
+        }
+        for (a, v) in many_candidates {
+            if self.resolve_has_many_with_vt(e, a, &v, valid_time)?.present {
+                live.push((a, v));
+            }
+        }
+        Ok(live)
+    }
+
+    fn current_incoming_refs(
+        &self,
+        target_e: EntityId,
+        valid_time: i64,
+        schema: &SchemaMap,
+    ) -> Result<Vec<(EntityId, AttributeId)>> {
+        let mut candidates: AHashSet<(EntityId, AttributeId)> = AHashSet::new();
+
+        for (a, src_e) in self.view.vaet_index.get_all_reverse_refs(target_e)? {
+            candidates.insert((src_e, a));
+        }
+        for pair in self.indices.incoming_ref_candidates(target_e) {
+            candidates.insert(pair);
+        }
+
+        let target_val = Value::Ref(target_e);
+        let mut live = Vec::new();
+        for (src_e, a) in candidates {
+            let is_many = schema
+                .get_by_id(a)
+                .is_some_and(|attr| attr.cardinality == Cardinality::Many);
+            let is_live = if is_many {
+                self.resolve_has_many_with_vt(src_e, a, &target_val, valid_time)?
+                    .present
+            } else {
+                self.resolve_current_value_with_vt(src_e, a, valid_time)?
+                    .value
+                    .as_ref()
+                    == Some(&target_val)
+            };
+            if is_live {
+                live.push((src_e, a));
+            }
+        }
+        Ok(live)
+    }
+
+    fn assertions_in_open_range(
+        &self,
+        e: EntityId,
+        a: AttributeId,
+        start_vt: i64,
+        end_vt: i64,
+    ) -> Result<Vec<(i64, Value)>> {
+        let mut events = self
+            .indices
+            .assertions_in_open_range(e, a, start_vt, end_vt);
+
+        if !self.view.is_card_many(a)
+            && let Some(&disk_vt) = self.view.persisted_now_vt.one.get(&(e, a))
+            && disk_vt > start_vt
+            && disk_vt < end_vt
+            && let Some(v) = self.view.eavt_index.get_one(e, a)?
+        {
+            events.push((disk_vt, v));
+        }
+
+        events.sort_unstable_by(|lhs, rhs| (lhs.0, &lhs.1).cmp(&(rhs.0, &rhs.1)));
+        events.dedup();
+        Ok(events)
+    }
+}
+
+/// Embedded bitemporal Datalog database handle supporting concurrent lock-free reads and serialized ACID writes.
+///
+/// Writes are serialized through an internal [`Transactor`] and published via an atomic
+/// [`WorldView`] pointer swap. Background flushing and bitemporal Parquet compaction run on a
+/// dedicated Tokio worker task.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let rt = tokio::runtime::Runtime::new()?;
+/// # rt.block_on(async {
+/// use mesodb_core::{Config, MesoDb, SchemaMap};
+///
+/// let dir = tempfile::tempdir()?;
+/// let db = MesoDb::open(dir.path().join("demo.db"), SchemaMap::new(), Config::embedded())?;
+/// db.transact_edn(r#"[[:db/add 1 :user/name "Alice"]]"#).await?;
+///
+/// let edn = db.query_edn("[:find ?n :where [1 :user/name ?n]]").await?;
+/// assert!(edn.contains("Alice"));
+/// db.shutdown().await?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// # })
+/// # }
+/// ```
 pub struct MesoDb {
+    /// Exclusive advisory lock on the database directory; released on drop.
+    _dir_lock: DirLock,
     /// The transactor is the single writer, guarded by a Tokio Mutex.
     transactor: Arc<Mutex<Transactor>>,
-    /// The WorldView is an atomic pointer. Swapping it takes nanoseconds.
+    /// The `WorldView` is an atomic pointer. Swapping it takes nanoseconds.
     world_view: Arc<RwLock<Arc<WorldView>>>,
     /// Accumulates un-flushed batches until row or byte thresholds are reached.
-    pending_flush: parking_lot::Mutex<PendingFlush>,
-    /// The channel to send commands and sealed MemTable batches to the background worker.
+    pending_flush: Arc<parking_lot::Mutex<PendingFlush>>,
+    /// The channel to send commands and sealed `MemTable` batches to the background worker.
     flush_tx: mpsc::Sender<WorkerCommand>,
 }
 
 impl MesoDb {
     fn scan_parquet_manifest(pq_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, u64) {
-        let mut compacted = Vec::new();
-        let mut volatile = Vec::new();
+        let mut compacted_by_tx: BTreeMap<u64, (u64, PathBuf)> = BTreeMap::new();
+        let mut volatile_by_tx: BTreeMap<u64, (u64, PathBuf)> = BTreeMap::new();
+        let mut compacted_other = Vec::new();
+        let mut volatile_other = Vec::new();
         let mut max_tx_id = 0u64;
 
+        let mut orphan_retracts = Vec::new();
         if let Ok(entries) = std::fs::read_dir(pq_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.ends_with(".tmp") {
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+                {
                     let _ = std::fs::remove_file(&path);
                     continue;
                 }
@@ -79,89 +560,446 @@ impl MesoDb {
                     .strip_prefix("compacted-")
                     .and_then(|s| s.strip_suffix(".parquet"))
                 {
-                    if let Ok(tx_id) = stem.parse::<u64>() {
+                    if let Some((tx_id, generation)) = parse_parquet_stem_tx_and_gen(stem) {
                         max_tx_id = max_tx_id.max(tx_id);
+                        match compacted_by_tx.get(&tx_id) {
+                            Some((prev_gen, prev_path)) if generation > *prev_gen => {
+                                let old = prev_path.clone();
+                                let _ = std::fs::remove_file(&old);
+                                if let Some(sc) = crate::storage::retraction_sidecar_path(&old) {
+                                    let _ = std::fs::remove_file(sc);
+                                }
+                                compacted_by_tx.insert(tx_id, (generation, path));
+                            }
+                            Some(_) => {
+                                let _ = std::fs::remove_file(&path);
+                                if let Some(sc) = crate::storage::retraction_sidecar_path(&path) {
+                                    let _ = std::fs::remove_file(sc);
+                                }
+                            }
+                            None => {
+                                compacted_by_tx.insert(tx_id, (generation, path));
+                            }
+                        }
+                    } else {
+                        compacted_other.push(path);
                     }
-                    compacted.push(path);
                 } else if let Some(stem) = name
                     .strip_prefix("part-")
                     .and_then(|s| s.strip_suffix(".parquet"))
                 {
-                    if let Ok(tx_id) = stem.parse::<u64>() {
+                    if let Some((tx_id, generation)) = parse_parquet_stem_tx_and_gen(stem) {
                         max_tx_id = max_tx_id.max(tx_id);
+                        match volatile_by_tx.get(&tx_id) {
+                            Some((prev_gen, prev_path)) if generation > *prev_gen => {
+                                let _ = std::fs::remove_file(prev_path);
+                                volatile_by_tx.insert(tx_id, (generation, path));
+                            }
+                            Some(_) => {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                            None => {
+                                volatile_by_tx.insert(tx_id, (generation, path));
+                            }
+                        }
+                    } else {
+                        volatile_other.push(path);
                     }
-                    volatile.push(path);
+                } else if let Some(stem) = name
+                    .strip_prefix("retract-")
+                    .and_then(|s| s.strip_suffix(".parquet"))
+                {
+                    orphan_retracts.push((stem.to_string(), path));
                 }
             }
         }
 
+        for (stem, path) in orphan_retracts {
+            if !pq_dir.join(format!("compacted-{stem}.parquet")).exists() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+
+        let mut compacted: Vec<PathBuf> = compacted_by_tx
+            .into_values()
+            .map(|(_, p)| p)
+            .chain(compacted_other)
+            .collect();
+        let mut volatile: Vec<PathBuf> = volatile_by_tx
+            .into_values()
+            .map(|(_, p)| p)
+            .chain(volatile_other)
+            .collect();
         compacted.sort();
         volatile.sort();
         (compacted, volatile, max_tx_id)
     }
 
-    fn record_dirty_batch(
-        dirty_map: &mut ahash::AHashMap<
-            crate::types::AttributeId,
-            ahash::AHashSet<crate::types::EntityId>,
-        >,
-        batch: &RecordBatch,
-    ) {
-        if let (Some(e_col), Some(a_col)) = (
-            batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<arrow::array::UInt64Array>(),
-            batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<arrow::array::UInt32Array>(),
-        ) {
+    fn batch_tx_watermark(batch: &RecordBatch) -> i64 {
+        if batch.num_rows() == 0 {
+            return current_unix_micros();
+        }
+        if let Some(tx_time_col) = batch
+            .column(COL_TX_TIME)
+            .as_any()
+            .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
+        {
+            let mut max_ts = i64::MIN;
             for i in 0..batch.num_rows() {
-                dirty_map
-                    .entry(a_col.value(i))
-                    .or_default()
-                    .insert(e_col.value(i));
+                max_ts = max_ts.max(tx_time_col.value(i));
+            }
+            if max_ts != i64::MIN {
+                return max_ts;
             }
         }
+        current_unix_micros()
     }
 
+    fn persist_now_vt(data_dir: &Path, tracker: &NowVtTracker) -> Result<()> {
+        let final_path = data_dir.join("now_vt.idx");
+        let tmp_path = data_dir.join("now_vt.idx.tmp");
+
+        let cap = 24 + tracker.one.len() * 20 + tracker.many.len() * 36;
+        let mut buf = Vec::with_capacity(cap);
+        buf.extend_from_slice(b"MNVT0001");
+        buf.extend_from_slice(&(tracker.one.len() as u64).to_le_bytes());
+        for (&(e, a), &vt) in &tracker.one {
+            buf.extend_from_slice(&e.to_le_bytes());
+            buf.extend_from_slice(&a.to_le_bytes());
+            buf.extend_from_slice(&vt.to_le_bytes());
+        }
+        buf.extend_from_slice(&(tracker.many.len() as u64).to_le_bytes());
+        for (&(e, a, h), &vt) in &tracker.many {
+            buf.extend_from_slice(&e.to_le_bytes());
+            buf.extend_from_slice(&a.to_le_bytes());
+            buf.extend_from_slice(&h.to_le_bytes());
+            buf.extend_from_slice(&vt.to_le_bytes());
+        }
+
+        let mut file = std::fs::File::create(&tmp_path)?;
+        std::io::Write::write_all(&mut file, &buf)?;
+        file.sync_all()?;
+        std::fs::rename(tmp_path, final_path)?;
+        Ok(())
+    }
+
+    fn decode_now_vt_bytes(bytes: &[u8]) -> Option<NowVtTracker> {
+        if bytes.len() < 24 || &bytes[0..8] != b"MNVT0001" {
+            return None;
+        }
+        let one_len = usize::try_from(u64::from_le_bytes(bytes[8..16].try_into().ok()?)).ok()?;
+        let one_bytes = one_len.checked_mul(20)?;
+        let many_len_offset = 16usize.checked_add(one_bytes)?;
+        let many_start = many_len_offset.checked_add(8)?;
+        if bytes.len() < many_start {
+            return None;
+        }
+        let many_len = usize::try_from(u64::from_le_bytes(
+            bytes[many_len_offset..many_start].try_into().ok()?,
+        ))
+        .ok()?;
+        let many_bytes = many_len.checked_mul(36)?;
+        let total_expected = many_start.checked_add(many_bytes)?;
+        if bytes.len() != total_expected {
+            return None;
+        }
+
+        let mut one = AHashMap::new();
+        one.reserve(one_len);
+        let mut pos = 16;
+        for _ in 0..one_len {
+            let e = u64::from_le_bytes(bytes[pos..pos + 8].try_into().ok()?);
+            let a = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().ok()?);
+            let vt = i64::from_le_bytes(bytes[pos + 12..pos + 20].try_into().ok()?);
+            one.insert((e, a), vt);
+            pos += 20;
+        }
+
+        let mut many = AHashMap::new();
+        many.reserve(many_len);
+        pos = many_start;
+        for _ in 0..many_len {
+            let e = u64::from_le_bytes(bytes[pos..pos + 8].try_into().ok()?);
+            let a = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().ok()?);
+            let h = u128::from_le_bytes(bytes[pos + 12..pos + 28].try_into().ok()?);
+            let vt = i64::from_le_bytes(bytes[pos + 28..pos + 36].try_into().ok()?);
+            many.insert((e, a, h), vt);
+            pos += 36;
+        }
+
+        Some(NowVtTracker { one, many })
+    }
+
+    fn load_or_hydrate_now_vt(
+        data_dir: &Path,
+        compacted_files: &[PathBuf],
+        volatile_files: &[PathBuf],
+        schema: &SchemaMap,
+        eavt_snap: &EavtSnapshot,
+    ) -> Result<NowVtTracker> {
+        let _ = std::fs::remove_file(data_dir.join("now_vt.idx.tmp"));
+        if let Ok(bytes) = std::fs::read(data_dir.join("now_vt.idx"))
+            && let Some(tracker) = Self::decode_now_vt_bytes(&bytes)
+        {
+            return Ok(tracker);
+        }
+        Self::hydrate_now_vt_from_parquet(compacted_files, volatile_files, schema, eavt_snap)
+    }
+
+    fn hydrate_now_vt_from_parquet(
+        compacted_files: &[PathBuf],
+        volatile_files: &[PathBuf],
+        schema: &SchemaMap,
+        eavt_snap: &EavtSnapshot,
+    ) -> Result<NowVtTracker> {
+        let mut tracker = NowVtTracker::default();
+
+        let record_row_vt =
+            |tracker: &mut NowVtTracker, e: EntityId, a: AttributeId, v: &Value, vt: i64| {
+                let is_many = schema
+                    .get_by_id(a)
+                    .is_some_and(|attr| attr.cardinality == Cardinality::Many);
+                if is_many {
+                    let key = (e, a, hash_value(v));
+                    tracker
+                        .many
+                        .entry(key)
+                        .and_modify(|cur| *cur = (*cur).max(vt))
+                        .or_insert(vt);
+                } else {
+                    let key = (e, a);
+                    tracker
+                        .one
+                        .entry(key)
+                        .and_modify(|cur| *cur = (*cur).max(vt))
+                        .or_insert(vt);
+                }
+            };
+
+        for path in compacted_files {
+            let file = std::fs::File::open(path)?;
+            let reader =
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?
+                    .build()?;
+            for batch_res in reader {
+                let batch = batch_res?;
+                for row in crate::storage::decode_batch_rows(&batch)? {
+                    let is_many = schema
+                        .get_by_id(row.a)
+                        .is_some_and(|attr| attr.cardinality == Cardinality::Many);
+                    if row.valid_from <= row.tx_time {
+                        record_row_vt(&mut tracker, row.e, row.a, &row.v, row.valid_from);
+                    }
+                    if row.valid_to < i64::MAX {
+                        if is_many {
+                            let still_live = eavt_snap
+                                .get_many(row.e, row.a)?
+                                .iter()
+                                .any(|dv| dv == &row.v);
+                            if !still_live {
+                                record_row_vt(&mut tracker, row.e, row.a, &row.v, row.valid_to);
+                            }
+                        } else if eavt_snap.get_one(row.e, row.a)?.as_ref() != Some(&row.v) {
+                            record_row_vt(&mut tracker, row.e, row.a, &row.v, row.valid_to);
+                        }
+                    }
+                }
+            }
+
+            if let Some(sidecar) = crate::storage::retraction_sidecar_path(path)
+                && sidecar.exists()
+            {
+                let sc_file = std::fs::File::open(sidecar)?;
+                let sc_reader =
+                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                        sc_file,
+                    )?
+                    .build()?;
+                for batch_res in sc_reader {
+                    let batch = batch_res?;
+                    for row in crate::storage::decode_batch_rows(&batch)? {
+                        if row.valid_from <= row.tx_time {
+                            record_row_vt(&mut tracker, row.e, row.a, &row.v, row.valid_from);
+                        }
+                    }
+                }
+            }
+        }
+
+        for path in volatile_files {
+            let file = std::fs::File::open(path)?;
+            let reader =
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?
+                    .build()?;
+            for batch_res in reader {
+                let batch = batch_res?;
+                for row in crate::storage::decode_batch_rows(&batch)? {
+                    if row.valid_from <= row.tx_time {
+                        record_row_vt(&mut tracker, row.e, row.a, &row.v, row.valid_from);
+                    }
+                }
+            }
+        }
+
+        Ok(tracker)
+    }
+
+    fn rebuild_ram_overlay(
+        ram_batches: &[(u64, RecordBatch)],
+        schema: &SchemaMap,
+        base_vt: &NowVtTracker,
+    ) -> Result<RamOverlay> {
+        let mut overlay = RamOverlay::with_base_vt(base_vt);
+        for (_, batch) in ram_batches {
+            if batch.num_rows() > 0 {
+                let watermark = Self::batch_tx_watermark(batch);
+                overlay.apply_batch(batch, schema, watermark)?;
+            }
+        }
+        Ok(overlay)
+    }
+
+    fn rebuild_dirty_entities(
+        ram_batches: &[(u64, RecordBatch)],
+    ) -> AHashMap<AttributeId, AHashSet<EntityId>> {
+        let mut dirty_map: AHashMap<AttributeId, AHashSet<EntityId>> = AHashMap::new();
+        for (_, batch) in ram_batches {
+            if let (Some(e_col), Some(a_col)) = (
+                batch
+                    .column(COL_E)
+                    .as_any()
+                    .downcast_ref::<arrow::array::UInt64Array>(),
+                batch
+                    .column(COL_A)
+                    .as_any()
+                    .downcast_ref::<arrow::array::UInt32Array>(),
+            ) {
+                for i in 0..batch.num_rows() {
+                    dirty_map
+                        .entry(a_col.value(i))
+                        .or_default()
+                        .insert(e_col.value(i));
+                }
+            }
+        }
+        dirty_map
+    }
+
+    /// Opens or creates a [`MesoDb`] instance at `path`, acquiring an exclusive directory lock and spawning the background worker.
+    ///
+    /// Must be called from within an active Tokio runtime context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::DatabaseLocked`] if another process holds the directory lock,
+    /// [`MesoError::Serialization`] if `path` has no parent directory, or [`MesoError::Io`] /
+    /// [`MesoError::Parquet`] / [`MesoError::CorruptedData`] if index or WAL recovery fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let rt = tokio::runtime::Runtime::new()?;
+    /// # rt.block_on(async {
+    /// use mesodb_core::{Config, MesoDb, SchemaMap};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let db = MesoDb::open(dir.path().join("open.db"), SchemaMap::new(), Config::embedded())?;
+    /// db.shutdown().await?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # })
+    /// # }
+    /// ```
     pub fn open<P: AsRef<Path>>(path: P, schema: SchemaMap, config: Config) -> Result<Self> {
-        let data_dir = path.as_ref().parent().unwrap().to_path_buf();
+        let data_dir = path
+            .as_ref()
+            .parent()
+            .ok_or_else(|| {
+                MesoError::Serialization("Database path has no parent directory".into())
+            })?
+            .to_path_buf();
         let pq_dir = data_dir.join("parquet");
         create_dir_all(&data_dir)?;
+        let dir_lock = DirLock::acquire(&data_dir)?;
         create_dir_all(&pq_dir)?;
+
+        // Remove stale .tmp files left behind by any interrupted compaction or eviction.
+        for stale in [
+            data_dir.join("eavt.idx.tmp"),
+            data_dir.join("aevt.idx.tmp"),
+            data_dir.join("avet.idx.tmp"),
+            data_dir.join("vaet.idx.tmp"),
+            data_dir.join("bitmaps.idx.tmp"),
+            data_dir.join("now_vt.idx.tmp"),
+            path.as_ref().with_extension("tmp"),
+        ] {
+            let _ = std::fs::remove_file(stale);
+        }
 
         let (initial_compacted, initial_volatile, max_persisted_tx_id) =
             Self::scan_parquet_manifest(&pq_dir);
 
-        // Initialize Tier 1 B+Trees (Owned by the background worker)
-        let now_index = NowIndex::open(data_dir.join("now.idx"))?;
+        // Initialize Tier 1 Covering Quartet B+Trees + BitmapStore (Owned by background worker)
+        let eavt_index = EavtIndex::open(data_dir.join("eavt.idx"))?;
+        let aevt_index = AevtIndex::open(data_dir.join("aevt.idx"))?;
+        let avet_index = AvetIndex::open(data_dir.join("avet.idx"))?;
+        let vaet_index = VaetIndex::open(data_dir.join("vaet.idx"))?;
         let bitmap_store = BitmapStore::open(data_dir.join("bitmaps.idx"))?;
-        let avt_index = crate::btree::AvtIndex::open(data_dir.join("avt.idx"))?;
 
-        // Take initial snapshots for WorldView
-        let now_snap = Arc::new(now_index.snapshot());
+        // Take initial immutable snapshots for WorldView & Transactor startup hydration
+        let eavt_snap = Arc::new(eavt_index.snapshot());
+        let aevt_snap = Arc::new(aevt_index.snapshot());
+        let avet_snap = Arc::new(avet_index.snapshot());
+        let vaet_snap = Arc::new(vaet_index.snapshot());
         let bitmap_snap = Arc::new(bitmap_store.snapshot());
-        let avt_snap = Arc::new(avt_index.snapshot());
 
-        let (transactor, recovered_batch) = Transactor::new_with_persisted_tx(
+        let allow_jit_schema = config.storage.allow_jit_schema;
+        let backpressure_threshold = config.compactor.backpressure_threshold;
+
+        let (mut transactor, recovered_batch) = Transactor::new_with_persisted_parquet(
             path,
-            schema.clone(),
-            config.clone(),
+            schema,
+            config,
             max_persisted_tx_id,
+            Some(Arc::clone(&eavt_snap)),
+            Some(Arc::clone(&avet_snap)),
+            &initial_compacted,
+            &initial_volatile,
         )?;
+        transactor.persisted_vaet = Some(Arc::clone(&vaet_snap));
+
+        let recovered_schema = transactor.schema.clone();
+        let recovered_timeline = transactor.timeline.clone();
+        let initial_next_tx_id = transactor.current_tx_id;
+        let initial_next_entity_id = transactor.next_entity_id;
+
+        let initial_now_vt = Arc::new(Self::load_or_hydrate_now_vt(
+            &data_dir,
+            &initial_compacted,
+            &initial_volatile,
+            &recovered_schema,
+            &eavt_snap,
+        )?);
+        transactor.persisted_now_vt = Some(Arc::clone(&initial_now_vt));
+
+        let mut initial_last_tx_time = initial_now_vt
+            .one
+            .values()
+            .chain(initial_now_vt.many.values())
+            .copied()
+            .max()
+            .unwrap_or(0);
 
         let mut initial_ram = Vec::new();
-        let mut initial_dirty = ahash::AHashMap::new();
         let empty_batch = MemTable::new(0).finish()?;
         initial_ram.push((0, empty_batch));
 
         let mut initial_flush_payload = None;
         if recovered_batch.num_rows() > 0 {
+            initial_last_tx_time =
+                initial_last_tx_time.max(Self::batch_tx_watermark(&recovered_batch));
             let recovery_tx_id = transactor.current_tx_id.saturating_sub(1);
             initial_ram.push((recovery_tx_id, recovered_batch.clone()));
-            Self::record_dirty_batch(&mut initial_dirty, &recovered_batch);
 
             initial_flush_payload = Some(FlushPayload {
                 max_tx_id: recovery_tx_id,
@@ -170,27 +1008,45 @@ impl MesoDb {
             });
         }
 
+        let initial_overlay =
+            Self::rebuild_ram_overlay(&initial_ram, &recovered_schema, &initial_now_vt)?;
+        let initial_dirty = Self::rebuild_dirty_entities(&initial_ram);
         let transactor = Arc::new(Mutex::new(transactor));
+
+        let initial_compacted_meta = initial_compacted
+            .iter()
+            .map(|p| CachedParquetFile::open(p.clone()))
+            .collect::<Result<Vec<_>>>()?;
+        let initial_volatile_meta = initial_volatile
+            .iter()
+            .map(|p| CachedParquetFile::open(p.clone()))
+            .collect::<Result<Vec<_>>>()?;
 
         let world_view = Arc::new(RwLock::new(Arc::new(WorldView {
             ram_batches: Arc::new(initial_ram),
             compacted_files: Arc::new(initial_compacted),
             volatile_files: Arc::new(initial_volatile),
+            compacted_meta: Arc::new(initial_compacted_meta),
+            volatile_meta: Arc::new(initial_volatile_meta),
             data_dir: data_dir.clone(),
-            schema: Arc::new(schema),
-            timeline: Arc::new(
-                transactor
-                    .try_lock()
-                    .map(|t| t.timeline.clone())
-                    .unwrap_or_default(),
-            ),
-            now_index: now_snap,
+            schema: Arc::new(recovered_schema),
+            timeline: Arc::new(recovered_timeline),
+            eavt_index: eavt_snap,
+            aevt_index: aevt_snap,
+            avet_index: avet_snap,
+            vaet_index: vaet_snap,
             bitmap_index: bitmap_snap,
-            avt_index: avt_snap,
+            ram_overlay: Arc::new(initial_overlay),
             dirty_entities: Arc::new(initial_dirty),
+            persisted_now_vt: Arc::clone(&initial_now_vt),
+            next_tx_id: initial_next_tx_id,
+            next_entity_id: initial_next_entity_id,
+            last_tx_time: initial_last_tx_time,
+            allow_jit_schema,
+            csr_cache: RwLock::new(AHashMap::new()),
         })));
 
-        let channel_cap = config.compactor.backpressure_threshold.max(1);
+        let channel_cap = backpressure_threshold.max(1);
         let (flush_tx, flush_rx) = mpsc::channel(channel_cap);
 
         if let Some(payload) = initial_flush_payload {
@@ -200,50 +1056,76 @@ impl MesoDb {
             });
         }
 
+        let pending_flush = Arc::new(parking_lot::Mutex::new(PendingFlush {
+            batches: Vec::new(),
+            rows: 0,
+            bytes: 0,
+        }));
+
         Self::spawn_background_worker(
             data_dir,
+            max_persisted_tx_id,
+            initial_now_vt,
             flush_rx,
-            transactor.clone(),
-            world_view.clone(),
-            config,
-            now_index,
+            Arc::clone(&transactor),
+            Arc::clone(&world_view),
+            Arc::clone(&pending_flush),
+            backpressure_threshold,
+            eavt_index,
+            aevt_index,
+            avet_index,
+            vaet_index,
             bitmap_store,
-            avt_index,
         );
 
         Ok(Self {
+            _dir_lock: dir_lock,
             transactor,
             world_view,
-            pending_flush: parking_lot::Mutex::new(PendingFlush {
-                batches: Vec::new(),
-                rows: 0,
-                bytes: 0,
-            }),
+            pending_flush,
             flush_tx,
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Returns a lock-free immutable snapshot of the current [`WorldView`].
+    pub fn world_view(&self) -> Arc<WorldView> {
+        Arc::clone(&self.world_view.read())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "background worker owns all storage handles and index instances"
+    )]
     fn spawn_background_worker(
         data_dir: PathBuf,
+        initial_flushed_tx_id: u64,
+        initial_now_vt: Arc<NowVtTracker>,
         mut flush_rx: mpsc::Receiver<WorkerCommand>,
         transactor: Arc<Mutex<Transactor>>,
         world_view: Arc<RwLock<Arc<WorldView>>>,
-        config: Config,
-        mut now_index: crate::btree::NowIndex,
-        mut bitmap_store: crate::bitmap::BitmapStore,
-        mut avt_index: crate::btree::AvtIndex,
+        pending_flush: Arc<parking_lot::Mutex<PendingFlush>>,
+        backpressure_threshold: usize,
+        mut eavt_index: EavtIndex,
+        mut aevt_index: AevtIndex,
+        mut avet_index: AvetIndex,
+        mut vaet_index: VaetIndex,
+        mut bitmap_store: BitmapStore,
     ) {
         tokio::spawn(async move {
-            let compactor = BackgroundCompactor::new(data_dir);
-            let mut last_flushed_tx_id = 0u64;
-            let mut retired_files: Vec<(Arc<Vec<PathBuf>>, Vec<PathBuf>)> = Vec::new();
+            let compactor = BackgroundCompactor::new(data_dir.clone());
+            let mut last_flushed_tx_id = initial_flushed_tx_id;
+            let mut retired_files: RetiredManifestBatch = Vec::new();
+            let mut evicted_cutoffs: AHashMap<EntityId, u64> = AHashMap::new();
+            let mut persisted_now_vt = initial_now_vt;
 
-            let reap_retired = |retired: &mut Vec<(Arc<Vec<PathBuf>>, Vec<PathBuf>)>| {
-                retired.retain(|(old_manifest, files)| {
-                    if Arc::strong_count(old_manifest) == 1 {
+            let reap_retired = |retired: &mut RetiredManifestBatch| {
+                retired.retain(|(old_manifest, old_meta, files)| {
+                    if Arc::strong_count(old_manifest) == 1 && Arc::strong_count(old_meta) == 1 {
                         for path in files {
                             let _ = std::fs::remove_file(path);
+                            if let Some(sidecar) = crate::storage::retraction_sidecar_path(path) {
+                                let _ = std::fs::remove_file(sidecar);
+                            }
                         }
                         false
                     } else {
@@ -254,39 +1136,94 @@ impl MesoDb {
 
             let run_compaction = |compactor: BackgroundCompactor,
                                   world_view: Arc<RwLock<Arc<WorldView>>>,
-                                  output_id: u64| async move {
-                let (files_to_compact, many_attr_ids) = {
+                                  output_id: u64,
+                                  force: bool| async move {
+                let (prev_compacted, prev_volatile, many_attr_ids) = {
                     let view = world_view.read();
                     (
+                        view.compacted_files.as_ref().clone(),
                         view.volatile_files.as_ref().clone(),
                         view.schema.many_attribute_ids(),
                     )
                 };
 
-                if files_to_compact.len() < 2 {
-                    return Ok::<Option<(Arc<Vec<PathBuf>>, Vec<PathBuf>)>, MesoError>(None);
-                }
-
-                let compacted_path = compactor
-                    .compact_retaining_sources(&files_to_compact, output_id, &many_attr_ids)
-                    .await?;
-
-                let old_manifest = {
-                    let mut writer = world_view.write();
-                    let world_view_mut = Arc::make_mut(&mut *writer);
-                    let prev_volatile = world_view_mut.volatile_files.clone();
-
-                    let mut next_volatile = prev_volatile.as_ref().clone();
-                    next_volatile.retain(|p| !files_to_compact.contains(p));
-                    world_view_mut.volatile_files = Arc::new(next_volatile);
-
-                    let compacted_mut = Arc::make_mut(&mut world_view_mut.compacted_files);
-                    compacted_mut.push(compacted_path);
-
-                    prev_volatile
+                let should_compact = if force {
+                    prev_volatile.len() >= 2
+                        || (!prev_volatile.is_empty() && !prev_compacted.is_empty())
+                } else {
+                    prev_volatile.len() >= 2
                 };
 
-                Ok(Some((old_manifest, files_to_compact)))
+                if !should_compact {
+                    return Ok::<Option<RetiredManifestBatch>, MesoError>(None);
+                }
+
+                let mut all_inputs = Vec::with_capacity(prev_compacted.len() + prev_volatile.len());
+                all_inputs.extend(prev_compacted.iter().cloned());
+                all_inputs.extend(prev_volatile.iter().cloned());
+
+                let compacted_path = compactor
+                    .compact_retaining_sources(&all_inputs, output_id, &many_attr_ids)
+                    .await?;
+                let compacted_cached = CachedParquetFile::open(compacted_path.clone())?;
+
+                let (
+                    old_compacted_arc,
+                    old_compacted_meta_arc,
+                    old_volatile_arc,
+                    old_volatile_meta_arc,
+                ) = {
+                    let mut writer = world_view.write();
+                    let world_view_mut = Arc::make_mut(&mut *writer);
+
+                    let old_compacted = Arc::clone(&world_view_mut.compacted_files);
+                    let old_compacted_meta = Arc::clone(&world_view_mut.compacted_meta);
+                    let old_volatile = Arc::clone(&world_view_mut.volatile_files);
+                    let old_volatile_meta = Arc::clone(&world_view_mut.volatile_meta);
+
+                    let mut next_volatile = old_volatile.as_ref().clone();
+                    next_volatile.retain(|p| !prev_volatile.contains(p));
+                    world_view_mut.volatile_files = Arc::new(next_volatile);
+
+                    let mut next_volatile_meta = old_volatile_meta.as_ref().clone();
+                    next_volatile_meta.retain(|c| !prev_volatile.contains(&c.path));
+                    world_view_mut.volatile_meta = Arc::new(next_volatile_meta);
+
+                    let mut next_compacted = old_compacted.as_ref().clone();
+                    next_compacted.retain(|p| !prev_compacted.contains(p));
+                    next_compacted.push(compacted_path.clone());
+                    world_view_mut.compacted_files = Arc::new(next_compacted);
+
+                    let mut next_compacted_meta = old_compacted_meta.as_ref().clone();
+                    next_compacted_meta.retain(|c| !prev_compacted.contains(&c.path));
+                    next_compacted_meta.push(compacted_cached);
+                    world_view_mut.compacted_meta = Arc::new(next_compacted_meta);
+
+                    (
+                        old_compacted,
+                        old_compacted_meta,
+                        old_volatile,
+                        old_volatile_meta,
+                    )
+                };
+
+                let mut retired_batch = Vec::with_capacity(2);
+                let retire_compacted: Vec<PathBuf> = prev_compacted
+                    .into_iter()
+                    .filter(|p| p != &compacted_path)
+                    .collect();
+                if !retire_compacted.is_empty() {
+                    retired_batch.push((
+                        old_compacted_arc,
+                        old_compacted_meta_arc,
+                        retire_compacted,
+                    ));
+                }
+                if !prev_volatile.is_empty() {
+                    retired_batch.push((old_volatile_arc, old_volatile_meta_arc, prev_volatile));
+                }
+
+                Ok(Some(retired_batch))
             };
 
             while let Some(cmd) = flush_rx.recv().await {
@@ -306,29 +1243,65 @@ impl MesoDb {
                             continue;
                         };
 
-                        let schema_snap = world_view.read().schema.clone();
+                        let schema_snap = Arc::clone(&world_view.read().schema);
+                        let mut next_now_vt = (*persisted_now_vt).clone();
+                        let mut flushed_snaps = None;
                         let step_res: Result<()> = (|| {
+                            let filtered_batch =
+                                Self::filter_batch_by_evictions(&batch, &evicted_cutoffs)?;
+
+                            if filtered_batch.num_rows() == 0 {
+                                let mut writer = world_view.write();
+                                let world_view_mut = Arc::make_mut(&mut *writer);
+                                let ram_vec_mut = Arc::make_mut(&mut world_view_mut.ram_batches);
+                                ram_vec_mut.retain(|(id, _)| !evict_tx_ids.contains(id));
+
+                                let next_overlay = Self::rebuild_ram_overlay(
+                                    ram_vec_mut,
+                                    &world_view_mut.schema,
+                                    &world_view_mut.persisted_now_vt,
+                                )?;
+                                let remaining_dirty = Self::rebuild_dirty_entities(ram_vec_mut);
+                                world_view_mut.ram_overlay = Arc::new(next_overlay);
+                                world_view_mut.dirty_entities = Arc::new(remaining_dirty);
+                                world_view_mut.csr_cache = RwLock::new(AHashMap::new());
+
+                                return Ok(());
+                            }
+
                             Self::update_indexes_from_batch(
-                                &mut now_index,
+                                &mut eavt_index,
+                                &mut aevt_index,
+                                &mut avet_index,
+                                &mut vaet_index,
                                 &mut bitmap_store,
-                                &mut avt_index,
+                                &mut next_now_vt.one,
+                                &mut next_now_vt.many,
                                 &schema_snap,
-                                &batch,
+                                &filtered_batch,
                             )?;
 
-                            // 1. Persist Tier-1/2/3 indexes first so Parquet presence guarantees index durability
-                            now_index.flush()?;
+                            // 1. Persist all Tier-1 quartet indexes + BitmapStore + NowVtTracker before Parquet
+                            eavt_index.flush()?;
+                            aevt_index.flush()?;
+                            avet_index.flush()?;
+                            vaet_index.flush()?;
                             bitmap_store.flush()?;
-                            avt_index.flush()?;
+                            Self::persist_now_vt(&data_dir, &next_now_vt)?;
 
-                            // 2. Atomically write Parquet part file
-                            let file_path = compactor.flush_to_parquet(batch, max_tx_id)?;
+                            // 2. Atomically write Parquet part file & load cached metadata once
+                            let file_path =
+                                compactor.flush_to_parquet(filtered_batch, max_tx_id)?;
+                            let volatile_cached = CachedParquetFile::open(file_path.clone())?;
 
-                            let new_now_snap = Arc::new(now_index.snapshot());
+                            let new_eavt_snap = Arc::new(eavt_index.snapshot());
+                            let new_aevt_snap = Arc::new(aevt_index.snapshot());
+                            let new_avet_snap = Arc::new(avet_index.snapshot());
+                            let new_vaet_snap = Arc::new(vaet_index.snapshot());
                             let new_bitmap_snap = Arc::new(bitmap_store.snapshot());
-                            let new_avt_snap = Arc::new(avt_index.snapshot());
+                            let new_now_vt = Arc::new(next_now_vt);
 
-                            // 3. Atomically swap RAM batches, Parquet manifest, and index snapshots
+                            // 3. Atomically swap RAM batches, RamOverlay, Parquet manifest, and snapshots
                             {
                                 let mut writer = world_view.write();
                                 let world_view_mut = Arc::make_mut(&mut *writer);
@@ -336,38 +1309,56 @@ impl MesoDb {
 
                                 ram_vec_mut.retain(|(id, _)| !evict_tx_ids.contains(id));
 
-                                let mut remaining_dirty = ahash::AHashMap::new();
-                                for (_, b) in ram_vec_mut.iter() {
-                                    Self::record_dirty_batch(&mut remaining_dirty, b);
-                                }
+                                let next_overlay = Self::rebuild_ram_overlay(
+                                    ram_vec_mut,
+                                    &world_view_mut.schema,
+                                    &new_now_vt,
+                                )?;
+                                let remaining_dirty = Self::rebuild_dirty_entities(ram_vec_mut);
 
                                 let vol_mut = Arc::make_mut(&mut world_view_mut.volatile_files);
                                 vol_mut.push(file_path);
 
+                                let vol_meta_mut = Arc::make_mut(&mut world_view_mut.volatile_meta);
+                                vol_meta_mut.push(volatile_cached);
+
+                                world_view_mut.ram_overlay = Arc::new(next_overlay);
                                 world_view_mut.dirty_entities = Arc::new(remaining_dirty);
-                                world_view_mut.now_index = new_now_snap;
+                                world_view_mut.persisted_now_vt = Arc::clone(&new_now_vt);
+
+                                world_view_mut.eavt_index = Arc::clone(&new_eavt_snap);
+                                world_view_mut.aevt_index = new_aevt_snap;
+                                world_view_mut.avet_index = Arc::clone(&new_avet_snap);
+                                world_view_mut.vaet_index = Arc::clone(&new_vaet_snap);
                                 world_view_mut.bitmap_index = new_bitmap_snap;
-                                world_view_mut.avt_index = new_avt_snap;
+                                world_view_mut.csr_cache = RwLock::new(AHashMap::new());
                             }
 
+                            flushed_snaps =
+                                Some((new_eavt_snap, new_avet_snap, new_vaet_snap, new_now_vt));
                             Ok(())
                         })();
 
                         if step_res.is_ok() {
                             last_flushed_tx_id = last_flushed_tx_id.max(max_tx_id);
 
-                            // 4. Prune WAL entries already persisted to Parquet + indexes
+                            // 4. Refresh Transactor persisted snapshots/watermarks & checkpoint WAL
                             let mut tx_guard = transactor.lock().await;
+                            if let Some((eavt_s, avet_s, vaet_s, now_vt_s)) = flushed_snaps {
+                                persisted_now_vt = Arc::clone(&now_vt_s);
+                                tx_guard.persisted_eavt = Some(eavt_s);
+                                tx_guard.persisted_avet = Some(avet_s);
+                                tx_guard.persisted_vaet = Some(vaet_s);
+                                tx_guard.persisted_now_vt = Some(now_vt_s);
+                            }
                             if let Err(e) = tx_guard.wal.checkpoint(max_tx_id) {
                                 eprintln!(
-                                    "Warning: WAL checkpoint failed at Tx {}: {:?}",
-                                    max_tx_id, e
+                                    "Warning: WAL checkpoint failed at Tx {max_tx_id}: {e:?}"
                                 );
                             }
                         } else if let Err(ref e) = step_res {
                             eprintln!(
-                                "Error flushing Tx {}; retaining RAM batches: {:?}",
-                                max_tx_id, e
+                                "Error flushing Tx {max_tx_id}; retaining RAM batches: {e:?}"
                             );
                         }
 
@@ -376,23 +1367,23 @@ impl MesoDb {
                         }
 
                         let volatile_count = world_view.read().volatile_files.len();
-                        if volatile_count >= config.compactor.backpressure_threshold {
+                        if volatile_count >= backpressure_threshold {
                             match run_compaction(
                                 compactor.clone(),
-                                world_view.clone(),
+                                Arc::clone(&world_view),
                                 last_flushed_tx_id,
+                                false,
                             )
                             .await
                             {
-                                Ok(Some(retired)) => {
-                                    retired_files.push(retired);
+                                Ok(Some(retired_batch)) => {
+                                    retired_files.extend(retired_batch);
                                     reap_retired(&mut retired_files);
                                 }
                                 Ok(None) => {}
                                 Err(e) => {
                                     eprintln!(
-                                        "Background compaction failed for Tx {}: {:?}",
-                                        last_flushed_tx_id, e
+                                        "Background compaction failed for Tx {last_flushed_tx_id}: {e:?}"
                                     );
                                 }
                             }
@@ -401,13 +1392,14 @@ impl MesoDb {
                     WorkerCommand::Compact { ack } => {
                         let res = match run_compaction(
                             compactor.clone(),
-                            world_view.clone(),
+                            Arc::clone(&world_view),
                             last_flushed_tx_id,
+                            true,
                         )
                         .await
                         {
-                            Ok(Some(retired)) => {
-                                retired_files.push(retired);
+                            Ok(Some(retired_batch)) => {
+                                retired_files.extend(retired_batch);
                                 reap_retired(&mut retired_files);
                                 Ok(())
                             }
@@ -415,6 +1407,361 @@ impl MesoDb {
                             Err(e) => Err(e),
                         };
                         let _ = ack.send(res);
+                    }
+                    WorkerCommand::Evict { entity_id, ack } => {
+                        let evict_res: Result<()> = async {
+                            // Acquire Transactor lock first to serialize against all writers.
+                            let mut tx_guard = transactor.lock().await;
+                            if let Some(rx) = tx_guard.take_sync_rx() {
+                                let _ = rx.await;
+                            }
+
+                            // Record eviction cutoff so any late in-flight FlushPayload from a
+                            // pre-eviction transaction cannot resurrect `entity_id`.
+                            let cutoff_tx_id = tx_guard.current_tx_id;
+                            evicted_cutoffs
+                                .entry(entity_id)
+                                .and_modify(|c| *c = (*c).max(cutoff_tx_id))
+                                .or_insert(cutoff_tx_id);
+
+                            // 0. Flush any pending RAM batches that landed right before the lock,
+                            //    filtering out evicted entities before touching disk.
+                            if let Some(FlushPayload {
+                                max_tx_id,
+                                evict_tx_ids,
+                                batch,
+                            }) = Self::seal_pending_flush_from(&pending_flush)?
+                            {
+                                let filtered_batch =
+                                    Self::filter_batch_by_evictions(&batch, &evicted_cutoffs)?;
+                                let mut flushed_path = None;
+                                let mut flushed_meta = None;
+                                let mut next_now_vt_opt = None;
+
+                                if filtered_batch.num_rows() > 0 {
+                                    let schema_snap = tx_guard.schema.clone();
+                                    let mut next_now_vt = (*persisted_now_vt).clone();
+                                    Self::update_indexes_from_batch(
+                                        &mut eavt_index,
+                                        &mut aevt_index,
+                                        &mut avet_index,
+                                        &mut vaet_index,
+                                        &mut bitmap_store,
+                                        &mut next_now_vt.one,
+                                        &mut next_now_vt.many,
+                                        &schema_snap,
+                                        &filtered_batch,
+                                    )?;
+                                    eavt_index.flush()?;
+                                    aevt_index.flush()?;
+                                    avet_index.flush()?;
+                                    vaet_index.flush()?;
+                                    bitmap_store.flush()?;
+                                    Self::persist_now_vt(&data_dir, &next_now_vt)?;
+
+                                    let fp =
+                                        compactor.flush_to_parquet(filtered_batch, max_tx_id)?;
+                                    flushed_meta = Some(CachedParquetFile::open(fp.clone())?);
+                                    flushed_path = Some(fp);
+                                    next_now_vt_opt = Some(Arc::new(next_now_vt));
+                                }
+
+                                {
+                                    let mut writer = world_view.write();
+                                    let world_view_mut = Arc::make_mut(&mut *writer);
+                                    let ram_vec_mut =
+                                        Arc::make_mut(&mut world_view_mut.ram_batches);
+                                    ram_vec_mut.retain(|(id, _)| !evict_tx_ids.contains(id));
+                                    if let Some(fp) = flushed_path {
+                                        let vol_mut =
+                                            Arc::make_mut(&mut world_view_mut.volatile_files);
+                                        vol_mut.push(fp);
+                                    }
+                                    if let Some(fm) = flushed_meta {
+                                        let vol_meta_mut =
+                                            Arc::make_mut(&mut world_view_mut.volatile_meta);
+                                        vol_meta_mut.push(fm);
+                                    }
+                                    if let Some(ref new_vt) = next_now_vt_opt {
+                                        world_view_mut.persisted_now_vt = Arc::clone(new_vt);
+                                    }
+                                    world_view_mut.csr_cache = RwLock::new(AHashMap::new());
+                                }
+                                if let Some(new_vt) = next_now_vt_opt {
+                                    persisted_now_vt = new_vt;
+                                }
+                                last_flushed_tx_id = last_flushed_tx_id.max(max_tx_id);
+                            }
+
+                            // 1. WAL Scrub (atomic .tmp + sync_all + rename + background FD update)
+                            tx_guard.wal.evict_entity(entity_id)?;
+
+                            // 2. Transactor In-Memory Index Scrub
+                            tx_guard.evict_entity(entity_id);
+
+                            // 3. Single-Pass Physical Quartet B+Tree & BitmapStore Scrub
+                            let incoming_one_pairs: Vec<(EntityId, AttributeId)> = {
+                                let schema_snap = &tx_guard.schema;
+                                vaet_index
+                                    .snapshot()
+                                    .get_all_reverse_refs(entity_id)?
+                                    .into_iter()
+                                    .filter(|&(a, src_e)| {
+                                        src_e != entity_id
+                                            && schema_snap.get_by_id(a).is_some_and(|attr| {
+                                                attr.cardinality == Cardinality::One
+                                            })
+                                    })
+                                    .map(|(a, src_e)| (src_e, a))
+                                    .collect()
+                            };
+
+                            bitmap_store.evict_entity(entity_id)?;
+                            eavt_index.evict_entity(data_dir.join("eavt.idx"), entity_id)?;
+                            aevt_index.evict_entity(data_dir.join("aevt.idx"), entity_id)?;
+                            avet_index.evict_entity(data_dir.join("avet.idx"), entity_id)?;
+                            vaet_index.evict_entity(data_dir.join("vaet.idx"), entity_id)?;
+
+                            // 4. Snapshot-Isolated Parquet & Retraction Sidecar Scrub
+                            let (
+                                cur_compacted,
+                                cur_volatile,
+                                cur_compacted_meta,
+                                cur_volatile_meta,
+                            ) = {
+                                let view = world_view.read();
+                                (
+                                    view.compacted_files.as_ref().clone(),
+                                    view.volatile_files.as_ref().clone(),
+                                    view.compacted_meta.as_ref().clone(),
+                                    view.volatile_meta.as_ref().clone(),
+                                )
+                            };
+
+                            let mut next_compacted = Vec::with_capacity(cur_compacted.len());
+                            let mut next_compacted_meta =
+                                Vec::with_capacity(cur_compacted_meta.len());
+                            let mut retired_compacted = Vec::new();
+                            let mut compacted_changed = false;
+                            for (idx, path) in cur_compacted.iter().enumerate() {
+                                match evict_entity_from_parquet(path, entity_id)? {
+                                    ParquetEvictOutcome::Unchanged => {
+                                        next_compacted.push(path.clone());
+                                        if let Some(cached) = cur_compacted_meta.get(idx)
+                                            && cached.path == *path
+                                        {
+                                            next_compacted_meta.push(cached.clone());
+                                        } else {
+                                            next_compacted_meta
+                                                .push(CachedParquetFile::open(path.clone())?);
+                                        }
+                                    }
+                                    ParquetEvictOutcome::Replaced { new_path, .. } => {
+                                        next_compacted_meta
+                                            .push(CachedParquetFile::open(new_path.clone())?);
+                                        next_compacted.push(new_path);
+                                        retired_compacted.push(path.clone());
+                                        compacted_changed = true;
+                                    }
+                                    ParquetEvictOutcome::Emptied => {
+                                        retired_compacted.push(path.clone());
+                                        compacted_changed = true;
+                                    }
+                                }
+                            }
+
+                            let mut next_volatile = Vec::with_capacity(cur_volatile.len());
+                            let mut next_volatile_meta =
+                                Vec::with_capacity(cur_volatile_meta.len());
+                            let mut retired_volatile = Vec::new();
+                            let mut volatile_changed = false;
+                            for (idx, path) in cur_volatile.iter().enumerate() {
+                                match evict_entity_from_parquet(path, entity_id)? {
+                                    ParquetEvictOutcome::Unchanged => {
+                                        next_volatile.push(path.clone());
+                                        if let Some(cached) = cur_volatile_meta.get(idx)
+                                            && cached.path == *path
+                                        {
+                                            next_volatile_meta.push(cached.clone());
+                                        } else {
+                                            next_volatile_meta
+                                                .push(CachedParquetFile::open(path.clone())?);
+                                        }
+                                    }
+                                    ParquetEvictOutcome::Replaced { new_path, .. } => {
+                                        next_volatile_meta
+                                            .push(CachedParquetFile::open(new_path.clone())?);
+                                        next_volatile.push(new_path);
+                                        retired_volatile.push(path.clone());
+                                        volatile_changed = true;
+                                    }
+                                    ParquetEvictOutcome::Emptied => {
+                                        retired_volatile.push(path.clone());
+                                        volatile_changed = true;
+                                    }
+                                }
+                            }
+
+                            // 4B. Restore any surviving retroactive Now values for affected incoming
+                            //     Cardinality::One references and re-hydrate `now_vt.idx`.
+                            if !incoming_one_pairs.is_empty() {
+                                let empty_many = AHashSet::new();
+                                let mut restored_any = false;
+                                for &(src_e, a) in &incoming_one_pairs {
+                                    let value_type = tx_guard
+                                        .schema
+                                        .get_by_id(a)
+                                        .map(|attr| attr.value_type.clone());
+                                    let filter = crate::temporal::ScanFilter {
+                                        entity_id: Some(src_e),
+                                        attr_id: Some(a),
+                                        ..Default::default()
+                                    };
+                                    let rows = crate::temporal::scan_temporal_cached(
+                                        &next_compacted_meta,
+                                        &next_volatile_meta,
+                                        &[],
+                                        &empty_many,
+                                        &filter,
+                                        value_type.as_ref(),
+                                    )?;
+                                    if let Some(row) = rows
+                                        .into_iter()
+                                        .rfind(|r| r.op && r.valid_from <= r.tx_time)
+                                    {
+                                        eavt_index.put_one(src_e, a, &row.v)?;
+                                        aevt_index.put_one(a, src_e, &row.v)?;
+                                        avet_index.put(a, &row.v, src_e, true)?;
+                                        bitmap_store.put(a, &row.v, src_e, true)?;
+                                        if let Value::Ref(target_r) = row.v {
+                                            vaet_index.put(target_r, a, src_e, true)?;
+                                        }
+                                        restored_any = true;
+                                    }
+                                }
+                                if restored_any {
+                                    eavt_index.flush()?;
+                                    aevt_index.flush()?;
+                                    avet_index.flush()?;
+                                    vaet_index.flush()?;
+                                    bitmap_store.flush()?;
+                                }
+                            }
+
+                            // 5. Atomically swap WorldView & Transactor snapshots and retire replaced files
+                            let new_eavt_snap = Arc::new(eavt_index.snapshot());
+                            let new_aevt_snap = Arc::new(aevt_index.snapshot());
+                            let new_avet_snap = Arc::new(avet_index.snapshot());
+                            let new_vaet_snap = Arc::new(vaet_index.snapshot());
+                            let new_bitmap_snap = Arc::new(bitmap_store.snapshot());
+
+                            let next_now_vt = if !incoming_one_pairs.is_empty()
+                                || compacted_changed
+                                || volatile_changed
+                            {
+                                Self::hydrate_now_vt_from_parquet(
+                                    &next_compacted,
+                                    &next_volatile,
+                                    &tx_guard.schema,
+                                    &new_eavt_snap,
+                                )?
+                            } else {
+                                let ref_val_hash = hash_value(&Value::Ref(entity_id));
+                                let mut vt_tracker = (*persisted_now_vt).clone();
+                                vt_tracker.one.retain(|&(ent, _), _| ent != entity_id);
+                                vt_tracker.many.retain(|&(ent, _, h), _| {
+                                    ent != entity_id && h != ref_val_hash
+                                });
+                                vt_tracker
+                            };
+                            Self::persist_now_vt(&data_dir, &next_now_vt)?;
+                            let new_now_vt = Arc::new(next_now_vt);
+
+                            let mut newly_retired = Vec::new();
+                            {
+                                let mut writer = world_view.write();
+                                let world_view_mut = Arc::make_mut(&mut *writer);
+
+                                if compacted_changed {
+                                    let old_compacted = Arc::clone(&world_view_mut.compacted_files);
+                                    let old_compacted_meta =
+                                        Arc::clone(&world_view_mut.compacted_meta);
+                                    world_view_mut.compacted_files = Arc::new(next_compacted);
+                                    world_view_mut.compacted_meta = Arc::new(next_compacted_meta);
+                                    if !retired_compacted.is_empty() {
+                                        newly_retired.push((
+                                            old_compacted,
+                                            old_compacted_meta,
+                                            retired_compacted,
+                                        ));
+                                    }
+                                }
+
+                                if volatile_changed {
+                                    let old_volatile = Arc::clone(&world_view_mut.volatile_files);
+                                    let old_volatile_meta =
+                                        Arc::clone(&world_view_mut.volatile_meta);
+                                    world_view_mut.volatile_files = Arc::new(next_volatile);
+                                    world_view_mut.volatile_meta = Arc::new(next_volatile_meta);
+                                    if !retired_volatile.is_empty() {
+                                        newly_retired.push((
+                                            old_volatile,
+                                            old_volatile_meta,
+                                            retired_volatile,
+                                        ));
+                                    }
+                                }
+
+                                let ram_vec_mut = Arc::make_mut(&mut world_view_mut.ram_batches);
+                                let mut scrubbed_ram = Vec::with_capacity(ram_vec_mut.len());
+                                for (tx_id, batch) in ram_vec_mut.iter() {
+                                    if *tx_id == 0 {
+                                        scrubbed_ram.push((0, batch.clone()));
+                                    } else {
+                                        let filtered = Self::filter_batch_by_evictions(
+                                            batch,
+                                            &evicted_cutoffs,
+                                        )?;
+                                        if filtered.num_rows() > 0 {
+                                            scrubbed_ram.push((*tx_id, filtered));
+                                        }
+                                    }
+                                }
+                                *ram_vec_mut = scrubbed_ram;
+
+                                let next_overlay = Self::rebuild_ram_overlay(
+                                    ram_vec_mut,
+                                    &world_view_mut.schema,
+                                    &new_now_vt,
+                                )?;
+                                let remaining_dirty = Self::rebuild_dirty_entities(ram_vec_mut);
+
+                                world_view_mut.ram_overlay = Arc::new(next_overlay);
+                                world_view_mut.dirty_entities = Arc::new(remaining_dirty);
+                                world_view_mut.persisted_now_vt = Arc::clone(&new_now_vt);
+                                world_view_mut.eavt_index = Arc::clone(&new_eavt_snap);
+                                world_view_mut.aevt_index = new_aevt_snap;
+                                world_view_mut.avet_index = Arc::clone(&new_avet_snap);
+                                world_view_mut.vaet_index = Arc::clone(&new_vaet_snap);
+                                world_view_mut.bitmap_index = new_bitmap_snap;
+                                world_view_mut.csr_cache = RwLock::new(AHashMap::new());
+                            }
+
+                            persisted_now_vt = Arc::clone(&new_now_vt);
+
+                            tx_guard.persisted_eavt = Some(new_eavt_snap);
+                            tx_guard.persisted_avet = Some(new_avet_snap);
+                            tx_guard.persisted_vaet = Some(new_vaet_snap);
+                            tx_guard.persisted_now_vt = Some(new_now_vt);
+
+                            retired_files.extend(newly_retired);
+                            reap_retired(&mut retired_files);
+
+                            Ok(())
+                        }
+                        .await;
+
+                        let _ = ack.send(evict_res);
                     }
                     WorkerCommand::Shutdown { ack } => {
                         reap_retired(&mut retired_files);
@@ -426,65 +1773,105 @@ impl MesoDb {
         });
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "index update mutates all 4 quartet B+Trees, bitmap store, and watermarks"
+    )]
     fn update_indexes_from_batch(
-        now_index: &mut crate::btree::NowIndex,
-        bitmap_store: &mut crate::bitmap::BitmapStore,
-        avt_index: &mut crate::btree::AvtIndex,
+        eavt_index: &mut EavtIndex,
+        aevt_index: &mut AevtIndex,
+        avet_index: &mut AvetIndex,
+        vaet_index: &mut VaetIndex,
+        bitmap_store: &mut BitmapStore,
+        now_watermarks_one: &mut AHashMap<(EntityId, AttributeId), i64>,
+        now_watermarks_many: &mut AHashMap<(EntityId, AttributeId, u128), i64>,
         schema: &SchemaMap,
         batch: &RecordBatch,
     ) -> Result<()> {
         let e_col = batch
-            .column(0)
+            .column(COL_E)
             .as_any()
             .downcast_ref::<arrow::array::UInt64Array>()
             .ok_or_else(|| MesoError::Serialization("Missing e column".into()))?;
         let a_col = batch
-            .column(1)
+            .column(COL_A)
             .as_any()
             .downcast_ref::<arrow::array::UInt32Array>()
             .ok_or_else(|| MesoError::Serialization("Missing a column".into()))?;
         let v_bool = batch
-            .column(2)
+            .column(COL_V_BOOL)
             .as_any()
             .downcast_ref::<arrow::array::BooleanArray>()
             .ok_or_else(|| MesoError::Serialization("Missing v_bool".into()))?;
         let v_int = batch
-            .column(3)
+            .column(COL_V_INT)
             .as_any()
             .downcast_ref::<arrow::array::Int64Array>()
             .ok_or_else(|| MesoError::Serialization("Missing v_int".into()))?;
         let v_float = batch
-            .column(4)
+            .column(COL_V_FLOAT)
             .as_any()
             .downcast_ref::<arrow::array::Float64Array>()
             .ok_or_else(|| MesoError::Serialization("Missing v_float".into()))?;
         let v_str = batch
-            .column(5)
+            .column(COL_V_STR)
             .as_any()
             .downcast_ref::<arrow::array::StringArray>()
             .ok_or_else(|| MesoError::Serialization("Missing v_str".into()))?;
         let v_ref = batch
-            .column(6)
+            .column(COL_V_REF)
             .as_any()
             .downcast_ref::<arrow::array::UInt64Array>()
             .ok_or_else(|| MesoError::Serialization("Missing v_ref".into()))?;
         let v_time = batch
-            .column(7)
+            .column(COL_V_TIME)
             .as_any()
             .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
             .ok_or_else(|| MesoError::Serialization("Missing v_time".into()))?;
         let v_uuid = batch
-            .column(8)
+            .column(COL_V_UUID)
             .as_any()
             .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
             .ok_or_else(|| MesoError::Serialization("Missing v_uuid".into()))?;
+        let v_kw = batch
+            .column(COL_V_KW)
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .ok_or_else(|| MesoError::Serialization("Missing v_kw".into()))?;
+        let v_dec = batch
+            .column(COL_V_DEC)
+            .as_any()
+            .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+            .ok_or_else(|| MesoError::Serialization("Missing v_dec".into()))?;
+        let v_bytes = batch
+            .column(COL_V_BYTES)
+            .as_any()
+            .downcast_ref::<arrow::array::BinaryArray>()
+            .ok_or_else(|| MesoError::Serialization("Missing v_bytes".into()))?;
+        let tx_time_col = batch
+            .column(COL_TX_TIME)
+            .as_any()
+            .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
+            .ok_or_else(|| MesoError::Serialization("Missing tx_time".into()))?;
         let op_col = batch
-            .column(10)
+            .column(COL_OP)
             .as_any()
             .downcast_ref::<arrow::array::BooleanArray>()
             .ok_or_else(|| MesoError::Serialization("Missing op".into()))?;
+        let valid_from_col = batch
+            .column(COL_VALID_FROM)
+            .as_any()
+            .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
+            .ok_or_else(|| MesoError::Serialization("Missing valid_from".into()))?;
 
         for i in 0..batch.num_rows() {
+            // Rule 1 (Valid-Time Gating): Future-dated facts do NOT write to "Now" indexes.
+            let valid_from = valid_from_col.value(i);
+            let tx_time = tx_time_col.value(i);
+            if valid_from > tx_time {
+                continue;
+            }
+
             let e = e_col.value(i);
             let a = a_col.value(i);
             let op = op_col.value(i);
@@ -507,26 +1894,68 @@ impl MesoDb {
                     .try_into()
                     .map_err(|_| MesoError::Serialization("Invalid 16-byte UUID".into()))?;
                 Value::Uuid(bytes)
+            } else if v_kw.is_valid(i) {
+                Value::Keyword(v_kw.value(i).to_string())
+            } else if v_dec.is_valid(i) {
+                let (mantissa, scale) = decode_decimal_bytes(v_dec.value(i))?;
+                Value::Decimal { mantissa, scale }
+            } else if v_bytes.is_valid(i) {
+                Value::Bytes(v_bytes.value(i).to_vec())
             } else {
                 continue;
             };
 
             let is_many = schema
                 .get_by_id(a)
-                .is_some_and(|attr| attr.cardinality == crate::schema::Cardinality::Many);
+                .is_some_and(|attr| attr.cardinality == Cardinality::Many);
 
-            if op {
-                if !is_many {
-                    let _ = now_index.put(e, a, &val);
+            // Retroactive Valid-Time Guard: never let an older valid_from overwrite a newer "Now" state.
+            if is_many {
+                let v_hash = hash_value(&val);
+                if now_watermarks_many
+                    .get(&(e, a, v_hash))
+                    .is_some_and(|&latest| valid_from < latest)
+                {
+                    continue;
                 }
-                let _ = bitmap_store.put(a, &val, e, true);
-                let _ = avt_index.put(a, &val, e, true);
+                now_watermarks_many.insert((e, a, v_hash), valid_from);
             } else {
-                if !is_many {
-                    let _ = now_index.delete(e, a);
+                if now_watermarks_one
+                    .get(&(e, a))
+                    .is_some_and(|&latest| valid_from < latest)
+                {
+                    continue;
                 }
-                let _ = bitmap_store.put(a, &val, e, false);
-                let _ = avt_index.put(a, &val, e, false);
+                now_watermarks_one.insert((e, a), valid_from);
+            }
+
+            // Rule 2 & 3: Propagate all errors with `?` and maintain all 4 quartet indexes + bitmap.
+            if op {
+                if is_many {
+                    eavt_index.put_many(e, a, &val)?;
+                    aevt_index.put_many(a, e, &val)?;
+                } else {
+                    eavt_index.put_one(e, a, &val)?;
+                    aevt_index.put_one(a, e, &val)?;
+                }
+                avet_index.put(a, &val, e, true)?;
+                bitmap_store.put(a, &val, e, true)?;
+                if let Value::Ref(target_e) = val {
+                    vaet_index.put(target_e, a, e, true)?;
+                }
+            } else {
+                if is_many {
+                    eavt_index.delete_many(e, a, &val)?;
+                    aevt_index.delete_many(a, e, &val)?;
+                } else {
+                    eavt_index.delete_one(e, a)?;
+                    aevt_index.delete_one(a, e)?;
+                }
+                avet_index.put(a, &val, e, false)?;
+                bitmap_store.put(a, &val, e, false)?;
+                if let Value::Ref(target_e) = val {
+                    vaet_index.put(target_e, a, e, false)?;
+                }
             }
         }
         Ok(())
@@ -534,31 +1963,210 @@ impl MesoDb {
 
     /// Takes an IMMUTABLE reference (&self).
     /// Standard transaction using the current system time.
+    /// Executes an atomic transaction of concrete [`Fact`]s using the current system wall-clock time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::TypeMismatch`], [`MesoError::UniqueConstraintViolation`],
+    /// [`MesoError::Serialization`], [`MesoError::Io`], or [`MesoError::Arrow`] if validation or
+    /// persistence fails.
     pub async fn transact(&self, facts: Vec<Fact>) -> Result<TxReport> {
         self.execute(facts, None).await
     }
 
-    /// Transaction that overrides the system time with a custom timestamp.
-    /// Crucial for historical migrations, bitemporal testing, and syncing.
+    /// Executes an atomic transaction of concrete [`Fact`]s at an explicit transaction timestamp `custom_now` (Unix microseconds).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::TypeMismatch`], [`MesoError::UniqueConstraintViolation`],
+    /// [`MesoError::Serialization`], [`MesoError::Io`], or [`MesoError::Arrow`] if validation or
+    /// persistence fails.
     pub async fn transact_at(&self, facts: Vec<Fact>, custom_now: i64) -> Result<TxReport> {
         self.execute(facts, Some(custom_now)).await
     }
 
-    /// Exposes explicit schema definition to the outside world.
+    /// Executes an atomic transaction of expressive [`TxOp`]s supporting `TempId`s, lookup refs,
+    /// `:db.unique/identity` upserts, CAS (including `None`), cascading `RetractEntity`, and `RetractRange`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::InvalidQuery`], [`MesoError::TypeMismatch`],
+    /// [`MesoError::UniqueConstraintViolation`], [`MesoError::UndefinedAttribute`],
+    /// [`MesoError::Serialization`], [`MesoError::Io`], or [`MesoError::Arrow`] on failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let rt = tokio::runtime::Runtime::new()?;
+    /// # rt.block_on(async {
+    /// use mesodb_core::{Config, EntityRef, MesoDb, SchemaMap, TxOp, TxValue, Value};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let db = MesoDb::open(dir.path().join("ops.db"), SchemaMap::new(), Config::embedded())?;
+    /// let report = db.transact_ops(vec![TxOp::Add {
+    ///     e: EntityRef::TempId("alice".into()),
+    ///     ident: ":user/name".into(),
+    ///     v: TxValue::Literal(Value::String("Alice".into())),
+    ///     valid_time: None,
+    /// }]).await?;
+    /// assert!(report.tempids.contains_key("alice"));
+    /// db.shutdown().await?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # })
+    /// # }
+    /// ```
+    pub async fn transact_ops(&self, ops: Vec<TxOp>) -> Result<TxReport> {
+        self.execute_ops(ops, None).await
+    }
+
+    /// Executes an atomic transaction of expressive [`TxOp`]s at an explicit transaction timestamp `custom_now` (Unix microseconds).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::InvalidQuery`], [`MesoError::TypeMismatch`],
+    /// [`MesoError::UniqueConstraintViolation`], [`MesoError::UndefinedAttribute`],
+    /// [`MesoError::Serialization`], [`MesoError::Io`], or [`MesoError::Arrow`] on failure.
+    pub async fn transact_ops_at(&self, ops: Vec<TxOp>, custom_now: i64) -> Result<TxReport> {
+        self.execute_ops(ops, Some(custom_now)).await
+    }
+
+    /// Parses and executes an atomic EDN transaction string.
+    ///
+    /// Supports tempids, lookup refs, nested entity maps, `[:db/cas]`, `[:db/retractEntity]`,
+    /// and `[:db/retractRange]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Serialization`] if `edn` is malformed, or any validation/persistence
+    /// error returned by [`MesoDb::transact_ops`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let rt = tokio::runtime::Runtime::new()?;
+    /// # rt.block_on(async {
+    /// use mesodb_core::{Config, MesoDb, SchemaMap};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let db = MesoDb::open(dir.path().join("edn.db"), SchemaMap::new(), Config::embedded())?;
+    /// let report = db.transact_edn(r#"[{:db/id "bob" :user/name "Bob"}]"#).await?;
+    /// assert_eq!(report.datoms_written, 1);
+    /// db.shutdown().await?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # })
+    /// # }
+    /// ```
+    pub async fn transact_edn(&self, edn: &str) -> Result<TxReport> {
+        let ops = parse_transaction_ops(edn)?;
+        self.transact_ops(ops).await
+    }
+
+    /// Parses and executes an atomic EDN transaction string at an explicit transaction timestamp `custom_now` (Unix microseconds).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Serialization`] if `edn` is malformed, or any validation/persistence
+    /// error returned by [`MesoDb::transact_ops_at`].
+    pub async fn transact_edn_at(&self, edn: &str, custom_now: i64) -> Result<TxReport> {
+        let ops = parse_transaction_ops(edn)?;
+        self.transact_ops_at(ops, custom_now).await
+    }
+
+    /// Creates a zero-IO speculative "what-if" fork against the current immutable [`WorldView`] snapshot.
+    ///
+    /// Does not write to the WAL, does not lock the transactor, and leaves live database state untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns any planning, type, uniqueness, or CAS validation error that would occur in a live transaction.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let rt = tokio::runtime::Runtime::new()?;
+    /// # rt.block_on(async {
+    /// use mesodb_core::{Config, EntityRef, MesoDb, SchemaMap, TxOp, TxValue, Value};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let db = MesoDb::open(dir.path().join("spec.db"), SchemaMap::new(), Config::embedded())?;
+    /// db.transact_edn(r#"[[:db/add 1 :user/name "Alice"]]"#).await?;
+    ///
+    /// let spec = db.with(vec![TxOp::Add {
+    ///     e: EntityRef::Id(1),
+    ///     ident: ":user/name".into(),
+    ///     v: TxValue::Literal(Value::String("Alicia".into())),
+    ///     valid_time: None,
+    /// }])?;
+    /// assert!(spec.query_edn("[:find ?n :where [1 :user/name ?n]]").await?.contains("Alicia"));
+    /// assert!(db.query_edn("[:find ?n :where [1 :user/name ?n]]").await?.contains("Alice"));
+    /// db.shutdown().await?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # })
+    /// # }
+    /// ```
+    pub fn with(&self, ops: Vec<TxOp>) -> Result<SpeculativeDb> {
+        let base_view = Arc::clone(&self.world_view.read());
+        let now = base_view.next_speculative_timestamp();
+        base_view.with_ops(ops, now)
+    }
+
+    /// Creates a zero-IO speculative fork against the current [`WorldView`] at an explicit transaction timestamp `custom_now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any planning, type, uniqueness, or CAS validation error that would occur in a live transaction.
+    pub fn with_at(&self, ops: Vec<TxOp>, custom_now: i64) -> Result<SpeculativeDb> {
+        let base_view = Arc::clone(&self.world_view.read());
+        base_view.with_ops(ops, custom_now)
+    }
+
+    /// Parses an EDN transaction string and evaluates it as a zero-IO speculative fork.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Serialization`] if `edn` is malformed, or any validation error from [`MesoDb::with`].
+    pub fn with_edn(&self, edn: &str) -> Result<SpeculativeDb> {
+        let ops = parse_transaction_ops(edn)?;
+        self.with(ops)
+    }
+
+    /// Persists one or more schema attributes using the simplified [`AttributeDefinition`] format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::Serialization`] if WAL persistence fails.
     pub async fn transact_schema(
         &self,
         attributes: Vec<AttributeDefinition>,
+    ) -> Result<Vec<Arc<Attribute>>> {
+        let specs = attributes.into_iter().map(AttributeSpec::from).collect();
+        self.transact_schema_full(specs).await
+    }
+
+    /// Persists one or more fully configured [`AttributeSpec`] definitions (including `UniqueMode::Identity`, `is_component`, and `no_history`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::Serialization`] if WAL persistence fails.
+    pub async fn transact_schema_full(
+        &self,
+        attributes: Vec<AttributeSpec>,
     ) -> Result<Vec<Arc<Attribute>>> {
         let (added_attrs, sync_rx) = {
             let mut tx = self.transactor.lock().await;
             let mut added_attrs = Vec::with_capacity(attributes.len());
 
             for attr in attributes {
-                let added = tx.transact_schema_with_cardinality(
+                let added = tx.transact_schema_full(
                     &attr.ident,
                     attr.value_type,
-                    attr.is_unique,
+                    attr.unique,
                     attr.cardinality,
+                    attr.is_component,
+                    attr.no_history,
                 )?;
                 added_attrs.push(added);
             }
@@ -568,6 +2176,7 @@ impl MesoDb {
                 let world_view_mut = Arc::make_mut(&mut *writer);
                 world_view_mut.schema = Arc::new(tx.schema.clone());
                 world_view_mut.timeline = Arc::new(tx.timeline.clone());
+                world_view_mut.next_tx_id = tx.current_tx_id;
             }
 
             (added_attrs, tx.take_sync_rx())
@@ -580,54 +2189,12 @@ impl MesoDb {
         Ok(added_attrs)
     }
 
-    /// DRY helper that handles the lock, the transaction, and the lock-free WorldView pointer swap.
-    async fn execute(&self, facts: Vec<Fact>, custom_now: Option<i64>) -> Result<TxReport> {
-        let (report, sync_rx, sealed_batches) = {
-            let mut tx = self.transactor.lock().await;
-            let report = match custom_now {
-                Some(t) => tx.transact_at(facts, t)?,
-                None => tx.transact(facts)?,
-            };
-
-            let mut sealed_batches = None;
-
-            if report.datoms_written > 0 {
-                let batch_clone = report.batch.clone();
-                let new_schema = Arc::new(tx.schema.clone());
-                let new_timeline = Arc::new(tx.timeline.clone());
-
-                {
-                    let mut writer = self.world_view.write();
-
-                    let world_view_mut = Arc::make_mut(&mut *writer);
-                    world_view_mut.schema = new_schema;
-                    world_view_mut.timeline = new_timeline;
-
-                    let ram_vec_mut = Arc::make_mut(&mut world_view_mut.ram_batches);
-                    ram_vec_mut.push((report.tx_id, batch_clone.clone()));
-
-                    // Insert dirty (entity, attribute) pairs into WorldView
-                    let dirty_mut = Arc::make_mut(&mut world_view_mut.dirty_entities);
-                    Self::record_dirty_batch(dirty_mut, &batch_clone);
-                }
-
-                let mut pending = self.pending_flush.lock();
-                pending.rows += batch_clone.num_rows();
-                pending.bytes += batch_clone.get_array_memory_size();
-                pending.batches.push((report.tx_id, batch_clone));
-
-                if pending.rows >= tx.config.storage.memtable_max_rows
-                    || pending.bytes >= tx.config.storage.memtable_max_bytes
-                {
-                    pending.rows = 0;
-                    pending.bytes = 0;
-                    sealed_batches = Some(std::mem::take(&mut pending.batches));
-                }
-            }
-
-            (report, tx.take_sync_rx(), sealed_batches)
-        };
-
+    async fn finish_write_tx(
+        &self,
+        report: TxReport,
+        sync_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+        sealed_batches: Option<Vec<(u64, RecordBatch)>>,
+    ) -> Result<TxReport> {
         // 1. Await the physical disk sync outside the Transactor lock
         if let Some(rx) = sync_rx {
             let _ = rx.await;
@@ -635,21 +2202,7 @@ impl MesoDb {
 
         // 2. Coalesce and dispatch sealed batches outside the lock
         if let Some(batches) = sealed_batches {
-            let max_tx_id = batches.last().map_or(report.tx_id, |(id, _)| *id);
-            let evict_tx_ids: Vec<u64> = batches.iter().map(|(id, _)| *id).collect();
-            let coalesced = if batches.len() == 1 {
-                batches.into_iter().next().unwrap().1
-            } else {
-                let schema = batches[0].1.schema();
-                let raw_batches: Vec<RecordBatch> = batches.into_iter().map(|(_, b)| b).collect();
-                arrow::compute::concat_batches(&schema, &raw_batches).map_err(MesoError::Arrow)?
-            };
-
-            let payload = FlushPayload {
-                max_tx_id,
-                evict_tx_ids,
-                batch: coalesced,
-            };
+            let payload = Self::seal_batches(batches)?;
 
             if self
                 .flush_tx
@@ -667,1042 +2220,148 @@ impl MesoDb {
         Ok(report)
     }
 
+    fn publish_committed_tx(
+        &self,
+        tx: &Transactor,
+        prev_tx_id: u64,
+        prev_next_entity_id: u64,
+        report: &TxReport,
+    ) -> Result<Option<Vec<(u64, RecordBatch)>>> {
+        let mut sealed_batches = None;
+        let state_changed = report.datoms_written > 0
+            || tx.current_tx_id > prev_tx_id
+            || tx.next_entity_id != prev_next_entity_id;
+
+        if state_changed {
+            let new_schema = Arc::new(tx.schema.clone());
+            let new_timeline = Arc::new(tx.timeline.clone());
+
+            {
+                let mut writer = self.world_view.write();
+                let world_view_mut = Arc::make_mut(&mut *writer);
+                world_view_mut.schema = new_schema;
+                world_view_mut.timeline = new_timeline;
+                world_view_mut.next_tx_id = tx.current_tx_id;
+                world_view_mut.next_entity_id = tx.next_entity_id;
+                world_view_mut.last_tx_time = world_view_mut.last_tx_time.max(report.timestamp);
+
+                if report.datoms_written > 0 {
+                    let ram_vec_mut = Arc::make_mut(&mut world_view_mut.ram_batches);
+                    ram_vec_mut.push((report.tx_id, report.batch.clone()));
+
+                    let next_overlay = Self::rebuild_ram_overlay(
+                        ram_vec_mut,
+                        &world_view_mut.schema,
+                        &world_view_mut.persisted_now_vt,
+                    )?;
+                    world_view_mut.ram_overlay = Arc::new(next_overlay);
+                    world_view_mut.dirty_entities =
+                        Arc::new(Self::rebuild_dirty_entities(ram_vec_mut));
+                    world_view_mut.csr_cache = RwLock::new(AHashMap::new());
+                }
+            }
+
+            if report.datoms_written > 0 {
+                let batch_clone = report.batch.clone();
+                let mut pending = self.pending_flush.lock();
+                pending.rows += batch_clone.num_rows();
+                pending.bytes += batch_clone.get_array_memory_size();
+                pending.batches.push((report.tx_id, batch_clone));
+
+                if pending.rows >= tx.config.storage.memtable_max_rows
+                    || pending.bytes >= tx.config.storage.memtable_max_bytes
+                {
+                    pending.rows = 0;
+                    pending.bytes = 0;
+                    sealed_batches = Some(std::mem::take(&mut pending.batches));
+                }
+            }
+        }
+
+        Ok(sealed_batches)
+    }
+
+    /// DRY helper that handles the lock, the transaction, and the lock-free `WorldView` pointer swap.
+    async fn execute(&self, facts: Vec<Fact>, custom_now: Option<i64>) -> Result<TxReport> {
+        let (report, sync_rx, sealed_batches) = {
+            let mut tx = self.transactor.lock().await;
+            let prev_tx_id = tx.current_tx_id;
+            let prev_next_entity_id = tx.next_entity_id;
+            let report = match custom_now {
+                Some(t) => tx.transact_at(facts, t)?,
+                None => tx.transact(facts)?,
+            };
+            let sealed_batches =
+                self.publish_committed_tx(&tx, prev_tx_id, prev_next_entity_id, &report)?;
+            (report, tx.take_sync_rx(), sealed_batches)
+        };
+
+        self.finish_write_tx(report, sync_rx, sealed_batches).await
+    }
+
+    async fn execute_ops(&self, ops: Vec<TxOp>, custom_now: Option<i64>) -> Result<TxReport> {
+        let (report, sync_rx, sealed_batches) = {
+            let mut tx = self.transactor.lock().await;
+            let prev_tx_id = tx.current_tx_id;
+            let prev_next_entity_id = tx.next_entity_id;
+            let report = match custom_now {
+                Some(t) => tx.transact_ops_at(ops, t)?,
+                None => tx.transact_ops(ops)?,
+            };
+            let sealed_batches =
+                self.publish_committed_tx(&tx, prev_tx_id, prev_next_entity_id, &report)?;
+            (report, tx.take_sync_rx(), sealed_batches)
+        };
+
+        self.finish_write_tx(report, sync_rx, sealed_batches).await
+    }
+
     // =====================================================================
     // STANDARD QUERY API PIPELINE
     // =====================================================================
 
-    /// Evaluates if an AST qualifies for the Tier 1 zero-copy Fast-Path.
-    /// If it does, it queries the memory-mapped B+Tree and short-circuits DataFusion entirely.
-    fn try_fast_path(
-        &self,
-        ast: &crate::ast::Query,
-        options: &QueryOptions,
-        view: &WorldView,
-    ) -> Result<Option<Vec<RecordBatch>>> {
-        // Must be a "Now" query
-        if options.history
-            || options.as_of.is_some()
-            || options.rules.is_some()
-            || ast.in_vars.is_some()
-            || !options.inputs.is_empty()
-        {
-            return Ok(None);
-        }
-
-        let is_card_many = |a_id: crate::types::AttributeId| {
-            view.schema
-                .get_by_id(a_id)
-                .is_some_and(|attr| attr.cardinality == crate::schema::Cardinality::Many)
-        };
-
-        // --- PATTERN 1 & 2: Single or Multi-Attribute EAV Point Lookup ---
-        // Match [:find ?v1 ... :where [101 :attr1 ?v1] [101 :attr2 ?v2]]
-        let is_eav_candidate = !ast.find.is_empty()
-            && ast
-                .find
-                .iter()
-                .all(|f| matches!(f, crate::ast::FindSpec::Variable(_)))
-            && !ast.where_clauses.is_empty()
-            && ast.where_clauses.iter().all(|w| {
-                matches!(
-                    w,
-                    crate::ast::WhereClause::DataPattern {
-                        tx: None,
-                        op: None,
-                        ..
-                    }
-                )
-            });
-
-        if is_eav_candidate {
-            let mut target_entity = None;
-            let mut clause_bindings = Vec::new();
-
-            for clause in &ast.where_clauses {
-                if let crate::ast::WhereClause::DataPattern { e, a, v, .. } = clause {
-                    let e_id = match e {
-                        crate::ast::Term::Integer(id) => *id as u64,
-                        _ => return Ok(None), // Must be a constant Entity ID
-                    };
-
-                    if let Some(existing_e) = target_entity {
-                        if existing_e != e_id {
-                            return Ok(None); // All clauses in fast-path must target the same entity
-                        }
-                    } else {
-                        target_entity = Some(e_id);
-                    }
-
-                    let a_ident = match a {
-                        crate::ast::Term::Keyword(kw) => kw,
-                        _ => return Ok(None),
-                    };
-
-                    let v_var = match v {
-                        crate::ast::Term::Variable(var) => var,
-                        _ => return Ok(None),
-                    };
-
-                    clause_bindings.push((a_ident, v_var));
-                }
-            }
-
-            let e_id = match target_entity {
-                Some(id) => id,
-                None => return Ok(None),
-            };
-
-            // Direct B+Tree lookup
-            let now_index = &view.now_index;
-            let mut fields = Vec::new();
-            let mut arrays: Vec<Arc<dyn arrow::array::Array>> = Vec::new();
-
-            for find_spec in &ast.find {
-                if let crate::ast::FindSpec::Variable(find_var) = find_spec {
-                    let binding = clause_bindings.iter().find(|(_, v_var)| *v_var == find_var);
-                    let a_ident = match binding {
-                        Some((a_kw, _)) => a_kw,
-                        None => return Ok(None),
-                    };
-
-                    let a_id = match view.schema.get_id(a_ident) {
-                        Some(id) => id,
-                        None => return Ok(Some(vec![])), // Attribute doesn't exist
-                    };
-
-                    if is_card_many(a_id) || view.is_entity_attr_dirty(e_id, a_id) {
-                        return Ok(None); // Let DataFusion resolve Cardinality::Many or pending RAM state
-                    }
-
-                    let clean_var = find_var.replace("?", "");
-                    if let Some(val) = now_index.get(e_id, a_id)? {
-                        let (field, array) = Self::val_to_arrow_column(&clean_var, &val);
-                        fields.push(field);
-                        arrays.push(array);
-                    } else {
-                        return Ok(Some(vec![])); // Value missing for entity
-                    }
-                }
-            }
-
-            let schema = Arc::new(arrow::datatypes::Schema::new(fields));
-            let batch = RecordBatch::try_new(schema, arrays).map_err(MesoError::Arrow)?;
-            return Ok(Some(vec![batch]));
-        }
-
-        // --- PATTERN 3: Inverted AVE Lookup ---
-        // Match [:find ?e :where [?e :attr "literal_value"]]
-        if ast.find.len() == 1
-            && ast.where_clauses.len() == 1
-            && let crate::ast::FindSpec::Variable(find_var) = &ast.find[0]
-            && let crate::ast::WhereClause::DataPattern {
-                e,
-                a,
-                v,
-                tx: None,
-                op: None,
-            } = &ast.where_clauses[0]
-            && let (crate::ast::Term::Variable(e_var), crate::ast::Term::Keyword(a_ident)) = (e, a)
-            && e_var == find_var
-        {
-            let literal_val = match v {
-                crate::ast::Term::String(s) => Some(Value::String(s.clone())),
-                crate::ast::Term::Integer(i) => Some(Value::Int64(*i)),
-                crate::ast::Term::Boolean(b) => Some(Value::Boolean(*b)),
-                crate::ast::Term::Float(f) => Some(Value::Float64(*f)),
-                _ => None,
-            };
-
-            if let Some(val) = literal_val
-                && let Some(a_id) = view.schema.get_id(a_ident)
-            {
-                if view.is_attr_dirty(a_id) {
-                    return Ok(None);
-                }
-
-                let bitmap_index = &view.bitmap_index;
-                if let Some(treemap) = bitmap_index.get(a_id, &val)? {
-                    let clean_var = find_var.replace("?", "");
-                    let field = arrow::datatypes::Field::new(
-                        &clean_var,
-                        arrow::datatypes::DataType::UInt64,
-                        true,
-                    );
-
-                    // Massive Upgrade: Return all matching entities at once via RoaringTreemap IntoIterator!
-                    let entities: Vec<u64> = treemap.into_iter().collect();
-
-                    let array = Arc::new(arrow::array::UInt64Array::from(entities));
-                    let schema = Arc::new(arrow::datatypes::Schema::new(vec![field]));
-                    let batch =
-                        RecordBatch::try_new(schema, vec![array]).map_err(MesoError::Arrow)?;
-
-                    return Ok(Some(vec![batch]));
-                } else {
-                    return Ok(Some(vec![]));
-                }
-            }
-        }
-
-        // --- PATTERN 4: Constant Entity Pull ---
-        // Match [:find (pull 101 [:user/name :user/age]) :where ...]
-        if ast.find.len() == 1
-            && ast.where_clauses.len() == 1
-            && options.format != OutputFormat::Tabular
-            && let crate::ast::FindSpec::Pull(var, pattern) = &ast.find[0]
-            && pattern
-                .0
-                .iter()
-                .all(|attr| matches!(attr, crate::ast::PullAttribute::Simple(_)))
-            && let crate::ast::WhereClause::DataPattern {
-                e,
-                tx: None,
-                op: None,
-                ..
-            } = &ast.where_clauses[0]
-            && let crate::ast::Term::Integer(e_id) = e
-        {
-            let entity_id = *e_id as u64;
-            for pull_attr in &pattern.0 {
-                if let crate::ast::PullAttribute::Simple(a_ident) = pull_attr
-                    && let Some(a_id) = view.schema.get_id(a_ident)
-                    && (is_card_many(a_id) || view.is_entity_attr_dirty(entity_id, a_id))
-                {
-                    return Ok(None);
-                }
-            }
-
-            let now_index = &view.now_index;
-            let clean_var = var.replace("?", "");
-
-            // Direct zero-copy JSON/EDN builder for constant entity pull
-            let mut map_pairs = Vec::new();
-
-            for pull_attr in &pattern.0 {
-                if let crate::ast::PullAttribute::Simple(a_ident) = pull_attr
-                    && let Some(a_id) = view.schema.get_id(a_ident)
-                    && let Some(val) = now_index.get(entity_id, a_id)?
-                {
-                    let formatted_val = match options.format {
-                        OutputFormat::Json => match val {
-                            Value::String(s) => format!("\"{}\"", s),
-                            Value::Int64(i) => i.to_string(),
-                            Value::Float64(f) => f.to_string(),
-                            Value::Boolean(b) => b.to_string(),
-                            Value::Ref(r) => r.to_string(),
-                            _ => "null".to_string(),
-                        },
-                        _ => match val {
-                            Value::String(s) => format!("\"{}\"", s),
-                            _ => val.to_string(),
-                        },
-                    };
-                    let key_name = if options.format == OutputFormat::Edn {
-                        a_ident.clone()
-                    } else {
-                        a_ident.trim_start_matches(':').to_string()
-                    };
-                    map_pairs.push((key_name, formatted_val));
-                }
-            }
-
-            let pull_json = if options.format == OutputFormat::Edn {
-                let entry_strs: Vec<String> = map_pairs
-                    .iter()
-                    .map(|(k, v)| format!("{} {}", k, v))
-                    .collect();
-                format!("{{{}}}", entry_strs.join(" "))
-            } else {
-                let entry_strs: Vec<String> = map_pairs
-                    .iter()
-                    .map(|(k, v)| format!("\"{}\":{}", k, v))
-                    .collect();
-                format!("{{{}}}", entry_strs.join(","))
-            };
-
-            let field =
-                arrow::datatypes::Field::new(&clean_var, arrow::datatypes::DataType::Utf8, true);
-            let array = Arc::new(arrow::array::StringArray::from(vec![pull_json]));
-            let schema = Arc::new(arrow::datatypes::Schema::new(vec![field]));
-            let batch = RecordBatch::try_new(schema, vec![array]).map_err(MesoError::Arrow)?;
-            return Ok(Some(vec![batch]));
-        }
-
-        // --- PATTERN 5: Bitmap Intersection (Simple Relational Join) ---
-        // Match [:find ?v2 :where [?e :attr1 "literal"] [?e :attr2 ?v2]]
-        if ast.find.len() == 1
-            && ast.where_clauses.len() == 2
-            && let crate::ast::FindSpec::Variable(find_var) = &ast.find[0]
-        {
-            let mut literal_clause = None;
-            let mut proj_clause = None;
-
-            for clause in &ast.where_clauses {
-                if let crate::ast::WhereClause::DataPattern {
-                    e,
-                    a,
-                    v,
-                    tx: None,
-                    op: None,
-                } = clause
-                    && let (crate::ast::Term::Variable(e_var), crate::ast::Term::Keyword(a_kw)) =
-                        (e, a)
-                {
-                    match v {
-                        crate::ast::Term::Variable(v_var) => {
-                            proj_clause = Some((e_var, a_kw, v_var))
-                        }
-                        _ => literal_clause = Some((e_var, a_kw, v)),
-                    }
-                }
-            }
-
-            if let (Some((e_var1, a_kw1, v_lit)), Some((e_var2, a_kw2, v_var))) =
-                (literal_clause, proj_clause)
-                && e_var1 == e_var2
-                && v_var == find_var
-            {
-                let literal_val = match v_lit {
-                    crate::ast::Term::String(s) => Some(Value::String(s.clone())),
-                    crate::ast::Term::Integer(i) => Some(Value::Int64(*i)),
-                    crate::ast::Term::Boolean(b) => Some(Value::Boolean(*b)),
-                    crate::ast::Term::Float(f) => Some(Value::Float64(*f)),
-                    _ => None,
-                };
-
-                if let Some(val) = literal_val
-                    && let Some(a_id1) = view.schema.get_id(a_kw1)
-                    && let Some(a_id2) = view.schema.get_id(a_kw2)
-                    && !is_card_many(a_id2)
-                    && !view.is_attr_dirty(a_id1)
-                    && !view.is_attr_dirty(a_id2)
-                    && let Some(treemap) = view.bitmap_index.get(a_id1, &val)?
-                {
-                    let mut results = Vec::new();
-                    for e_id in treemap {
-                        if let Some(proj_val) = view.now_index.get(e_id, a_id2)? {
-                            results.push(proj_val);
-                        }
-                    }
-
-                    if results.is_empty() {
-                        return Ok(Some(vec![]));
-                    }
-
-                    let clean_var = find_var.replace("?", "");
-                    let (field, array) = Self::vals_to_arrow_column(&clean_var, &results);
-                    let schema = Arc::new(arrow::datatypes::Schema::new(vec![field]));
-                    let batch =
-                        RecordBatch::try_new(schema, vec![array]).map_err(MesoError::Arrow)?;
-
-                    return Ok(Some(vec![batch]));
-                } else {
-                    return Ok(Some(vec![]));
-                }
-            }
-        }
-
-        // --- PATTERN 6: Entity ID Range Scan ---
-        // Match [:find ?v :where [?e :attr ?v] [(>= ?e 100)] [(<= ?e 200)]]
-        if ast.find.len() == 1
-            && !ast.where_clauses.is_empty()
-            && let crate::ast::FindSpec::Variable(find_var) = &ast.find[0]
-        {
-            let mut dp_clause = None;
-            let mut funcs = Vec::new();
-            let mut is_valid = true;
-
-            for clause in &ast.where_clauses {
-                match clause {
-                    crate::ast::WhereClause::DataPattern {
-                        e,
-                        a,
-                        v,
-                        tx: None,
-                        op: None,
-                    } => {
-                        if dp_clause.is_none() {
-                            dp_clause = Some((e, a, v));
-                        } else {
-                            is_valid = false;
-                        }
-                    }
-                    crate::ast::WhereClause::Function {
-                        fn_name,
-                        args,
-                        binding: None,
-                    } => {
-                        funcs.push((fn_name, args));
-                    }
-                    _ => is_valid = false,
-                }
-            }
-
-            if is_valid
-                && !funcs.is_empty()
-                && let Some((
-                    crate::ast::Term::Variable(e_var),
-                    crate::ast::Term::Keyword(a_ident),
-                    crate::ast::Term::Variable(v_var),
-                )) = dp_clause
-                && (find_var == v_var || find_var == e_var)
-            {
-                let mut e_min = 0u64;
-                let mut e_max = u64::MAX;
-                let mut bounds_applied = false;
-
-                for (fn_name, args) in funcs {
-                    if args.len() == 2
-                        && let crate::ast::Term::Variable(arg_var) = &args[0]
-                        && arg_var == e_var
-                        && let crate::ast::Term::Integer(limit) = &args[1]
-                    {
-                        let lim = *limit as u64;
-                        match fn_name.as_str() {
-                            ">" => e_min = e_min.max(lim.saturating_add(1)),
-                            ">=" => e_min = e_min.max(lim),
-                            "<" => e_max = e_max.min(lim.saturating_sub(1)),
-                            "<=" => e_max = e_max.min(lim),
-                            _ => is_valid = false,
-                        }
-                        bounds_applied = true;
-                    } else {
-                        is_valid = false;
-                    }
-                }
-
-                if is_valid
-                    && bounds_applied
-                    && let Some(a_id) = view.schema.get_id(a_ident)
-                    && !view.is_attr_dirty(a_id)
-                    && (find_var == e_var || !is_card_many(a_id))
-                {
-                    let kvs = view.now_index.range_scan(e_min, e_max, a_id)?;
-                    if kvs.is_empty() {
-                        return Ok(Some(vec![]));
-                    }
-
-                    let clean_var = find_var.replace("?", "");
-
-                    let (field, array) = if find_var == e_var {
-                        let e_vec: Vec<u64> = kvs.into_iter().map(|(e, _)| e).collect();
-                        (
-                            arrow::datatypes::Field::new(
-                                &clean_var,
-                                arrow::datatypes::DataType::UInt64,
-                                true,
-                            ),
-                            Arc::new(arrow::array::UInt64Array::from(e_vec))
-                                as Arc<dyn arrow::array::Array>,
-                        )
-                    } else {
-                        let v_vec: Vec<Value> = kvs.into_iter().map(|(_, v)| v).collect();
-                        Self::vals_to_arrow_column(&clean_var, &v_vec)
-                    };
-
-                    let schema = Arc::new(arrow::datatypes::Schema::new(vec![field]));
-                    let batch =
-                        RecordBatch::try_new(schema, vec![array]).map_err(MesoError::Arrow)?;
-                    return Ok(Some(vec![batch]));
-                }
-            }
-        }
-
-        // --- PATTERN 7: Value Range Scan (AvtIndex) ---
-        // Match [:find ?e :where [?e :attr ?v] [(>= ?v 100)] [(<= ?v 200)]]
-        if ast.find.len() == 1
-            && !ast.where_clauses.is_empty()
-            && let crate::ast::FindSpec::Variable(find_var) = &ast.find[0]
-        {
-            let mut dp_clause = None;
-            let mut funcs = Vec::new();
-            let mut is_valid = true;
-
-            for clause in &ast.where_clauses {
-                match clause {
-                    crate::ast::WhereClause::DataPattern {
-                        e,
-                        a,
-                        v,
-                        tx: None,
-                        op: None,
-                    } => {
-                        if dp_clause.is_none() {
-                            dp_clause = Some((e, a, v));
-                        } else {
-                            is_valid = false;
-                        }
-                    }
-                    crate::ast::WhereClause::Function {
-                        fn_name,
-                        args,
-                        binding: None,
-                    } => {
-                        funcs.push((fn_name, args));
-                    }
-                    _ => is_valid = false,
-                }
-            }
-
-            if is_valid
-                && !funcs.is_empty()
-                && let Some((
-                    crate::ast::Term::Variable(e_var),
-                    crate::ast::Term::Keyword(a_ident),
-                    crate::ast::Term::Variable(v_var),
-                )) = dp_clause
-                && (find_var == v_var || find_var == e_var)
-            {
-                let mut v_min = 0u64;
-                let mut v_max = u64::MAX;
-                let mut bounds_applied = false;
-                let mut has_numeric_bound = false;
-                let mut str_bounds: Vec<(&str, &str)> = Vec::new();
-
-                for (fn_name, args) in funcs {
-                    if args.len() == 2
-                        && let crate::ast::Term::Variable(arg_var) = &args[0]
-                        && arg_var == v_var
-                    {
-                        match &args[1] {
-                            crate::ast::Term::Integer(i) => {
-                                let lim = crate::page::encode_i64(*i);
-                                match fn_name.as_str() {
-                                    ">" => v_min = v_min.max(lim.saturating_add(1)),
-                                    ">=" => v_min = v_min.max(lim),
-                                    "<" => v_max = v_max.min(lim.saturating_sub(1)),
-                                    "<=" => v_max = v_max.min(lim),
-                                    _ => is_valid = false,
-                                }
-                                has_numeric_bound = true;
-                                bounds_applied = true;
-                            }
-                            crate::ast::Term::Float(f) => {
-                                let lim = crate::page::encode_f64(*f);
-                                match fn_name.as_str() {
-                                    ">" => v_min = v_min.max(lim.saturating_add(1)),
-                                    ">=" => v_min = v_min.max(lim),
-                                    "<" => v_max = v_max.min(lim.saturating_sub(1)),
-                                    "<=" => v_max = v_max.min(lim),
-                                    _ => is_valid = false,
-                                }
-                                has_numeric_bound = true;
-                                bounds_applied = true;
-                            }
-                            crate::ast::Term::String(s) => {
-                                let lim = crate::page::encode_bytes_prefix(s.as_bytes());
-                                match fn_name.as_str() {
-                                    ">" | ">=" => v_min = v_min.max(lim),
-                                    "<" | "<=" => v_max = v_max.min(lim),
-                                    _ => is_valid = false,
-                                }
-                                str_bounds.push((fn_name.as_str(), s.as_str()));
-                                bounds_applied = true;
-                            }
-                            _ => is_valid = false,
-                        }
-                    } else {
-                        is_valid = false;
-                    }
-                }
-
-                if has_numeric_bound && !str_bounds.is_empty() {
-                    is_valid = false;
-                }
-
-                if is_valid
-                    && bounds_applied
-                    && let Some(a_id) = view.schema.get_id(a_ident)
-                    && !view.is_attr_dirty(a_id)
-                    && (find_var == e_var || !is_card_many(a_id))
-                {
-                    let candidate_ids = view.avt_index.range_scan(a_id, v_min, v_max)?;
-                    if candidate_ids.is_empty() {
-                        return Ok(Some(vec![]));
-                    }
-
-                    let clean_var = find_var.replace("?", "");
-
-                    let (field, array) = if !str_bounds.is_empty() {
-                        let mut matched_e = Vec::new();
-                        let mut matched_v = Vec::new();
-
-                        for e_id in candidate_ids {
-                            if let Some(Value::String(val_str)) = view.now_index.get(e_id, a_id)? {
-                                let passes = str_bounds.iter().all(|(op, bound)| match *op {
-                                    ">" => val_str.as_str() > *bound,
-                                    ">=" => val_str.as_str() >= *bound,
-                                    "<" => val_str.as_str() < *bound,
-                                    "<=" => val_str.as_str() <= *bound,
-                                    _ => false,
-                                });
-                                if passes {
-                                    matched_e.push(e_id);
-                                    if find_var != e_var {
-                                        matched_v.push(Value::String(val_str));
-                                    }
-                                }
-                            }
-                        }
-
-                        if matched_e.is_empty() {
-                            return Ok(Some(vec![]));
-                        }
-
-                        if find_var == e_var {
-                            (
-                                arrow::datatypes::Field::new(
-                                    &clean_var,
-                                    arrow::datatypes::DataType::UInt64,
-                                    true,
-                                ),
-                                Arc::new(arrow::array::UInt64Array::from(matched_e))
-                                    as Arc<dyn arrow::array::Array>,
-                            )
-                        } else {
-                            Self::vals_to_arrow_column(&clean_var, &matched_v)
-                        }
-                    } else if find_var == e_var {
-                        (
-                            arrow::datatypes::Field::new(
-                                &clean_var,
-                                arrow::datatypes::DataType::UInt64,
-                                true,
-                            ),
-                            Arc::new(arrow::array::UInt64Array::from(candidate_ids))
-                                as Arc<dyn arrow::array::Array>,
-                        )
-                    } else {
-                        let mut v_vec = Vec::with_capacity(candidate_ids.len());
-                        for e_id in candidate_ids {
-                            if let Some(val) = view.now_index.get(e_id, a_id)? {
-                                v_vec.push(val);
-                            }
-                        }
-                        Self::vals_to_arrow_column(&clean_var, &v_vec)
-                    };
-
-                    let schema = Arc::new(arrow::datatypes::Schema::new(vec![field]));
-                    let batch =
-                        RecordBatch::try_new(schema, vec![array]).map_err(MesoError::Arrow)?;
-                    return Ok(Some(vec![batch]));
-                }
-            }
-        }
-
-        Ok(None)
-    }
-
-    fn val_to_arrow_column(
-        name: &str,
-        val: &Value,
-    ) -> (arrow::datatypes::Field, Arc<dyn arrow::array::Array>) {
-        match val {
-            Value::String(s) => (
-                arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Utf8, true),
-                Arc::new(arrow::array::StringArray::from(vec![s.clone()])),
-            ),
-            Value::Int64(i) => (
-                arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Int64, true),
-                Arc::new(arrow::array::Int64Array::from(vec![*i])),
-            ),
-            Value::Float64(f) => (
-                arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Float64, true),
-                Arc::new(arrow::array::Float64Array::from(vec![*f])),
-            ),
-            Value::Boolean(b) => (
-                arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Boolean, true),
-                Arc::new(arrow::array::BooleanArray::from(vec![*b])),
-            ),
-            Value::Ref(r) => (
-                arrow::datatypes::Field::new(name, arrow::datatypes::DataType::UInt64, true),
-                Arc::new(arrow::array::UInt64Array::from(vec![*r])),
-            ),
-            Value::Timestamp(t) => (
-                arrow::datatypes::Field::new(
-                    name,
-                    arrow::datatypes::DataType::Timestamp(
-                        arrow::datatypes::TimeUnit::Microsecond,
-                        None,
-                    ),
-                    true,
-                ),
-                Arc::new(arrow::array::TimestampMicrosecondArray::from(vec![*t])),
-            ),
-            Value::Uuid(u) => {
-                let uuid_str = format!(
-                    "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                    u[0],
-                    u[1],
-                    u[2],
-                    u[3],
-                    u[4],
-                    u[5],
-                    u[6],
-                    u[7],
-                    u[8],
-                    u[9],
-                    u[10],
-                    u[11],
-                    u[12],
-                    u[13],
-                    u[14],
-                    u[15]
-                );
-                (
-                    arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Utf8, true),
-                    Arc::new(arrow::array::StringArray::from(vec![uuid_str])),
-                )
-            }
-        }
-    }
-
-    fn vals_to_arrow_column(
-        name: &str,
-        vals: &[Value],
-    ) -> (arrow::datatypes::Field, Arc<dyn arrow::array::Array>) {
-        if vals.is_empty() {
-            return (
-                arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Utf8, true),
-                Arc::new(arrow::array::StringArray::from(Vec::<String>::new())),
-            );
-        }
-        match &vals[0] {
-            Value::String(_) => {
-                let vec: Vec<String> = vals
-                    .iter()
-                    .map(|v| {
-                        if let Value::String(s) = v {
-                            s.clone()
-                        } else {
-                            "".to_string()
-                        }
-                    })
-                    .collect();
-                (
-                    arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Utf8, true),
-                    Arc::new(arrow::array::StringArray::from(vec)),
-                )
-            }
-            Value::Int64(_) => {
-                let vec: Vec<i64> = vals
-                    .iter()
-                    .map(|v| if let Value::Int64(i) = v { *i } else { 0 })
-                    .collect();
-                (
-                    arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Int64, true),
-                    Arc::new(arrow::array::Int64Array::from(vec)),
-                )
-            }
-            Value::Float64(_) => {
-                let vec: Vec<f64> = vals
-                    .iter()
-                    .map(|v| if let Value::Float64(f) = v { *f } else { 0.0 })
-                    .collect();
-                (
-                    arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Float64, true),
-                    Arc::new(arrow::array::Float64Array::from(vec)),
-                )
-            }
-            Value::Boolean(_) => {
-                let vec: Vec<bool> = vals
-                    .iter()
-                    .map(|v| if let Value::Boolean(b) = v { *b } else { false })
-                    .collect();
-                (
-                    arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Boolean, true),
-                    Arc::new(arrow::array::BooleanArray::from(vec)),
-                )
-            }
-            Value::Ref(_) => {
-                let vec: Vec<u64> = vals
-                    .iter()
-                    .map(|v| if let Value::Ref(r) = v { *r } else { 0 })
-                    .collect();
-                (
-                    arrow::datatypes::Field::new(name, arrow::datatypes::DataType::UInt64, true),
-                    Arc::new(arrow::array::UInt64Array::from(vec)),
-                )
-            }
-            Value::Timestamp(_) => {
-                let vec: Vec<i64> = vals
-                    .iter()
-                    .map(|v| if let Value::Timestamp(t) = v { *t } else { 0 })
-                    .collect();
-                (
-                    arrow::datatypes::Field::new(
-                        name,
-                        arrow::datatypes::DataType::Timestamp(
-                            arrow::datatypes::TimeUnit::Microsecond,
-                            None,
-                        ),
-                        true,
-                    ),
-                    Arc::new(arrow::array::TimestampMicrosecondArray::from(vec)),
-                )
-            }
-            Value::Uuid(_) => {
-                let vec: Vec<String> = vals.iter().map(|v| if let Value::Uuid(u) = v { format!("{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]) } else { "".to_string() }).collect();
-                (
-                    arrow::datatypes::Field::new(name, arrow::datatypes::DataType::Utf8, true),
-                    Arc::new(arrow::array::StringArray::from(vec)),
-                )
-            }
-        }
-    }
-
+    /// Executes a Datalog query against the latest [`WorldView`] and returns raw Arrow `RecordBatch`es.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::ParseError`], [`MesoError::InvalidQuery`], [`MesoError::PlanError`],
+    /// [`MesoError::Arrow`], [`MesoError::Parquet`], or [`MesoError::Io`] on failure.
     pub async fn query(&self, query_str: &str) -> Result<Vec<RecordBatch>> {
         self.query_with_options(query_str, QueryOptions::default())
             .await
     }
 
+    /// Executes a Datalog query with explicit [`QueryOptions`] (bitemporal coordinates, rules, inputs, and history mode).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::ParseError`], [`MesoError::InvalidQuery`], [`MesoError::PlanError`],
+    /// [`MesoError::Arrow`], [`MesoError::Parquet`], or [`MesoError::Io`] on failure.
     pub async fn query_with_options(
         &self,
         query_str: &str,
         options: QueryOptions,
     ) -> Result<Vec<RecordBatch>> {
-        let ast = parser::parse_query(query_str)?;
-        let view = { self.world_view.read().clone() };
-
-        // --- FAST PATH ROUTER ---
-        if let Some(fast_result) = self.try_fast_path(&ast, &options, &view)? {
-            return Ok(fast_result);
-        }
-
-        let ctx = SessionContext::new();
-        let ruleset = if let Some(r) = &options.rules {
-            Some(parser::parse_ruleset(r)?)
-        } else {
-            None
-        };
-
-        let arrow_schema = view.ram_batches.first().unwrap().1.schema();
-        let pq_options =
-            datafusion::prelude::ParquetReadOptions::default().schema(arrow_schema.as_ref());
-
-        // 1. Read Physical Isolated Streams from the atomic WorldView manifest
-        let compacted_paths: Vec<String> = view
-            .compacted_files
-            .iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
-        let volatile_paths: Vec<String> = view
-            .volatile_files
-            .iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
-
-        if !compacted_paths.is_empty() {
-            let df = ctx
-                .read_parquet(compacted_paths, pq_options.clone())
-                .await?;
-            ctx.register_table("compacted_datoms", df.into_view())?;
-        } else {
-            let provider = datafusion::datasource::memory::MemTable::try_new(
-                arrow_schema.clone(),
-                vec![vec![arrow::record_batch::RecordBatch::new_empty(
-                    arrow_schema.clone(),
-                )]],
-            )
-            .unwrap();
-            ctx.register_table("compacted_datoms", Arc::new(provider))?;
-        }
-
-        if !volatile_paths.is_empty() {
-            let df = ctx.read_parquet(volatile_paths, pq_options.clone()).await?;
-            ctx.register_table("volatile_parquet", df.into_view())?;
-        } else {
-            let provider = datafusion::datasource::memory::MemTable::try_new(
-                arrow_schema.clone(),
-                vec![vec![arrow::record_batch::RecordBatch::new_empty(
-                    arrow_schema.clone(),
-                )]],
-            )
-            .unwrap();
-            ctx.register_table("volatile_parquet", Arc::new(provider))?;
-        }
-
-        let mut ram_vec: Vec<RecordBatch> = view
-            .ram_batches
-            .iter()
-            .map(|(_, b)| b.clone())
-            .filter(|b| b.num_rows() > 0)
-            .collect();
-
-        if ram_vec.is_empty() {
-            ram_vec.push(arrow::record_batch::RecordBatch::new_empty(
-                arrow_schema.clone(),
-            ));
-        }
-
-        let ram_provider =
-            datafusion::datasource::memory::MemTable::try_new(arrow_schema.clone(), vec![ram_vec])
-                .unwrap();
-
-        ctx.register_table("ram_datoms", Arc::new(ram_provider))?;
-
-        let df_vol = ctx
-            .sql("SELECT * FROM volatile_parquet UNION ALL SELECT * FROM ram_datoms")
-            .await?;
-
-        ctx.register_table("volatile_datoms", df_vol.into_view())?;
-
-        // 2. The Vectorized Option A SQL Router
-        let resolved_sql = if options.history {
-            // History queries bypass window groupings entirely to stream the raw, unadulterated audit trail.
-            r#"
-            WITH raw_combined AS (
-                SELECT * FROM compacted_datoms UNION ALL SELECT * FROM volatile_datoms
-            ),
-            reconstructed_retractions AS (
-                SELECT e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, t, false as op, valid_to as valid_from, (CASE WHEN false THEN valid_to ELSE NULL END) as next_from, valid_to
-                FROM compacted_datoms WHERE op = true AND CAST(valid_to AS BIGINT) < 9223372036854775807
-            )
-            SELECT e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, t, op, valid_from, (CASE WHEN false THEN valid_from ELSE NULL END) as next_from, valid_to FROM raw_combined
-            UNION ALL
-            SELECT * FROM reconstructed_retractions
-            "#.to_string()
-        } else {
-            // Dynamically construct time filters to safely evaluate 'current state' vs 'past state'
-            let t = options.as_of.unwrap_or(i64::MAX);
-            let (vol_filter, active_vol_filter, comp_filter) = match options.as_of {
-                Some(_) => (
-                    format!("WHERE CAST(valid_from AS BIGINT) <= {t}"),
-                    format!(
-                        "AND CAST(valid_from AS BIGINT) <= {t} AND CAST(COALESCE(next_from, valid_to) AS BIGINT) >= {t}"
-                    ),
-                    format!(
-                        "AND CAST(c.valid_from AS BIGINT) <= {t} AND CAST(c.valid_to AS BIGINT) >= {t}"
-                    ),
-                ),
-                None => (
-                    "".to_string(),
-                    "AND next_from IS NULL".to_string(),
-                    "AND CAST(c.valid_to AS BIGINT) = 9223372036854775807".to_string(),
-                ),
-            };
-
-            let many_attr_ids = view.schema.many_attribute_ids();
-            if many_attr_ids.is_empty() {
-                format!(
-                    r#"
-                    WITH
-                    volatile_filtered AS (
-                        SELECT * FROM volatile_datoms {vol_filter}
-                    ),
-                    volatile_bounds AS (
-                        SELECT *, LEAD(valid_from) OVER (PARTITION BY e, a ORDER BY valid_from ASC, t ASC, op ASC) as next_from
-                        FROM volatile_filtered
-                    ),
-                    active_volatile AS (
-                        SELECT e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, t, op, valid_from, next_from, COALESCE(next_from, valid_to) as valid_to
-                        FROM volatile_bounds
-                        WHERE op = true {active_vol_filter}
-                    ),
-                    volatile_mask AS (
-                        SELECT DISTINCT e, a FROM volatile_filtered
-                    ),
-                    surviving_compacted AS (
-                        SELECT c.e, c.a, c.v_bool, c.v_int, c.v_float, c.v_str, c.v_ref, c.v_time, c.v_uuid, c.t, c.op, c.valid_from, (CASE WHEN false THEN c.valid_from ELSE NULL END) as next_from, c.valid_to
-                        FROM compacted_datoms c
-                        WHERE c.op = true {comp_filter}
-                          AND NOT EXISTS (SELECT 1 FROM volatile_mask m WHERE m.e = c.e AND m.a = c.a)
-                    )
-                    SELECT * FROM surviving_compacted
-                    UNION ALL
-                    SELECT * FROM active_volatile
-                    "#
-                )
-            } else {
-                let in_list = many_attr_ids
-                    .iter()
-                    .map(|id| id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(
-                    r#"
-                    WITH
-                    volatile_filtered AS (
-                        SELECT * FROM volatile_datoms {vol_filter}
-                    ),
-                    volatile_bounds AS (
-                        SELECT *,
-                            CASE WHEN a IN ({in_list}) THEN
-                                LEAD(valid_from) OVER (
-                                    PARTITION BY e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid
-                                    ORDER BY valid_from ASC, t ASC, op ASC
-                                )
-                            ELSE
-                                LEAD(valid_from) OVER (
-                                    PARTITION BY e, a
-                                    ORDER BY valid_from ASC, t ASC, op ASC
-                                )
-                            END as next_from
-                        FROM volatile_filtered
-                    ),
-                    active_volatile AS (
-                        SELECT e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid, t, op, valid_from, next_from, COALESCE(next_from, valid_to) as valid_to
-                        FROM volatile_bounds
-                        WHERE op = true {active_vol_filter}
-                    ),
-                    volatile_mask_one AS (
-                        SELECT DISTINCT e, a FROM volatile_filtered WHERE a NOT IN ({in_list})
-                    ),
-                    volatile_mask_many AS (
-                        SELECT DISTINCT e, a, v_bool, v_int, v_float, v_str, v_ref, v_time, v_uuid
-                        FROM volatile_filtered WHERE a IN ({in_list})
-                    ),
-                    surviving_compacted AS (
-                        SELECT c.e, c.a, c.v_bool, c.v_int, c.v_float, c.v_str, c.v_ref, c.v_time, c.v_uuid, c.t, c.op, c.valid_from, (CASE WHEN false THEN c.valid_from ELSE NULL END) as next_from, c.valid_to
-                        FROM compacted_datoms c
-                        WHERE c.op = true {comp_filter}
-                          AND (
-                              (c.a NOT IN ({in_list}) AND NOT EXISTS (SELECT 1 FROM volatile_mask_one m WHERE m.e = c.e AND m.a = c.a))
-                              OR
-                              (c.a IN ({in_list}) AND NOT EXISTS (
-                                  SELECT 1 FROM volatile_mask_many m
-                                  WHERE m.e = c.e AND m.a = c.a
-                                    AND (m.v_bool = c.v_bool OR (m.v_bool IS NULL AND c.v_bool IS NULL))
-                                    AND (m.v_int = c.v_int OR (m.v_int IS NULL AND c.v_int IS NULL))
-                                    AND (m.v_float = c.v_float OR (m.v_float IS NULL AND c.v_float IS NULL))
-                                    AND (m.v_str = c.v_str OR (m.v_str IS NULL AND c.v_str IS NULL))
-                                    AND (m.v_ref = c.v_ref OR (m.v_ref IS NULL AND c.v_ref IS NULL))
-                                    AND (m.v_time = c.v_time OR (m.v_time IS NULL AND c.v_time IS NULL))
-                                    AND (m.v_uuid = c.v_uuid OR (m.v_uuid IS NULL AND c.v_uuid IS NULL))
-                              ))
-                          )
-                    )
-                    SELECT * FROM surviving_compacted
-                    UNION ALL
-                    SELECT * FROM active_volatile
-                    "#
-                )
-            }
-        };
-
-        let resolved_df = ctx
-            .sql(&resolved_sql)
-            .await
-            .map_err(MesoError::DataFusion)?;
-        ctx.register_table("resolved_datoms", resolved_df.into_view())?;
-
-        let planner = QueryPlanner::new(
-            &ctx,
-            &view,
-            "resolved_datoms",
-            options.format.clone(),
-            options.as_of,
-            ruleset,
-            &options.inputs,
-        );
-
-        let final_df = planner.plan(&ast).await?;
-
-        // Explicit error propagation to prevent silent failures
-        let batches = final_df.collect().await.map_err(MesoError::DataFusion)?;
-        Ok(batches)
+        let view = Arc::clone(&self.world_view.read());
+        execute_query_on_view(&view, query_str, options).await
     }
 
+    /// Builds and formats the chosen logical and physical execution plan without executing scans.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::ParseError`], [`MesoError::InvalidQuery`], or [`MesoError::PlanError`]
+    /// if the query or ruleset cannot be parsed or planned.
+    pub fn explain(&self, query_str: &str, options: QueryOptions) -> Result<String> {
+        let view = Arc::clone(&self.world_view.read());
+        explain_query_on_view(&view, query_str, options)
+    }
+
+    /// Executes a Datalog query and materializes results as native Rust `HashMap<String, Value>` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query`].
     pub async fn query_native(
         &self,
         query_str: &str,
@@ -1711,6 +2370,11 @@ impl MesoDb {
         formatter::to_native(&batches)
     }
 
+    /// Executes a Datalog query with [`QueryOptions`] and materializes results as native Rust `HashMap<String, Value>` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query_with_options`].
     pub async fn query_native_with_options(
         &self,
         query_str: &str,
@@ -1720,6 +2384,11 @@ impl MesoDb {
         formatter::to_native(&batches)
     }
 
+    /// Executes a Datalog query and serializes results directly to a JSON string.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query_with_options`].
     pub async fn query_json(&self, query_str: &str) -> Result<String> {
         let ast = parser::parse_query(query_str)?;
         let opts = QueryOptions {
@@ -1727,9 +2396,14 @@ impl MesoDb {
             ..Default::default()
         };
         let batches = self.query_with_options(query_str, opts).await?;
-        Ok(formatter::to_json_string(&batches, &ast.find))
+        Ok(formatter::to_json_string_for_query(&batches, &ast))
     }
 
+    /// Executes a Datalog query with [`QueryOptions`] and serializes results directly to a JSON string.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query_with_options`].
     pub async fn query_json_with_options(
         &self,
         query_str: &str,
@@ -1738,9 +2412,34 @@ impl MesoDb {
         let ast = parser::parse_query(query_str)?;
         options.format = OutputFormat::Json; // Enforce JSON for this pipeline
         let batches = self.query_with_options(query_str, options).await?;
-        Ok(formatter::to_json_string(&batches, &ast.find))
+        Ok(formatter::to_json_string_for_query(&batches, &ast))
     }
 
+    /// Executes a Datalog query and serializes results directly to an EDN string.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query_with_options`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let rt = tokio::runtime::Runtime::new()?;
+    /// # rt.block_on(async {
+    /// use mesodb_core::{Config, MesoDb, SchemaMap};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let db = MesoDb::open(dir.path().join("q.db"), SchemaMap::new(), Config::embedded())?;
+    /// db.transact_edn(r#"[[:db/add 1 :user/name "Alice"]]"#).await?;
+    ///
+    /// let edn = db.query_edn("[:find ?n . :where [1 :user/name ?n]]").await?;
+    /// assert_eq!(edn, r#""Alice""#);
+    /// db.shutdown().await?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # })
+    /// # }
+    /// ```
     pub async fn query_edn(&self, query_str: &str) -> Result<String> {
         let ast = parser::parse_query(query_str)?;
         let opts = QueryOptions {
@@ -1748,9 +2447,14 @@ impl MesoDb {
             ..Default::default()
         };
         let batches = self.query_with_options(query_str, opts).await?;
-        Ok(formatter::to_edn_string(&batches, &ast.find))
+        Ok(formatter::to_edn_string_for_query(&batches, &ast))
     }
 
+    /// Executes a Datalog query with [`QueryOptions`] and serializes results directly to an EDN string.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query_with_options`].
     pub async fn query_edn_with_options(
         &self,
         query_str: &str,
@@ -1759,13 +2463,18 @@ impl MesoDb {
         let ast = parser::parse_query(query_str)?;
         options.format = OutputFormat::Edn; // Enforce EDN for this pipeline
         let batches = self.query_with_options(query_str, options).await?;
-        Ok(formatter::to_edn_string(&batches, &ast.find))
+        Ok(formatter::to_edn_string_for_query(&batches, &ast))
     }
 
     // =====================================================================
     // HISTORY API PIPELINE
     // =====================================================================
 
+    /// Executes a full-history Datalog query (returning both assertions and retractions) as Arrow `RecordBatch`es.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query_with_options`].
     pub async fn history(&self, query_str: &str) -> Result<Vec<RecordBatch>> {
         self.query_with_options(
             query_str,
@@ -1777,6 +2486,11 @@ impl MesoDb {
         .await
     }
 
+    /// Executes a full-history Datalog query and materializes results as native Rust `HashMap<String, Value>` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::history`].
     pub async fn history_native(
         &self,
         query_str: &str,
@@ -1785,6 +2499,11 @@ impl MesoDb {
         formatter::to_native(&batches)
     }
 
+    /// Executes a full-history Datalog query and serializes results directly to a JSON string.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query_with_options`].
     pub async fn history_json(&self, query_str: &str) -> Result<String> {
         let ast = parser::parse_query(query_str)?;
         let opts = QueryOptions {
@@ -1793,9 +2512,14 @@ impl MesoDb {
             ..Default::default()
         };
         let batches = self.query_with_options(query_str, opts).await?;
-        Ok(formatter::to_json_string(&batches, &ast.find))
+        Ok(formatter::to_json_string_for_query(&batches, &ast))
     }
 
+    /// Executes a full-history Datalog query and serializes results directly to an EDN string.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query_with_options`].
     pub async fn history_edn(&self, query_str: &str) -> Result<String> {
         let ast = parser::parse_query(query_str)?;
         let opts = QueryOptions {
@@ -1804,38 +2528,15 @@ impl MesoDb {
             ..Default::default()
         };
         let batches = self.query_with_options(query_str, opts).await?;
-        Ok(formatter::to_edn_string(&batches, &ast.find))
+        Ok(formatter::to_edn_string_for_query(&batches, &ast))
     }
 
-    fn seal_pending_flush(&self) -> Result<Option<FlushPayload>> {
-        let batches = {
-            let mut pending = self.pending_flush.lock();
-            if pending.batches.is_empty() {
-                return Ok(None);
-            }
-            pending.rows = 0;
-            pending.bytes = 0;
-            std::mem::take(&mut pending.batches)
-        };
-
-        let max_tx_id = batches.last().map_or(0, |(id, _)| *id);
-        let evict_tx_ids: Vec<u64> = batches.iter().map(|(id, _)| *id).collect();
-        let coalesced = if batches.len() == 1 {
-            batches.into_iter().next().unwrap().1
-        } else {
-            let schema = batches[0].1.schema();
-            let raw_batches: Vec<RecordBatch> = batches.into_iter().map(|(_, b)| b).collect();
-            arrow::compute::concat_batches(&schema, &raw_batches).map_err(MesoError::Arrow)?
-        };
-
-        Ok(Some(FlushPayload {
-            max_tx_id,
-            evict_tx_ids,
-            batch: coalesced,
-        }))
-    }
-
-    /// Forces all pending RAM batches to flush to disk and updates Tier-1/2/3 indexes.
+    /// Flushes all pending RAM batches to Parquet and updates all Tier-1 quartet `B+Tree` indexes and [`BitmapStore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Serialization`] if the background worker has disconnected, or any
+    /// [`MesoError::Io`] / [`MesoError::Parquet`] / [`MesoError::Arrow`] error encountered during flush.
     pub async fn flush(&self) -> Result<()> {
         let payload = self.seal_pending_flush()?;
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -1852,7 +2553,12 @@ impl MesoDb {
             .map_err(|_| MesoError::Serialization("Background flush aborted".into()))?
     }
 
-    /// Flushes any pending RAM batches and runs Option A bitemporal compaction on volatile Parquet files.
+    /// Flushes pending RAM batches and runs bitemporal compaction across volatile and compacted Parquet files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Serialization`] if the background worker has disconnected, or any
+    /// [`MesoError::Io`] / [`MesoError::Parquet`] / [`MesoError::Arrow`] error encountered during compaction.
     pub async fn compact(&self) -> Result<()> {
         self.flush().await?;
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -1866,7 +2572,11 @@ impl MesoDb {
             .map_err(|_| MesoError::Serialization("Background compaction aborted".into()))?
     }
 
-    /// Flushes all pending data and cleanly terminates the background worker.
+    /// Flushes all pending data and cleanly terminates the background worker and WAL flusher.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error encountered while flushing pending RAM batches prior to shutdown.
     pub async fn shutdown(&self) -> Result<()> {
         self.flush().await?;
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -1878,3347 +2588,1185 @@ impl MesoDb {
         {
             let _ = ack_rx.await;
         }
+        let mut tx = self.transactor.lock().await;
+        tx.wal.shutdown().await;
         Ok(())
+    }
+
+    fn seal_pending_flush(&self) -> Result<Option<FlushPayload>> {
+        Self::seal_pending_flush_from(&self.pending_flush)
+    }
+
+    fn seal_pending_flush_from(
+        pending_flush: &parking_lot::Mutex<PendingFlush>,
+    ) -> Result<Option<FlushPayload>> {
+        let batches = {
+            let mut pending = pending_flush.lock();
+            if pending.batches.is_empty() {
+                return Ok(None);
+            }
+            pending.rows = 0;
+            pending.bytes = 0;
+            std::mem::take(&mut pending.batches)
+        };
+
+        Self::seal_batches(batches).map(Some)
+    }
+
+    fn filter_batch_by_evictions(
+        batch: &RecordBatch,
+        evicted_cutoffs: &AHashMap<EntityId, u64>,
+    ) -> Result<RecordBatch> {
+        if batch.num_rows() == 0 || evicted_cutoffs.is_empty() {
+            return Ok(batch.clone());
+        }
+        let rows = crate::storage::decode_batch_rows(batch)?;
+        let mut memtable = MemTable::new(rows.len());
+        for row in rows {
+            let e_evicted = evicted_cutoffs
+                .get(&row.e)
+                .is_some_and(|&cutoff| row.t < cutoff);
+            let ref_evicted = match row.v {
+                Value::Ref(r) => evicted_cutoffs
+                    .get(&r)
+                    .is_some_and(|&cutoff| row.t < cutoff),
+                _ => false,
+            };
+            if !e_evicted && !ref_evicted {
+                memtable.append(row.into_datom());
+            }
+        }
+        memtable.finish()
+    }
+
+    /// Physically erases all traces of `entity_id` (and incoming references pointing to it) across every storage tier.
+    ///
+    /// Scrubs the WAL, in-memory [`Transactor`] validation indexes, Tier-1 quartet `B+Tree`s,
+    /// [`BitmapStore`], `now_vt.idx`, and all Parquet files (including retraction sidecars).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Serialization`] if the background worker has disconnected, or any
+    /// [`MesoError::Io`] / [`MesoError::Parquet`] / [`MesoError::Arrow`] error encountered during scrubbing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let rt = tokio::runtime::Runtime::new()?;
+    /// # rt.block_on(async {
+    /// use mesodb_core::{Config, MesoDb, SchemaMap};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let db = MesoDb::open(dir.path().join("evict.db"), SchemaMap::new(), Config::embedded())?;
+    /// db.transact_edn(r#"[[:db/add 1 :user/name "Alice"]]"#).await?;
+    /// db.evict(1).await?;
+    ///
+    /// let edn = db.query_edn("[:find ?n :where [1 :user/name ?n]]").await?;
+    /// assert_eq!(edn, "[]");
+    /// db.shutdown().await?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # })
+    /// # }
+    /// ```
+    pub async fn evict(&self, entity_id: EntityId) -> Result<()> {
+        self.flush().await?;
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        self.flush_tx
+            .send(WorkerCommand::Evict {
+                entity_id,
+                ack: ack_tx,
+            })
+            .await
+            .map_err(|_| MesoError::Serialization("Background worker disconnected".into()))?;
+
+        ack_rx
+            .await
+            .map_err(|_| MesoError::Serialization("Background eviction aborted".into()))?
+    }
+
+    fn seal_batches(batches: Vec<(u64, RecordBatch)>) -> Result<FlushPayload> {
+        let max_tx_id = batches.last().map_or(0, |(id, _)| *id);
+        let evict_tx_ids: Vec<u64> = batches.iter().map(|(id, _)| *id).collect();
+        let coalesced = if batches.len() == 1 {
+            batches
+                .into_iter()
+                .next()
+                .map(|(_, b)| b)
+                .ok_or_else(|| MesoError::Serialization("Empty sealed batch list".into()))?
+        } else {
+            let schema = batches[0].1.schema();
+            let raw_batches: Vec<RecordBatch> = batches.into_iter().map(|(_, b)| b).collect();
+            arrow::compute::concat_batches(&schema, &raw_batches).map_err(MesoError::Arrow)?
+        };
+
+        Ok(FlushPayload {
+            max_tx_id,
+            evict_tx_ids,
+            batch: coalesced,
+        })
     }
 }
 
+/// Zero-IO speculative database fork produced by [`MesoDb::with`] or [`SpeculativeDb::with`].
+///
+/// Queries executed against a [`SpeculativeDb`] observe the speculative transaction layered over
+/// the parent [`WorldView`] without affecting the live database or writing to disk.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let rt = tokio::runtime::Runtime::new()?;
+/// # rt.block_on(async {
+/// use mesodb_core::{Config, MesoDb, SchemaMap};
+///
+/// let dir = tempfile::tempdir()?;
+/// let db = MesoDb::open(dir.path().join("fork.db"), SchemaMap::new(), Config::embedded())?;
+/// let spec = db.with_edn(r#"[[:db/add 1 :user/name "Speculative"]]"#)?;
+///
+/// let edn = spec.query_edn("[:find ?n . :where [1 :user/name ?n]]").await?;
+/// assert_eq!(edn, r#""Speculative""#);
+/// db.shutdown().await?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// # })
+/// # }
+/// ```
 #[derive(Clone)]
+pub struct SpeculativeDb {
+    /// Immutable speculative [`WorldView`] containing the forked `RamOverlay` and `ram_batches`.
+    pub view: Arc<WorldView>,
+    /// Transaction report generated for the speculative transaction.
+    pub tx_report: TxReport,
+}
+
+impl SpeculativeDb {
+    /// Chains another zero-IO speculative transaction on top of this speculative snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns any planning, type, uniqueness, or CAS validation error that would occur in a live transaction.
+    pub fn with(&self, ops: Vec<TxOp>) -> Result<SpeculativeDb> {
+        let now = self.view.next_speculative_timestamp();
+        self.view.with_ops(ops, now)
+    }
+
+    /// Chains a zero-IO speculative transaction at an explicit transaction timestamp `custom_now` (Unix microseconds).
+    ///
+    /// # Errors
+    ///
+    /// Returns any planning, type, uniqueness, or CAS validation error that would occur in a live transaction.
+    pub fn with_at(&self, ops: Vec<TxOp>, custom_now: i64) -> Result<SpeculativeDb> {
+        self.view.with_ops(ops, custom_now)
+    }
+
+    /// Chains a zero-IO speculative EDN transaction on top of this speculative snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Serialization`] if `edn` is malformed, or any validation error from [`SpeculativeDb::with`].
+    pub fn with_edn(&self, edn: &str) -> Result<SpeculativeDb> {
+        let ops = parse_transaction_ops(edn)?;
+        self.with(ops)
+    }
+
+    /// Executes a Datalog query against this speculative snapshot and returns Arrow `RecordBatch`es.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::ParseError`], [`MesoError::InvalidQuery`], [`MesoError::PlanError`],
+    /// [`MesoError::Arrow`], [`MesoError::Parquet`], or [`MesoError::Io`] on failure.
+    pub async fn query(&self, query_str: &str) -> Result<Vec<RecordBatch>> {
+        self.query_with_options(query_str, QueryOptions::default())
+            .await
+    }
+
+    /// Executes a Datalog query against this speculative snapshot with explicit [`QueryOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::ParseError`], [`MesoError::InvalidQuery`], [`MesoError::PlanError`],
+    /// [`MesoError::Arrow`], [`MesoError::Parquet`], or [`MesoError::Io`] on failure.
+    pub async fn query_with_options(
+        &self,
+        query_str: &str,
+        options: QueryOptions,
+    ) -> Result<Vec<RecordBatch>> {
+        execute_query_on_view(&self.view, query_str, options).await
+    }
+
+    /// Builds and formats the logical and physical execution plan against this speculative snapshot without executing scans.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::ParseError`], [`MesoError::InvalidQuery`], or [`MesoError::PlanError`]
+    /// if the query or ruleset cannot be parsed or planned.
+    pub fn explain(&self, query_str: &str, options: QueryOptions) -> Result<String> {
+        explain_query_on_view(&self.view, query_str, options)
+    }
+
+    /// Executes a Datalog query against this speculative snapshot and returns native Rust `HashMap<String, Value>` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query`].
+    pub async fn query_native(
+        &self,
+        query_str: &str,
+    ) -> Result<Vec<std::collections::HashMap<String, Value>>> {
+        let batches = self.query(query_str).await?;
+        formatter::to_native(&batches)
+    }
+
+    /// Executes a Datalog query with [`QueryOptions`] against this speculative snapshot and returns native Rust rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query_with_options`].
+    pub async fn query_native_with_options(
+        &self,
+        query_str: &str,
+        options: QueryOptions,
+    ) -> Result<Vec<std::collections::HashMap<String, Value>>> {
+        let batches = self.query_with_options(query_str, options).await?;
+        formatter::to_native(&batches)
+    }
+
+    /// Executes a Datalog query against this speculative snapshot and serializes results to JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query_with_options`].
+    pub async fn query_json(&self, query_str: &str) -> Result<String> {
+        let ast = parser::parse_query(query_str)?;
+        let opts = QueryOptions {
+            format: OutputFormat::Json,
+            ..Default::default()
+        };
+        let batches = self.query_with_options(query_str, opts).await?;
+        Ok(formatter::to_json_string_for_query(&batches, &ast))
+    }
+
+    /// Executes a Datalog query with [`QueryOptions`] against this speculative snapshot and serializes results to JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query_with_options`].
+    pub async fn query_json_with_options(
+        &self,
+        query_str: &str,
+        mut options: QueryOptions,
+    ) -> Result<String> {
+        let ast = parser::parse_query(query_str)?;
+        options.format = OutputFormat::Json;
+        let batches = self.query_with_options(query_str, options).await?;
+        Ok(formatter::to_json_string_for_query(&batches, &ast))
+    }
+
+    /// Executes a Datalog query against this speculative snapshot and serializes results to EDN.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query_with_options`].
+    pub async fn query_edn(&self, query_str: &str) -> Result<String> {
+        let ast = parser::parse_query(query_str)?;
+        let opts = QueryOptions {
+            format: OutputFormat::Edn,
+            ..Default::default()
+        };
+        let batches = self.query_with_options(query_str, opts).await?;
+        Ok(formatter::to_edn_string_for_query(&batches, &ast))
+    }
+
+    /// Executes a Datalog query with [`QueryOptions`] against this speculative snapshot and serializes results to EDN.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query_with_options`].
+    pub async fn query_edn_with_options(
+        &self,
+        query_str: &str,
+        mut options: QueryOptions,
+    ) -> Result<String> {
+        let ast = parser::parse_query(query_str)?;
+        options.format = OutputFormat::Edn;
+        let batches = self.query_with_options(query_str, options).await?;
+        Ok(formatter::to_edn_string_for_query(&batches, &ast))
+    }
+
+    /// Executes a full-history Datalog query against this speculative snapshot and returns Arrow `RecordBatch`es.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query_with_options`].
+    pub async fn history(&self, query_str: &str) -> Result<Vec<RecordBatch>> {
+        self.query_with_options(
+            query_str,
+            QueryOptions {
+                history: true,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Executes a full-history Datalog query against this speculative snapshot and returns native Rust rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::history`].
+    pub async fn history_native(
+        &self,
+        query_str: &str,
+    ) -> Result<Vec<std::collections::HashMap<String, Value>>> {
+        let batches = self.history(query_str).await?;
+        formatter::to_native(&batches)
+    }
+
+    /// Executes a full-history Datalog query against this speculative snapshot and serializes results to JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query_with_options`].
+    pub async fn history_json(&self, query_str: &str) -> Result<String> {
+        let ast = parser::parse_query(query_str)?;
+        let opts = QueryOptions {
+            format: OutputFormat::Json,
+            history: true,
+            ..Default::default()
+        };
+        let batches = self.query_with_options(query_str, opts).await?;
+        Ok(formatter::to_json_string_for_query(&batches, &ast))
+    }
+
+    /// Executes a full-history Datalog query against this speculative snapshot and serializes results to EDN.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query_with_options`].
+    pub async fn history_edn(&self, query_str: &str) -> Result<String> {
+        let ast = parser::parse_query(query_str)?;
+        let opts = QueryOptions {
+            format: OutputFormat::Edn,
+            history: true,
+            ..Default::default()
+        };
+        let batches = self.query_with_options(query_str, opts).await?;
+        Ok(formatter::to_edn_string_for_query(&batches, &ast))
+    }
+}
+
+/// Immutable, point-in-time MVCC snapshot of all live RAM batches, persisted Parquet manifests,
+/// Tier-1 covering `B+Tree` snapshots, bitmaps, and schema metadata.
 pub struct WorldView {
+    /// Unflushed in-memory transaction batches paired with their transaction IDs.
     pub ram_batches: Arc<Vec<(u64, RecordBatch)>>,
+    /// Paths to compacted bitemporal Parquet files visible in this snapshot.
     pub compacted_files: Arc<Vec<PathBuf>>,
+    /// Paths to uncompacted volatile Parquet part files visible in this snapshot.
     pub volatile_files: Arc<Vec<PathBuf>>,
+    /// Pre-opened Parquet footer metadata cache for `compacted_files`.
+    pub compacted_meta: Arc<Vec<CachedParquetFile>>,
+    /// Pre-opened Parquet footer metadata cache for `volatile_files`.
+    pub volatile_meta: Arc<Vec<CachedParquetFile>>,
+    /// Root filesystem directory containing the database files.
     pub data_dir: PathBuf,
+    /// Schema active at this snapshot.
     pub schema: Arc<SchemaMap>,
+    /// Versioned schema timeline active at this snapshot.
     pub timeline: Arc<SchemaTimeline>,
-    pub now_index: Arc<crate::btree::NowIndexSnapshot>,
-    pub avt_index: Arc<crate::btree::AvtIndexSnapshot>,
-    pub bitmap_index: Arc<crate::bitmap::BitmapSnapshot>,
-    pub dirty_entities:
-        Arc<ahash::AHashMap<crate::types::AttributeId, ahash::AHashSet<crate::types::EntityId>>>,
+    /// Immutable Tier-1 `EAVT` `B+Tree` snapshot.
+    pub eavt_index: Arc<EavtSnapshot>,
+    /// Immutable Tier-1 `AEVT` `B+Tree` snapshot.
+    pub aevt_index: Arc<AevtSnapshot>,
+    /// Immutable Tier-1 `AVET` `B+Tree` snapshot.
+    pub avet_index: Arc<AvetSnapshot>,
+    /// Immutable Tier-1 `VAET` `B+Tree` snapshot.
+    pub vaet_index: Arc<VaetSnapshot>,
+    /// Immutable Tier-1 [`BitmapSnapshot`] for value-to-entity bitmap lookups.
+    pub bitmap_index: Arc<BitmapSnapshot>,
+    /// In-memory `Now` index overlay merging uncommitted `ram_batches` over persisted snapshots.
+    pub ram_overlay: Arc<RamOverlay>,
+    /// Map of attribute IDs to entity IDs modified in `ram_batches`.
+    pub dirty_entities: Arc<AHashMap<AttributeId, AHashSet<EntityId>>>,
+    /// Persisted valid-time watermarks for `Now` index entries on disk.
+    pub persisted_now_vt: Arc<NowVtTracker>,
+    /// Next transaction ID that would be assigned after this snapshot.
+    pub next_tx_id: u64,
+    /// Next auto-allocated entity ID after this snapshot.
+    pub next_entity_id: u64,
+    /// Highest transaction timestamp observed in this snapshot (Unix microseconds).
+    pub last_tx_time: i64,
+    /// Whether JIT schema creation is enabled for speculative transactions forked from this view.
+    pub allow_jit_schema: bool,
+    /// Lazily populated cache of compressed sparse row ([`CsrGraph`]) adjacency indexes per attribute.
+    pub csr_cache: RwLock<AHashMap<AttributeId, Arc<CsrGraph>>>,
+}
+
+impl Clone for WorldView {
+    fn clone(&self) -> Self {
+        Self {
+            ram_batches: Arc::clone(&self.ram_batches),
+            compacted_files: Arc::clone(&self.compacted_files),
+            volatile_files: Arc::clone(&self.volatile_files),
+            compacted_meta: Arc::clone(&self.compacted_meta),
+            volatile_meta: Arc::clone(&self.volatile_meta),
+            data_dir: self.data_dir.clone(),
+            schema: Arc::clone(&self.schema),
+            timeline: Arc::clone(&self.timeline),
+            eavt_index: Arc::clone(&self.eavt_index),
+            aevt_index: Arc::clone(&self.aevt_index),
+            avet_index: Arc::clone(&self.avet_index),
+            vaet_index: Arc::clone(&self.vaet_index),
+            bitmap_index: Arc::clone(&self.bitmap_index),
+            ram_overlay: Arc::clone(&self.ram_overlay),
+            dirty_entities: Arc::clone(&self.dirty_entities),
+            persisted_now_vt: Arc::clone(&self.persisted_now_vt),
+            next_tx_id: self.next_tx_id,
+            next_entity_id: self.next_entity_id,
+            last_tx_time: self.last_tx_time,
+            allow_jit_schema: self.allow_jit_schema,
+            csr_cache: RwLock::new(AHashMap::new()),
+        }
+    }
 }
 
 impl WorldView {
-    #[inline(always)]
-    pub fn is_entity_attr_dirty(
-        &self,
-        e: crate::types::EntityId,
-        a: crate::types::AttributeId,
-    ) -> bool {
-        self.dirty_entities
-            .get(&a)
-            .is_some_and(|entities| entities.contains(&e))
+    /// Returns a cached [`CsrGraph`] for attribute `a` if already built on this snapshot.
+    #[inline]
+    pub fn get_cached_csr(&self, a: AttributeId) -> Option<Arc<CsrGraph>> {
+        self.csr_cache.read().get(&a).cloned()
     }
 
-    #[inline(always)]
-    pub fn is_attr_dirty(&self, a: crate::types::AttributeId) -> bool {
-        self.dirty_entities
-            .get(&a)
-            .is_some_and(|entities| !entities.is_empty())
+    /// Returns the cached [`CsrGraph`] for attribute `a`, building and caching it on first access.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if scanning the underlying indexes fails.
+    pub fn get_or_build_csr(&self, a: AttributeId, is_many: bool) -> Result<Arc<CsrGraph>> {
+        if let Some(cached) = self.csr_cache.read().get(&a) {
+            return Ok(Arc::clone(cached));
+        }
+        let built = Arc::new(build_csr_from_view(self, a, is_many)?);
+        let mut guard = self.csr_cache.write();
+        Ok(Arc::clone(guard.entry(a).or_insert(built)))
+    }
+
+    #[inline]
+    fn is_card_many(&self, a: AttributeId) -> bool {
+        self.schema
+            .get_by_id(a)
+            .is_some_and(|attr| attr.cardinality == Cardinality::Many)
+    }
+
+    #[inline]
+    fn next_speculative_timestamp(&self) -> i64 {
+        current_unix_micros().max(self.last_tx_time.saturating_add(1))
+    }
+
+    /// Applies `ops` purely in memory against `self` with zero WAL or disk I/O and returns a [`SpeculativeDb`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any planning, type, uniqueness, CAS, or Arrow batch construction error.
+    pub fn with_ops(&self, ops: Vec<TxOp>, now: i64) -> Result<SpeculativeDb> {
+        let reader = WorldViewTxReader::from_view(self)?;
+        let ctx = TxPlanContext {
+            allow_jit_schema: self.allow_jit_schema,
+            tx_id: self.next_tx_id,
+            now,
+            start_next_entity_id: self.next_entity_id,
+        };
+        let planned = plan_ops(&reader, &self.schema, ctx, ops)?;
+
+        let mut tx_memtable = MemTable::new(planned.datoms.len());
+        for d in &planned.datoms {
+            tx_memtable.append(d.clone());
+        }
+        let batch = tx_memtable.finish()?;
+
+        let mut forked = self.clone();
+        if !planned.new_jit_attrs.is_empty() {
+            let mut next_schema = (*self.schema).clone();
+            for attr in &planned.new_jit_attrs {
+                next_schema.ingest_attribute((**attr).clone());
+            }
+            let mut next_timeline = (*self.timeline).clone();
+            next_timeline.append_version(ctx.tx_id, now, next_schema.clone());
+            forked.schema = Arc::new(next_schema);
+            forked.timeline = Arc::new(next_timeline);
+        }
+
+        forked.next_entity_id = forked.next_entity_id.max(planned.next_entity_id);
+        forked.last_tx_time = forked.last_tx_time.max(now);
+        if !planned.datoms.is_empty() || !planned.new_jit_attrs.is_empty() {
+            forked.next_tx_id = ctx.tx_id.saturating_add(1);
+        }
+
+        if !planned.datoms.is_empty() {
+            let ram_vec_mut = Arc::make_mut(&mut forked.ram_batches);
+            ram_vec_mut.push((ctx.tx_id, batch.clone()));
+
+            let overlay_mut = Arc::make_mut(&mut forked.ram_overlay);
+            overlay_mut.apply_batch(&batch, &forked.schema, now)?;
+
+            let dirty_mut = Arc::make_mut(&mut forked.dirty_entities);
+            for d in &planned.datoms {
+                dirty_mut.entry(d.a).or_default().insert(d.e);
+            }
+        }
+
+        let tx_report = TxReport {
+            tx_id: ctx.tx_id,
+            timestamp: now,
+            datoms_written: planned.datoms.len(),
+            batch,
+            tempids: planned.tempids,
+        };
+
+        Ok(SpeculativeDb {
+            view: Arc::new(forked),
+            tx_report,
+        })
+    }
+
+    /// Returns the live `Now` [`RoaringTreemap`] of entities holding `(a, v)`, merging persisted bitmaps with `ram_overlay`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `bitmap_index` fails.
+    pub fn now_bitmap_for(
+        &self,
+        a: AttributeId,
+        is_many: bool,
+        v: &Value,
+    ) -> Result<RoaringTreemap> {
+        let mut treemap = self.bitmap_index.get(a, v)?.unwrap_or_default();
+        if self.ram_overlay.aevt.is_empty() {
+            return Ok(treemap);
+        }
+
+        if is_many {
+            let h = hash_value(v);
+            for (&(_, e, key_h), opt_val) in self
+                .ram_overlay
+                .aevt
+                .range((a, 0, 0)..=(a, u64::MAX, u128::MAX))
+            {
+                if key_h == h {
+                    match opt_val {
+                        Some(val) if val == v => {
+                            treemap.insert(e);
+                        }
+                        None => {
+                            treemap.remove(e);
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        } else {
+            if !treemap.is_empty() {
+                if treemap.len() <= (self.ram_overlay.eavt.len() as u64) {
+                    let to_remove: Vec<EntityId> = treemap
+                        .iter()
+                        .filter(|&e| {
+                            self.ram_overlay
+                                .eavt
+                                .get(&(e, a, 0))
+                                .is_some_and(|opt| opt.as_ref() != Some(v))
+                        })
+                        .collect();
+                    for e in to_remove {
+                        treemap.remove(e);
+                    }
+                } else {
+                    for (&(_, e, _), opt_val) in self
+                        .ram_overlay
+                        .aevt
+                        .range((a, 0, 0)..=(a, u64::MAX, u128::MAX))
+                    {
+                        if opt_val.as_ref() == Some(v) {
+                            treemap.insert(e);
+                        } else {
+                            treemap.remove(e);
+                        }
+                    }
+                    return Ok(treemap);
+                }
+            }
+
+            let v_sort = encode_value_sort_key(v);
+            let v_tie = hash_tie_u64(v);
+            for (&(_, _, _, e), opt_val) in self
+                .ram_overlay
+                .avet
+                .range((a, v_sort, v_tie, 0)..=(a, v_sort, v_tie, u64::MAX))
+            {
+                if opt_val.as_ref() == Some(v) {
+                    treemap.insert(e);
+                } else {
+                    treemap.remove(e);
+                }
+            }
+        }
+
+        Ok(treemap)
+    }
+
+    /// Looks up the current `Now` value for a [`Cardinality::One`] `(e, a)` pair across `ram_overlay` and `eavt_index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `eavt_index` fails.
+    pub fn now_get_one(&self, e: EntityId, a: AttributeId) -> Result<Option<Value>> {
+        if self.ram_overlay.eavt.is_empty() {
+            return self.eavt_index.get_one(e, a);
+        }
+        match self.ram_overlay.eavt.get(&(e, a, 0)) {
+            Some(Some(v)) => Ok(Some(v.clone())),
+            Some(None) => Ok(None),
+            None => self.eavt_index.get_one(e, a),
+        }
+    }
+
+    /// Looks up all current `Now` values for a [`Cardinality::Many`] `(e, a)` pair across `ram_overlay` and `eavt_index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `eavt_index` fails.
+    pub fn now_get_many(&self, e: EntityId, a: AttributeId) -> Result<Vec<Value>> {
+        if self.ram_overlay.eavt.is_empty() {
+            return self.eavt_index.get_many(e, a);
+        }
+        let mut set: AHashSet<Value> = self.eavt_index.get_many(e, a)?.into_iter().collect();
+        for (&(_, _, v_hash), opt_v) in self.ram_overlay.eavt.range((e, a, 0)..=(e, a, u128::MAX)) {
+            match opt_v {
+                Some(v) => {
+                    set.insert(v.clone());
+                }
+                None => {
+                    set.retain(|existing| hash_value(existing) != v_hash);
+                }
+            }
+        }
+        Ok(set.into_iter().collect())
+    }
+
+    /// Scans all current `Now` `(attribute, value)` pairs for entity `e` across `ram_overlay` and `eavt_index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `eavt_index` fails.
+    pub fn now_scan_entity(&self, e: EntityId) -> Result<Vec<(AttributeId, Value)>> {
+        if self.ram_overlay.eavt.is_empty() {
+            return self.eavt_index.scan_entity(e);
+        }
+        let mut merged: BTreeMap<(AttributeId, u128), Value> = BTreeMap::new();
+        for (a, v) in self.eavt_index.scan_entity(e)? {
+            let h = if self.is_card_many(a) {
+                hash_value(&v)
+            } else {
+                0
+            };
+            merged.insert((a, h), v);
+        }
+
+        for (&(_, a, h), opt_v) in self
+            .ram_overlay
+            .eavt
+            .range((e, 0, 0)..=(e, u32::MAX, u128::MAX))
+        {
+            match opt_v {
+                Some(v) => {
+                    merged.insert((a, h), v.clone());
+                }
+                None => {
+                    merged.remove(&(a, h));
+                }
+            }
+        }
+
+        Ok(merged.into_iter().map(|((a, _), v)| (a, v)).collect())
+    }
+
+    /// Scans all current `Now` `(entity, value)` pairs for attribute `a` over the inclusive entity range `start_e..=end_e`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `eavt_index` fails.
+    pub fn now_range_scan_entities(
+        &self,
+        start_e: EntityId,
+        end_e: EntityId,
+        a: AttributeId,
+    ) -> Result<Vec<(EntityId, Value)>> {
+        if start_e > end_e {
+            return Ok(Vec::new());
+        }
+        if self.ram_overlay.aevt.is_empty() {
+            return self.eavt_index.range_scan_entities(start_e, end_e, a);
+        }
+        let is_many = self.is_card_many(a);
+        let mut merged: BTreeMap<(EntityId, u128), Value> = BTreeMap::new();
+
+        for (e, v) in self.eavt_index.range_scan_entities(start_e, end_e, a)? {
+            let h = if is_many { hash_value(&v) } else { 0 };
+            merged.insert((e, h), v);
+        }
+
+        for (&(_, e, h), opt_v) in self
+            .ram_overlay
+            .aevt
+            .range((a, start_e, 0)..=(a, end_e, u128::MAX))
+        {
+            match opt_v {
+                Some(v) => {
+                    merged.insert((e, h), v.clone());
+                }
+                None => {
+                    merged.remove(&(e, h));
+                }
+            }
+        }
+
+        Ok(merged.into_iter().map(|((e, _), v)| (e, v)).collect())
+    }
+
+    /// Returns all sorted entity IDs currently holding exact `(a, v)` across `avet_index` and `ram_overlay`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `avet_index` fails.
+    pub fn now_get_avet_exact(&self, a: AttributeId, v: &Value) -> Result<Vec<EntityId>> {
+        let mut disk_vec = self.avet_index.get_exact(a, v)?;
+        if self.ram_overlay.avet.is_empty() && self.ram_overlay.eavt.is_empty() {
+            return Ok(disk_vec);
+        }
+
+        // Guard only disk-sourced Cardinality::One values shadowed in RAM.
+        if !disk_vec.is_empty() && !self.is_card_many(a) && !self.ram_overlay.eavt.is_empty() {
+            disk_vec.retain(|&e| match self.ram_overlay.eavt.get(&(e, a, 0)) {
+                Some(Some(ram_v)) => ram_v == v,
+                Some(None) => false,
+                None => true,
+            });
+        }
+
+        let v_sort = encode_value_sort_key(v);
+        let v_tie = hash_tie_u64(v);
+        let mut ram_iter = self
+            .ram_overlay
+            .avet
+            .range((a, v_sort, v_tie, 0)..=(a, v_sort, v_tie, u64::MAX))
+            .peekable();
+
+        if ram_iter.peek().is_none() {
+            return Ok(disk_vec);
+        }
+
+        let mut out = Vec::with_capacity(disk_vec.len());
+        let mut di = 0usize;
+        while di < disk_vec.len() {
+            let de = disk_vec[di];
+            if let Some(&(&(_, _, _, re), opt_v)) = ram_iter.peek() {
+                let is_match = opt_v.as_ref() == Some(v);
+                match de.cmp(&re) {
+                    std::cmp::Ordering::Less => {
+                        out.push(de);
+                        di += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if is_match {
+                            out.push(re);
+                        }
+                        di += 1;
+                        ram_iter.next();
+                    }
+                    std::cmp::Ordering::Greater => {
+                        if is_match {
+                            out.push(re);
+                        }
+                        ram_iter.next();
+                    }
+                }
+            } else {
+                out.extend_from_slice(&disk_vec[di..]);
+                return Ok(out);
+            }
+        }
+        for (&(_, _, _, re), opt_v) in ram_iter {
+            if opt_v.as_ref() == Some(v) {
+                out.push(re);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Scans all current `Now` `(entity, value)` pairs for attribute `a` whose encoded sort keys fall in `v_min..=v_max`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `avet_index` fails.
+    pub fn now_range_scan_avet(
+        &self,
+        a: AttributeId,
+        v_min: u64,
+        v_max: u64,
+    ) -> Result<Vec<(EntityId, Value)>> {
+        if v_min > v_max {
+            return Ok(Vec::new());
+        }
+        if self.ram_overlay.avet.is_empty() && self.ram_overlay.eavt.is_empty() {
+            return self.avet_index.range_scan_values(a, v_min, v_max);
+        }
+
+        let mut merged: BTreeMap<(u64, u64, EntityId), Value> = BTreeMap::new();
+        for (e, v) in self.avet_index.range_scan_values(a, v_min, v_max)? {
+            let v_sort = encode_value_sort_key(&v);
+            let v_tie = hash_tie_u64(&v);
+            merged.insert((v_sort, v_tie, e), v);
+        }
+
+        for (&(_, v_sort, v_tie, e), opt_v) in self
+            .ram_overlay
+            .avet
+            .range((a, v_min, 0, 0)..=(a, v_max, u64::MAX, u64::MAX))
+        {
+            match opt_v {
+                Some(v) => {
+                    merged.insert((v_sort, v_tie, e), v.clone());
+                }
+                None => {
+                    merged.remove(&(v_sort, v_tie, e));
+                }
+            }
+        }
+
+        if !self.is_card_many(a) {
+            merged.retain(
+                |&(_, _, e), val| match self.ram_overlay.eavt.get(&(e, a, 0)) {
+                    Some(Some(ram_v)) => ram_v == val,
+                    Some(None) => false,
+                    None => true,
+                },
+            );
+        }
+
+        Ok(merged.into_iter().map(|((_, _, e), v)| (e, v)).collect())
+    }
+
+    /// Populates `out` with sorted source entity IDs referencing `target_e` via attribute `a`, merging `vaet_index` and `ram_overlay`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `vaet_index` fails.
+    pub fn now_fill_reverse_refs(
+        &self,
+        target_e: EntityId,
+        a: AttributeId,
+        out: &mut Vec<EntityId>,
+    ) -> Result<()> {
+        out.clear();
+        let mut disk_vec = self.vaet_index.get_reverse_refs(target_e, a)?;
+        if self.ram_overlay.vaet.is_empty() && self.ram_overlay.eavt.is_empty() {
+            if out.capacity() < disk_vec.len() {
+                *out = disk_vec;
+            } else {
+                out.extend_from_slice(&disk_vec);
+            }
+            return Ok(());
+        }
+
+        // Guard only disk-sourced Cardinality::One values shadowed in RAM.
+        if !disk_vec.is_empty() && !self.is_card_many(a) && !self.ram_overlay.eavt.is_empty() {
+            disk_vec.retain(
+                |&source_e| match self.ram_overlay.eavt.get(&(source_e, a, 0)) {
+                    Some(Some(Value::Ref(curr_target))) => *curr_target == target_e,
+                    Some(_) => false,
+                    None => true,
+                },
+            );
+        }
+
+        let mut ram_iter = self
+            .ram_overlay
+            .vaet
+            .range((target_e, a, 0)..=(target_e, a, u64::MAX))
+            .peekable();
+
+        if ram_iter.peek().is_none() {
+            if out.capacity() < disk_vec.len() {
+                *out = disk_vec;
+            } else {
+                out.extend_from_slice(&disk_vec);
+            }
+            return Ok(());
+        }
+
+        let mut di = 0usize;
+        while di < disk_vec.len() {
+            let de = disk_vec[di];
+            if let Some(&(&(_, _, re), &is_live)) = ram_iter.peek() {
+                match de.cmp(&re) {
+                    std::cmp::Ordering::Less => {
+                        out.push(de);
+                        di += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if is_live {
+                            out.push(re);
+                        }
+                        di += 1;
+                        ram_iter.next();
+                    }
+                    std::cmp::Ordering::Greater => {
+                        if is_live {
+                            out.push(re);
+                        }
+                        ram_iter.next();
+                    }
+                }
+            } else {
+                out.extend_from_slice(&disk_vec[di..]);
+                return Ok(());
+            }
+        }
+        for (&(_, _, re), &is_live) in ram_iter {
+            if is_live {
+                out.push(re);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns sorted source entity IDs referencing `target_e` via attribute `a`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `vaet_index` fails.
+    pub fn now_get_reverse_refs(
+        &self,
+        target_e: EntityId,
+        a: AttributeId,
+    ) -> Result<Vec<EntityId>> {
+        let mut out = Vec::new();
+        self.now_fill_reverse_refs(target_e, a, &mut out)?;
+        Ok(out)
+    }
+
+    /// Returns all `(source_e, attr_id)` incoming references pointing to `target_e`,
+    /// merged across persisted `vaet_index` and live `ram_overlay`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `vaet_index` fails.
+    pub fn now_get_all_reverse_refs(
+        &self,
+        target_e: EntityId,
+    ) -> Result<Vec<(EntityId, AttributeId)>> {
+        let mut sources: BTreeSet<(EntityId, AttributeId)> = self
+            .vaet_index
+            .get_all_reverse_refs(target_e)?
+            .into_iter()
+            .map(|(a, src_e)| (src_e, a))
+            .collect();
+
+        for (&(_, a, source_e), &is_live) in self
+            .ram_overlay
+            .vaet
+            .range((target_e, 0, 0)..=(target_e, u32::MAX, u64::MAX))
+        {
+            if is_live {
+                sources.insert((source_e, a));
+            } else {
+                sources.remove(&(source_e, a));
+            }
+        }
+
+        if !self.ram_overlay.eavt.is_empty() {
+            sources.retain(|&(source_e, a)| {
+                if self.is_card_many(a) {
+                    true
+                } else {
+                    match self.ram_overlay.eavt.get(&(source_e, a, 0)) {
+                        Some(Some(Value::Ref(curr_target))) => *curr_target == target_e,
+                        Some(_) => false,
+                        None => true,
+                    }
+                }
+            });
+        }
+
+        Ok(sources.into_iter().collect())
     }
 }
 
+/// Output serialization format requested for query execution and Pull rendering.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum OutputFormat {
+    /// Raw Apache Arrow `RecordBatch`es.
     #[default]
     Arrow,
+    /// Extensible Data Notation (EDN) string output.
     Edn,
+    /// Tabular text output.
     Tabular,
+    /// JSON string output.
     Json,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// External `:in` parameter binding supplied to a Datalog query via [`QueryOptions::inputs`].
+#[derive(Clone)]
 pub enum QueryInput {
+    /// Single scalar value bound to `?var`.
     Scalar(Value),
+    /// Collection of values bound to `[?var ...]`.
     Collection(Vec<Value>),
+    /// Fixed-arity tuple bound to `[?a ?b]`.
     Tuple(Vec<Value>),
+    /// Relation (table of rows) bound to `[[?a ?b] ...]`.
     Relation(Vec<Vec<Value>>),
+    /// Datalog ruleset source string bound to `%`.
+    Rules(String),
+    /// Additional [`WorldView`] database source bound to `$db` for multi-database queries.
+    Database(Arc<WorldView>),
 }
 
+impl std::fmt::Debug for QueryInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QueryInput::Scalar(v) => f.debug_tuple("Scalar").field(v).finish(),
+            QueryInput::Collection(vs) => f.debug_tuple("Collection").field(vs).finish(),
+            QueryInput::Tuple(vs) => f.debug_tuple("Tuple").field(vs).finish(),
+            QueryInput::Relation(rows) => f.debug_tuple("Relation").field(rows).finish(),
+            QueryInput::Rules(s) => f.debug_tuple("Rules").field(s).finish(),
+            QueryInput::Database(view) => f
+                .debug_tuple("Database")
+                .field(&format!("WorldView(next_tx_id={})", view.next_tx_id))
+                .finish(),
+        }
+    }
+}
+
+impl PartialEq for QueryInput {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (QueryInput::Scalar(a), QueryInput::Scalar(b)) => a == b,
+            (QueryInput::Collection(a), QueryInput::Collection(b))
+            | (QueryInput::Tuple(a), QueryInput::Tuple(b)) => a == b,
+            (QueryInput::Relation(a), QueryInput::Relation(b)) => a == b,
+            (QueryInput::Rules(a), QueryInput::Rules(b)) => a == b,
+            (QueryInput::Database(a), QueryInput::Database(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// Execution options controlling bitemporal time-travel coordinates, rules, external inputs, and output formatting.
 #[derive(Debug, Default, Clone)]
 pub struct QueryOptions {
+    /// Valid-time coordinate in Unix microseconds (`None` queries the current `Now` state).
     pub as_of: Option<i64>,
+    /// Transaction-ID coordinate for 2D bitemporal time travel.
+    pub as_of_tx: Option<u64>,
+    /// Transaction-timestamp coordinate (Unix microseconds) for 2D bitemporal time travel.
+    pub as_of_tx_time: Option<i64>,
+    /// Target output representation for Pull and formatted query pipelines.
     pub format: OutputFormat,
+    /// Optional Datalog ruleset string made available to rule invocations.
     pub rules: Option<String>,
+    /// When `true`, scans complete bitemporal history (both assertions and retractions).
     pub history: bool,
+    /// Positional `:in` parameter bindings matching the query's `:in` clause.
     pub inputs: Vec<QueryInput>,
 }
 
+/// Simplified attribute schema definition accepted by [`MesoDb::transact_schema`].
 #[derive(Debug, Clone)]
 pub struct AttributeDefinition {
+    /// Namespaced keyword identifier (e.g., `":user/name"`).
     pub ident: String,
+    /// Declared [`ValueType`].
     pub value_type: ValueType,
+    /// When `true`, maps to [`UniqueMode::Value`].
     pub is_unique: bool,
-    pub cardinality: crate::schema::Cardinality,
+    /// Single-valued (`One`) or multi-valued (`Many`) cardinality.
+    pub cardinality: Cardinality,
 }
 
-// --- TESTS ---
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use arrow::array::Array;
-
-    use crate::schema::ValueType;
-    use crate::types::Value;
-
-    #[tokio::test]
-    async fn test_end_to_end_mvcc_query_with_background_flush() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("test.db");
-
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/name", ValueType::String, false);
-        schema.add_attribute(":user/age", ValueType::Int64, false);
-
-        let db = MesoDb::open(db_path, schema, Config::default()).unwrap();
-
-        db.transact(vec![
-            Fact {
-                e: 1,
-                ident: ":user/name".into(),
-                v: Value::String("Alice".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 1,
-                ident: ":user/age".into(),
-                v: Value::Int64(30),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-
-        // 1. Query immediately while it's in RAM
-        let query = r#"[:find ?n ?a :where [?e :user/name ?n] [?e :user/age ?a]]"#;
-        let results = db.query(query).await.unwrap();
-
-        let total_rows: usize = results.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 1, "Should see exactly one result row for Alice");
-
-        // 2. Wait for the background worker to flush to Parquet and remove it from RAM
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-
-        // 3. Query again (it should seamlessly read from the new Parquet file!)
-        let results_disk = db.query(query).await.unwrap();
-        let total_rows_disk: usize = results_disk.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(
-            total_rows_disk, 1,
-            "Should STILL see Alice after background flush"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_engine_bitemporal_time_travel() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("time_travel.db");
-
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/name", ValueType::String, false);
-
-        let db = MesoDb::open(db_path, schema, Config::default()).unwrap();
-
-        // T = 100: Assert Alice
-        db.transact_at(
-            vec![Fact {
-                e: 1,
-                ident: ":user/name".into(),
-                v: Value::String("Alice".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }],
-            100,
-        )
-        .await
-        .unwrap();
-
-        // T = 200: Overwrite with Alice-Revised
-        db.transact_at(
-            vec![Fact {
-                e: 1,
-                ident: ":user/name".into(),
-                v: Value::String("Alice-Revised".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }],
-            200,
-        )
-        .await
-        .unwrap();
-
-        // T = 300: Overwrite with Bob
-        db.transact_at(
-            vec![Fact {
-                e: 1,
-                ident: ":user/name".into(),
-                v: Value::String("Bob".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }],
-            300,
-        )
-        .await
-        .unwrap();
-
-        // --- QUERY 1: Travel back to T = 150 ---
-        // At this point, "Alice" should be the only valid name
-        let q_flat = r#"[:find ?n :where [1 :user/name ?n]]"#;
-        let res_150 = db
-            .query_with_options(
-                q_flat,
-                QueryOptions {
-                    as_of: Some(150),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-
-        let col_150 = res_150[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::StringArray>()
-            .unwrap();
-        assert_eq!(col_150.len(), 1, "Should find exactly 1 record at T=150");
-        assert_eq!(col_150.value(0), "Alice");
-
-        // --- QUERY 2: Travel to T = 250 ---
-        // At this point, "Alice-Revised" should be valid
-        let res_250 = db
-            .query_with_options(
-                q_flat,
-                QueryOptions {
-                    as_of: Some(250),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-
-        let col_250 = res_250[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::StringArray>()
-            .unwrap();
-        assert_eq!(col_250.len(), 1, "Should find exactly 1 record at T=250");
-        assert_eq!(col_250.value(0), "Alice-Revised");
-
-        // --- QUERY 3: Query the Present (No time filter) ---
-        // Should default to the newest assertion (Bob)
-        let q_now = r#"[:find ?n :where [1 :user/name ?n]]"#;
-        let res_now = db.query(q_now).await.unwrap();
-
-        let col_now = res_now[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::StringArray>()
-            .unwrap();
-        assert_eq!(
-            col_now.len(),
-            1,
-            "Should find exactly 1 record for present time"
-        );
-        assert_eq!(col_now.value(0), "Bob");
-    }
-
-    #[tokio::test]
-    async fn test_global_query_options_time_travel() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = MesoDb::open(
-            dir.path().join("global_time.db"),
-            SchemaMap::new(),
-            Config::default(),
-        )
-        .unwrap();
-
-        // Setup schema
-        db.transact(vec![Fact {
-            e: 1,
-            ident: ":sys/init".into(),
-            v: Value::Boolean(true),
-            op: true,
-            cas_old_v: None,
-            valid_time: None,
-        }])
-        .await
-        .unwrap();
-
-        // T = 100: Assert Alice
-        db.transact_at(
-            vec![Fact {
-                e: 10,
-                ident: ":user/name".into(),
-                v: Value::String("Alice".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }],
-            100,
-        )
-        .await
-        .unwrap();
-
-        // T = 200: Overwrite with Alice-Revised
-        db.transact_at(
-            vec![Fact {
-                e: 10,
-                ident: ":user/name".into(),
-                v: Value::String("Alice-Revised".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }],
-            200,
-        )
-        .await
-        .unwrap();
-
-        // Standard Datalog Query (No inline options)
-        let query = r#"[:find ?n :where [10 :user/name ?n]]"#;
-
-        // 1. Query with global `as_of` = 150
-        let opts_150 = QueryOptions {
-            as_of: Some(150),
-            format: OutputFormat::Tabular,
-            rules: None,
-            history: false,
-            inputs: Vec::new(),
-        };
-        let res_150 = db.query_with_options(query, opts_150).await.unwrap();
-        let col_150 = res_150[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::StringArray>()
-            .unwrap();
-        assert_eq!(
-            col_150.value(0),
-            "Alice",
-            "Global option should rewind to T=150"
-        );
-
-        // 2. Query with default options (Current Time)
-        let res_now = db.query(query).await.unwrap();
-        let col_now = res_now[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::StringArray>()
-            .unwrap();
-        assert_eq!(
-            col_now.value(0),
-            "Alice-Revised",
-            "Default should see latest state"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_pull_json_and_edn_formats() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = MesoDb::open(
-            dir.path().join("pull.db"),
-            SchemaMap::new(),
-            Config::default(),
-        )
-        .unwrap();
-
-        db.transact(vec![
-            Fact {
-                e: 1,
-                ident: ":user/name".into(),
-                v: Value::String("Alice".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 1,
-                ident: ":user/address".into(),
-                v: Value::Ref(2),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 2,
-                ident: ":address/city".into(),
-                v: Value::String("New York".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-
-        let query = r#"[:find (pull ?e [* {:user/address [:address/city]}]) :where [?e :user/name "Alice"]]"#;
-
-        // 1. Test JSON Format
-        let opts_json = QueryOptions {
-            format: OutputFormat::Json,
-            as_of: None,
-            rules: None,
-            history: false,
-            inputs: Vec::new(),
-        };
-        let res_json = db.query_with_options(query, opts_json).await.unwrap();
-        let json_str = res_json[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::StringArray>()
-            .unwrap()
-            .value(0);
-
-        // Keys should be stripped of colons
-        assert!(json_str.contains(r#""user/name":"Alice""#));
-        assert!(json_str.contains(r#""user/address":{"address/city":"New York"}"#));
-
-        // 2. Test EDN Format
-        let opts_edn = QueryOptions {
-            format: OutputFormat::Edn,
-            as_of: None,
-            rules: None,
-            history: false,
-            inputs: Vec::new(),
-        };
-        let res_edn = db.query_with_options(query, opts_edn).await.unwrap();
-        let edn_str = res_edn[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::StringArray>()
-            .unwrap()
-            .value(0);
-
-        // Keys should retain standard Datomic keyword syntax
-        assert!(edn_str.contains(r#":user/name "Alice""#));
-        assert!(edn_str.contains(r#":user/address {:address/city "New York"}"#));
-    }
-
-    #[tokio::test]
-    async fn test_aggregations() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":order/user", ValueType::Ref, false);
-        schema.add_attribute(":order/total", ValueType::Int64, false);
-
-        let db = MesoDb::open(dir.path().join("aggr.db"), schema, Config::default()).unwrap();
-
-        db.transact(vec![
-            // User 1 has two orders totaling 150
-            Fact {
-                e: 101,
-                ident: ":order/user".into(),
-                v: Value::Ref(1),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 101,
-                ident: ":order/total".into(),
-                v: Value::Int64(50),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 102,
-                ident: ":order/user".into(),
-                v: Value::Ref(1),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 102,
-                ident: ":order/total".into(),
-                v: Value::Int64(100),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            // User 2 has one order totaling 75
-            Fact {
-                e: 103,
-                ident: ":order/user".into(),
-                v: Value::Ref(2),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 103,
-                ident: ":order/total".into(),
-                v: Value::Int64(75),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-
-        // Query: For each user, what is their total order count, and the sum of their totals?
-        let query = r#"[:find ?user (count ?order) (sum ?total)
-                        :where [?order :order/user ?user]
-                               [?order :order/total ?total]]"#;
-
-        let results = db.query(query).await.unwrap();
-        // Unify all partitions into a single RecordBatch before downcasting.
-        let schema = results[0].schema();
-        let batch =
-            arrow::compute::concat_batches(&schema, &results).expect("Failed to concat batches");
-
-        // We expect two rows (one for User 1, one for User 2)
-        assert_eq!(batch.num_rows(), 2);
-
-        let user_col = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::UInt64Array>()
-            .unwrap();
-        let count_col = batch
-            .column(1)
-            .as_any()
-            .downcast_ref::<arrow::array::Int64Array>()
-            .unwrap();
-        let sum_col = batch
-            .column(2)
-            .as_any()
-            .downcast_ref::<arrow::array::Int64Array>()
-            .unwrap();
-
-        // Find the index for User 1
-        let user_1_idx = if user_col.value(0) == 1 { 0 } else { 1 };
-        assert_eq!(count_col.value(user_1_idx), 2);
-        assert_eq!(sum_col.value(user_1_idx), 150);
-    }
-
-    #[tokio::test]
-    async fn test_recursive_datalog_rules() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":person/parent", ValueType::Ref, false);
-        schema.add_attribute(":person/name", ValueType::String, false);
-
-        let db = MesoDb::open(dir.path().join("rules.db"), schema, Config::default()).unwrap();
-
-        db.transact(vec![
-            // 1 (Alice) is parent of 2 (Bob)
-            Fact {
-                e: 1,
-                ident: ":person/name".into(),
-                v: Value::String("Alice (Grandparent)".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 2,
-                ident: ":person/parent".into(),
-                v: Value::Ref(1),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 2,
-                ident: ":person/name".into(),
-                v: Value::String("Bob (Parent)".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            // 2 (Bob) is parent of 3 (Charlie)
-            Fact {
-                e: 3,
-                ident: ":person/parent".into(),
-                v: Value::Ref(2),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 3,
-                ident: ":person/name".into(),
-                v: Value::String("Charlie (Child)".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-
-        // The Ruleset: Defines both a direct parent and a recursive ancestor
-        let rules = r#"
-        [
-            [(ancestor ?child ?parent)
-             [?child :person/parent ?parent]]
-
-            [(ancestor ?child ?ancestor)
-             [?child :person/parent ?parent]
-             (ancestor ?parent ?ancestor)]
-        ]
-        "#;
-
-        // The Query: "Find the names of ALL ancestors for Charlie (Entity 3)"
-        let query = r#"[:find ?ancestor_name
-                        :where
-                           (ancestor 3 ?a)
-                           [?a :person/name ?ancestor_name]]"#;
-
-        let opts = QueryOptions {
-            rules: Some(rules.into()),
-            ..Default::default()
-        };
-        let results = db.query_with_options(query, opts).await.unwrap();
-
-        // FIX: DataFusion's UNION ALL emits results across multiple RecordBatches!
-        // We must sum the rows across all returned batches to get the true total.
-        let total_rows: usize = results.iter().map(|b| b.num_rows()).sum();
-
-        // It should recursively find BOTH Bob and Alice!
-        assert_eq!(total_rows, 2);
-    }
-
-    // =====================================================================
-    // SUITE 1: NATIVE RETURN TYPES & ZERO-COPY SERIALIZATION
-    // =====================================================================
-
-    async fn setup_api_db() -> MesoDb {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/name", ValueType::String, false);
-        schema.add_attribute(":user/age", ValueType::Int64, false);
-        schema.add_attribute(":user/active", ValueType::Boolean, false);
-        schema.add_attribute(":user/address", ValueType::Ref, false);
-        schema.add_attribute(":address/city", ValueType::String, false);
-
-        let db = MesoDb::open(dir.path().join("api.db"), schema, Config::default()).unwrap();
-        db.transact(vec![
-            Fact {
-                e: 1,
-                ident: ":user/name".into(),
-                v: Value::String("Alice".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 1,
-                ident: ":user/age".into(),
-                v: Value::Int64(30),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 1,
-                ident: ":user/active".into(),
-                v: Value::Boolean(true),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 1,
-                ident: ":user/address".into(),
-                v: Value::Ref(2),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 2,
-                ident: ":address/city".into(),
-                v: Value::String("New York".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 3,
-                ident: ":user/name".into(),
-                v: Value::String("Bob".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 3,
-                ident: ":user/age".into(),
-                v: Value::Int64(40),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-        db
-    }
-
-    #[tokio::test]
-    async fn test_api_query_native_types() {
-        let db = setup_api_db().await;
-        let query =
-            r#"[:find ?name ?age :where [?e :user/name ?name] [?e :user/age ?age] [(> ?age 35)]]"#;
-
-        let results = db.query_native(query).await.unwrap();
-        assert_eq!(results.len(), 1);
-
-        // Ensure we get native Rust enum values back
-        assert_eq!(results[0].get("name"), Some(&Value::String("Bob".into())));
-        assert_eq!(results[0].get("age"), Some(&Value::Int64(40)));
-    }
-
-    #[tokio::test]
-    async fn test_api_query_json_flat() {
-        let db = setup_api_db().await;
-        let query =
-            r#"[:find ?name ?active :where [?e :user/name ?name] [?e :user/active ?active]]"#;
-
-        let json = db.query_json(query).await.unwrap();
-        // Should be a perfectly formatted JSON array of objects
-        assert!(json.contains(r#"{"name":"Alice","active":true}"#));
-    }
-
-    #[tokio::test]
-    async fn test_api_query_edn_flat() {
-        let db = setup_api_db().await;
-        let query =
-            r#"[:find ?name ?age :where [?e :user/name ?name] [?e :user/age ?age] [(< ?age 35)]]"#;
-
-        let edn = db.query_edn(query).await.unwrap();
-        // EDN string values are quoted, keys have colons
-        assert!(edn.contains(r#"{:name "Alice" :age 30}"#));
-    }
-
-    #[tokio::test]
-    async fn test_api_query_json_pull_zero_copy() {
-        let db = setup_api_db().await;
-        let query = r#"[:find (pull ?e [* {:user/address [:address/city]}]) :where [?e :user/name "Alice"]]"#;
-
-        let json = db.query_json(query).await.unwrap();
-        // Zero-copy should prevent double escaping! It shouldn't look like "\"user/name\""
-        assert!(json.contains(r#""user/address":{"address/city":"New York"}"#));
-    }
-
-    #[tokio::test]
-    async fn test_api_query_edn_pull_zero_copy() {
-        let db = setup_api_db().await;
-        let query = r#"[:find (pull ?e [* {:user/address [:address/city]}]) :where [?e :user/name "Alice"]]"#;
-
-        let edn = db.query_edn(query).await.unwrap();
-        // EDN pull should preserve the standard Datomic spacing and colons
-        assert!(edn.contains(r#":user/address {:address/city "New York"}"#));
-    }
-
-    #[tokio::test]
-    async fn test_api_json_aggregates() {
-        let db = setup_api_db().await;
-        let query = r#"[:find (count ?e) (sum ?age) :where [?e :user/age ?age]]"#;
-
-        let json = db.query_json(query).await.unwrap();
-        // DataFusion prefixes aggregates with the function name
-        assert!(json.contains(r#""count_e":2"#));
-        assert!(json.contains(r#""sum_age":70"#));
-    }
-
-    // =====================================================================
-    // SUITE 2: DATALOG FUNCTIONS & PREDICATES
-    // =====================================================================
-
-    #[tokio::test]
-    async fn test_datalog_math_operators() {
-        let db = setup_api_db().await;
-        // Test +, -, *, and / in a single binding block
-        let query = r#"[:find ?next_year ?half_age
-                        :where [?e :user/name "Bob"]
-                               [?e :user/age ?age]
-                               [(+ ?age 1) ?next_year]
-                               [(/ ?age 2) ?half_age]]"#;
-
-        let results = db.query_native(query).await.unwrap();
-        assert_eq!(results[0].get("next_year"), Some(&Value::Int64(41)));
-        assert_eq!(results[0].get("half_age"), Some(&Value::Int64(20)));
-    }
-
-    #[tokio::test]
-    async fn test_datalog_comparison_predicates() {
-        let db = setup_api_db().await;
-        // Test != and >=
-        let query = r#"[:find ?name
-                        :where [?e :user/name ?name]
-                               [?e :user/age ?age]
-                               [(!= ?name "Bob")]
-                               [(>= ?age 30)]]"#;
-
-        let results = db.query_native(query).await.unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].get("name"), Some(&Value::String("Alice".into())));
-    }
-
-    #[tokio::test]
-    async fn test_datalog_string_functions() {
-        let db = setup_api_db().await;
-        // Test `str` concatenation
-        let query = r#"[:find ?greeting
-                        :where [?e :user/name "Alice"]
-                               [(str "Hello, " "Alice" "!") ?greeting]]"#;
-
-        let results = db.query_native(query).await.unwrap();
-        assert_eq!(
-            results[0].get("greeting"),
-            Some(&Value::String("Hello, Alice!".into()))
-        );
-    }
-
-    #[tokio::test]
-    async fn test_datalog_native_sql_fallback() {
-        let db = setup_api_db().await;
-        // If a function isn't natively mapped, our planner falls back to raw DataFusion SQL functions.
-        // Let's test calling `UPPER` on a string.
-        let query = r#"[:find ?yelling
-                        :where [?e :user/name "Bob"]
-                               [?e :user/name ?n]
-                               [(upper ?n) ?yelling]]"#;
-
-        let results = db.query_native(query).await.unwrap();
-        assert_eq!(
-            results[0].get("yelling"),
-            Some(&Value::String("BOB".into()))
-        );
-    }
-
-    #[tokio::test]
-    async fn test_explicit_schema_transaction_and_query() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = MesoDb::open(
-            dir.path().join("explicit_schema.db"),
-            SchemaMap::new(),
-            Config::default(),
-        )
-        .unwrap();
-
-        // 1. Transact the explicit schema
-        let attrs = vec![
-            AttributeDefinition {
-                ident: ":product/sku".into(),
-                value_type: ValueType::String,
-                is_unique: true,
-                cardinality: crate::schema::Cardinality::One,
-            },
-            AttributeDefinition {
-                ident: ":product/price".into(),
-                value_type: ValueType::Float64,
-                is_unique: false,
-                cardinality: crate::schema::Cardinality::One,
-            },
-        ];
-
-        let added = db.transact_schema(attrs).await.unwrap();
-        assert_eq!(added.len(), 2);
-        assert_eq!(added[0].ident, ":product/sku");
-        assert_eq!(added[1].ident, ":product/price");
-
-        // 2. Verify the lock-free WorldView pointer updated instantly
-        {
-            let view = { db.world_view.read().clone() };
-            assert!(view.schema.contains_ident(":product/sku"));
-            assert!(view.schema.contains_ident(":product/price"));
-        }
-
-        // 3. Immediately transact data using the new schema!
-        // If the pointer swap or timeline update failed, this or the query will panic.
-        db.transact(vec![
-            Fact {
-                e: 100,
-                ident: ":product/sku".into(),
-                v: Value::String("XJ-900".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 100,
-                ident: ":product/price".into(),
-                v: Value::Float64(99.99),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-
-        // 4. Query the data to prove the QueryPlanner sees the new timeline
-        let query =
-            r#"[:find ?sku ?price :where [?e :product/sku ?sku] [?e :product/price ?price]]"#;
-        let results = db.query_native(query).await.unwrap();
-
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].get("sku"), Some(&Value::String("XJ-900".into())));
-        assert_eq!(results[0].get("price"), Some(&Value::Float64(99.99)));
-    }
-
-    #[tokio::test]
-    async fn test_history_api_5_tuple_audit() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/status", ValueType::String, false);
-
-        let db = MesoDb::open(dir.path().join("history.db"), schema, Config::default()).unwrap();
-
-        // T = 100: User becomes "active"
-        db.transact_at(
-            vec![Fact {
-                e: 1,
-                ident: ":user/status".into(),
-                v: Value::String("active".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }],
-            100,
-        )
-        .await
-        .unwrap();
-
-        // T = 200: User changes to "inactive"
-        // Under the hood, this bitemporally closes "active" (retraction) and asserts "inactive".
-        db.transact_at(
-            vec![Fact {
-                e: 1,
-                ident: ":user/status".into(),
-                v: Value::String("inactive".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }],
-            200,
-        )
-        .await
-        .unwrap();
-
-        // THE QUERY: Give me the raw audit trail of all values, transactions, and ops for Entity 1's status.
-        let query = r#"[:find ?v ?tx ?op :where [1 :user/status ?v ?tx ?op]]"#;
-
-        // Execute with the new history API enabled
-        let opts = QueryOptions {
-            history: true,
-            format: OutputFormat::Tabular,
-            ..Default::default()
-        };
-
-        let results = db.query_with_options(query, opts).await.unwrap();
-
-        let batch = &results[0];
-
-        // We expect EXACTLY 3 rows:
-        // 1. The original "active" assertion (T=1)
-        // 2. The "active" retraction (T=2)
-        // 3. The new "inactive" assertion (T=2)
-        assert_eq!(
-            batch.num_rows(),
-            3,
-            "History view must return uncollapsed assertions and retractions."
-        );
-
-        let val_col = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::StringArray>()
-            .unwrap();
-        let tx_col = batch
-            .column(1)
-            .as_any()
-            .downcast_ref::<arrow::array::UInt64Array>()
-            .unwrap();
-        let op_col = batch
-            .column(2)
-            .as_any()
-            .downcast_ref::<arrow::array::BooleanArray>()
-            .unwrap();
-
-        // Row 0: Assert "active" at Tx 1
-        assert_eq!(val_col.value(0), "active");
-        assert_eq!(tx_col.value(0), 1);
-        assert!(op_col.value(0));
-
-        // Row 1: Retract "active" at Tx 2
-        assert_eq!(val_col.value(1), "active");
-        assert_eq!(tx_col.value(1), 2);
-        assert!(!op_col.value(1));
-
-        // Row 2: Assert "inactive" at Tx 2
-        assert_eq!(val_col.value(2), "inactive");
-        assert_eq!(tx_col.value(2), 2);
-        assert!(op_col.value(2));
-    }
-
-    // =====================================================================
-    // SUITE 3: POINT-IN-TIME (SNAPSHOT) QUERIES
-    // =====================================================================
-
-    #[tokio::test]
-    async fn test_point_in_time_snapshot_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":item/price", ValueType::Int64, false);
-        let db = MesoDb::open(dir.path().join("pit1.db"), schema, Config::default()).unwrap();
-
-        // T=100: Assert Initial Price
-        db.transact_at(
-            vec![Fact {
-                e: 1,
-                ident: ":item/price".into(),
-                v: Value::Int64(50),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }],
-            100,
-        )
-        .await
-        .unwrap();
-
-        // T=200: Overwrite Price
-        db.transact_at(
-            vec![Fact {
-                e: 1,
-                ident: ":item/price".into(),
-                v: Value::Int64(75),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }],
-            200,
-        )
-        .await
-        .unwrap();
-
-        let query = r#"[:find ?price :where [1 :item/price ?price]]"#;
-
-        // Snapshot at T=150 (Should see 50)
-        let res_150 = db
-            .query_with_options(
-                query,
-                QueryOptions {
-                    as_of: Some(150),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let val_150 = res_150[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::Int64Array>()
-            .unwrap()
-            .value(0);
-        assert_eq!(val_150, 50, "At T=150, the price should be 50");
-
-        // Snapshot at T=250 (Should see 75)
-        let res_250 = db
-            .query_with_options(
-                query,
-                QueryOptions {
-                    as_of: Some(250),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let val_250 = res_250[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::Int64Array>()
-            .unwrap()
-            .value(0);
-        assert_eq!(val_250, 75, "At T=250, the price should be 75");
-    }
-
-    #[tokio::test]
-    async fn test_point_in_time_retraction_visibility() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/tag", ValueType::String, false);
-        let db = MesoDb::open(dir.path().join("pit2.db"), schema, Config::default()).unwrap();
-
-        // T=10: Assert Tag
-        db.transact_at(
-            vec![Fact {
-                e: 2,
-                ident: ":user/tag".into(),
-                v: Value::String("beta".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }],
-            10,
-        )
-        .await
-        .unwrap();
-
-        // T=20: Retract Tag
-        db.transact_at(
-            vec![Fact {
-                e: 2,
-                ident: ":user/tag".into(),
-                v: Value::String("beta".into()),
-                op: false,
-                cas_old_v: Some(Value::String("beta".into())),
-                valid_time: None,
-            }],
-            20,
-        )
-        .await
-        .unwrap();
-
-        let query = r#"[:find ?tag :where [2 :user/tag ?tag]]"#;
-
-        // At T=15, the tag is active
-        let res_15 = db
-            .query_with_options(
-                query,
-                QueryOptions {
-                    as_of: Some(15),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            res_15[0].num_rows(),
-            1,
-            "Tag should exist before retraction"
-        );
-
-        // At T=25, the tag is gone
-        let res_25 = db
-            .query_with_options(
-                query,
-                QueryOptions {
-                    as_of: Some(25),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert!(
-            res_25.is_empty() || res_25[0].num_rows() == 0,
-            "Tag should be completely invisible after retraction"
-        );
-    }
-
-    // =====================================================================
-    // SUITE 4: ACROSS-TIME (HISTORY) QUERIES
-    // =====================================================================
-
-    #[tokio::test]
-    async fn test_across_time_entity_audit_trail() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":order/status", ValueType::String, false);
-        let db = MesoDb::open(dir.path().join("at1.db"), schema, Config::default()).unwrap();
-
-        db.transact_at(
-            vec![Fact {
-                e: 99,
-                ident: ":order/status".into(),
-                v: Value::String("pending".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }],
-            100,
-        )
-        .await
-        .unwrap();
-        db.transact_at(
-            vec![Fact {
-                e: 99,
-                ident: ":order/status".into(),
-                v: Value::String("shipped".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }],
-            200,
-        )
-        .await
-        .unwrap();
-
-        // Query: Show me EVERY assertion made to this order's status over time
-        let query =
-            r#"[:find ?status ?tx :where [99 :order/status ?status ?tx ?op] [(= ?op true)]]"#;
-        let opts = QueryOptions {
-            history: true,
-            format: OutputFormat::Tabular,
-            ..Default::default()
-        };
-        let res = db.query_with_options(query, opts).await.unwrap();
-
-        let total_rows: usize = res.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(
-            total_rows, 2,
-            "History view should yield both the historical 'pending' and current 'shipped' assertions"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_across_time_temporal_self_join() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":device/state", ValueType::String, false);
-        let db = MesoDb::open(dir.path().join("at2.db"), schema, Config::default()).unwrap();
-
-        db.transact_at(
-            vec![Fact {
-                e: 42,
-                ident: ":device/state".into(),
-                v: Value::String("offline".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }],
-            10,
-        )
-        .await
-        .unwrap();
-        db.transact_at(
-            vec![Fact {
-                e: 42,
-                ident: ":device/state".into(),
-                v: Value::String("online".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }],
-            20,
-        )
-        .await
-        .unwrap();
-
-        // Query: Self-join the history stream to find the exact state transition pair
-        let query = r#"
-            [:find ?past_state ?new_state
-             :where
-                [42 :device/state ?past_state ?tx1 ?op1]
-                [42 :device/state ?new_state ?tx2 ?op2]
-                [(= ?op1 true)]
-                [(= ?op2 true)]
-                [(< ?tx1 ?tx2)]
-            ]
-        "#;
-
-        let opts = QueryOptions {
-            history: true,
-            format: OutputFormat::Tabular,
-            ..Default::default()
-        };
-        let res = db.query_with_options(query, opts).await.unwrap();
-
-        let batch = &res[0];
-        assert_eq!(
-            batch.num_rows(),
-            1,
-            "Should identify exactly one state transition"
-        );
-
-        let past_col = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::StringArray>()
-            .unwrap();
-        let new_col = batch
-            .column(1)
-            .as_any()
-            .downcast_ref::<arrow::array::StringArray>()
-            .unwrap();
-
-        assert_eq!(past_col.value(0), "offline");
-        assert_eq!(new_col.value(0), "online");
-    }
-
-    // =====================================================================
-    // SUITE 5: HISTORY API WRAPPERS
-    // =====================================================================
-
-    async fn setup_history_db(name: &str) -> MesoDb {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":doc/title", ValueType::String, false);
-
-        let db = MesoDb::open(dir.path().join(name), schema, Config::default()).unwrap();
-
-        // Tx 1: Assert "Draft"
-        db.transact(vec![Fact {
-            e: 100,
-            ident: ":doc/title".into(),
-            v: Value::String("Draft".into()),
-            op: true,
-            cas_old_v: None,
-            valid_time: None,
-        }])
-        .await
-        .unwrap();
-        // Tx 2: Overwrite with "Final" (Creates Retract "Draft" + Assert "Final")
-        db.transact(vec![Fact {
-            e: 100,
-            ident: ":doc/title".into(),
-            v: Value::String("Final".into()),
-            op: true,
-            cas_old_v: None,
-            valid_time: None,
-        }])
-        .await
-        .unwrap();
-
-        db
-    }
-
-    // --- 1. db.history() Tests ---
-
-    #[tokio::test]
-    async fn test_history_wrapper_returns_all_batches() {
-        let db = setup_history_db("hist_wrapper_1.db").await;
-        let query = r#"[:find ?v ?op :where [100 :doc/title ?v _ ?op]]"#;
-
-        let batches = db.history(query).await.unwrap();
-        assert!(!batches.is_empty());
-
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 3, "Should return exactly 3 historical records");
-    }
-
-    #[tokio::test]
-    async fn test_history_wrapper_arrow_downcasting() {
-        let db = setup_history_db("hist_wrapper_2.db").await;
-        let query = r#"[:find ?op :where [100 :doc/title "Draft" _ ?op]]"#;
-
-        let batches = db.history(query).await.unwrap();
-        let op_col = batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::BooleanArray>()
-            .unwrap();
-
-        // "Draft" should have two entries: the initial assertion (true), and the subsequent retraction (false)
-        assert_eq!(op_col.len(), 2);
-        // We aren't guaranteeing sort order in this simple query, so we just check it contains both
-        let ops: Vec<bool> = (0..op_col.len()).map(|i| op_col.value(i)).collect();
-        assert!(ops.contains(&true));
-        assert!(ops.contains(&false));
-    }
-
-    // --- 2. db.history_native() Tests ---
-
-    #[tokio::test]
-    async fn test_history_native_maps_correct_keys() {
-        let db = setup_history_db("hist_native_1.db").await;
-        let query = r#"[:find ?v ?op :where [100 :doc/title ?v _ ?op]]"#;
-
-        let results = db.history_native(query).await.unwrap();
-        assert_eq!(results.len(), 3);
-
-        for row in results {
-            assert!(
-                row.contains_key("v"),
-                "Native map should contain the 'v' key"
-            );
-            assert!(
-                row.contains_key("op"),
-                "Native map should contain the 'op' key"
-            );
+/// Full builder-friendly attribute schema specification accepted by [`MesoDb::transact_schema_full`].
+#[derive(Debug, Clone)]
+pub struct AttributeSpec {
+    /// Namespaced keyword identifier (e.g., `":user/email"`).
+    pub ident: String,
+    /// Declared [`ValueType`].
+    pub value_type: ValueType,
+    /// Uniqueness mode (`None`, `Value`, or `Identity`).
+    pub unique: UniqueMode,
+    /// Single-valued (`One`) or multi-valued (`Many`) cardinality.
+    pub cardinality: Cardinality,
+    /// Whether this `Ref` attribute owns child component entities.
+    pub is_component: bool,
+    /// Whether historical versions of this attribute may be omitted during compaction.
+    pub no_history: bool,
+}
+
+impl AttributeSpec {
+    /// Creates a new [`AttributeSpec`] with [`Cardinality::One`], [`UniqueMode::None`], `is_component = false`, and `no_history = false`.
+    pub fn new(ident: impl Into<String>, value_type: ValueType) -> Self {
+        Self {
+            ident: ident.into(),
+            value_type,
+            unique: UniqueMode::None,
+            cardinality: Cardinality::One,
+            is_component: false,
+            no_history: false,
         }
     }
 
-    #[tokio::test]
-    async fn test_history_native_preserves_value_types() {
-        let db = setup_history_db("hist_native_2.db").await;
-        // Specifically look for the active "Final" state
-        let query = r#"[:find ?v ?op :where [100 :doc/title ?v _ ?op] [(= ?v "Final")]]"#;
-
-        let results = db.history_native(query).await.unwrap();
-        assert_eq!(results.len(), 1);
-
-        let row = &results[0];
-        assert_eq!(row.get("v"), Some(&Value::String("Final".into())));
-        assert_eq!(row.get("op"), Some(&Value::Boolean(true)));
+    /// Sets the [`UniqueMode`] constraint for this attribute specification.
+    #[must_use]
+    pub fn unique(mut self, unique: UniqueMode) -> Self {
+        self.unique = unique;
+        self
     }
 
-    // --- 3. db.history_json() Tests ---
-
-    #[tokio::test]
-    async fn test_history_json_array_format() {
-        let db = setup_history_db("hist_json_1.db").await;
-        let query = r#"[:find ?v :where [100 :doc/title ?v _ _]]"#;
-
-        let json_str = db.history_json(query).await.unwrap();
-
-        // Should be a valid JSON array of objects
-        assert!(json_str.starts_with('['));
-        assert!(json_str.ends_with(']'));
-
-        // Both string states should exist in the raw JSON output
-        assert!(json_str.contains(r#"{"v":"Draft"}"#));
-        assert!(json_str.contains(r#"{"v":"Final"}"#));
+    /// Sets the [`Cardinality`] for this attribute specification.
+    #[must_use]
+    pub fn cardinality(mut self, cardinality: Cardinality) -> Self {
+        self.cardinality = cardinality;
+        self
     }
 
-    #[tokio::test]
-    async fn test_history_json_handles_booleans() {
-        let db = setup_history_db("hist_json_2.db").await;
-        let query = r#"[:find ?op :where [100 :doc/title "Draft" _ ?op]]"#;
-
-        let json_str = db.history_json(query).await.unwrap();
-
-        // "op" maps to native JSON booleans, not strings
-        assert!(json_str.contains(r#"{"op":true}"#));
-        assert!(json_str.contains(r#"{"op":false}"#));
+    /// Marks whether this [`ValueType::Ref`] attribute owns child component entities.
+    #[must_use]
+    pub fn is_component(mut self, is_component: bool) -> Self {
+        self.is_component = is_component;
+        self
     }
 
-    // --- 4. db.history_edn() Tests ---
-
-    #[tokio::test]
-    async fn test_history_edn_keyword_formatting() {
-        let db = setup_history_db("hist_edn_1.db").await;
-        let query = r#"[:find ?v :where [100 :doc/title ?v _ _]]"#;
-
-        let edn_str = db.history_edn(query).await.unwrap();
-
-        // EDN format prepends keys with colons
-        assert!(edn_str.contains(r#"{:v "Draft"}"#));
-        assert!(edn_str.contains(r#"{:v "Final"}"#));
+    /// Marks whether historical versions of this attribute may be omitted during compaction.
+    #[must_use]
+    pub fn no_history(mut self, no_history: bool) -> Self {
+        self.no_history = no_history;
+        self
     }
-
-    #[tokio::test]
-    async fn test_history_edn_multiple_records() {
-        let db = setup_history_db("hist_edn_2.db").await;
-        let query = r#"[:find ?v ?op :where [100 :doc/title ?v _ ?op]]"#;
-
-        let edn_str = db.history_edn(query).await.unwrap();
-
-        // The output should be an EDN array [...] containing multiple maps
-        assert!(edn_str.starts_with('['));
-        assert!(edn_str.ends_with(']'));
-
-        // Check for specific exact EDN state representations
-        assert!(edn_str.contains(r#":v "Draft""#));
-        assert!(edn_str.contains(r#":op false"#)); // The retraction
-        assert!(edn_str.contains(r#":op true"#)); // The assertions
-    }
-
-    // =====================================================================
-    // SUITE 6: LOGICAL OPERATORS (OR / NOT)
-    // =====================================================================
-
-    #[tokio::test]
-    async fn test_datalog_or_clause() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":account/status", ValueType::String, false);
-        schema.add_attribute(":account/type", ValueType::String, false);
-
-        let db = MesoDb::open(dir.path().join("or_logic.db"), schema, Config::default()).unwrap();
-
-        db.transact(vec![
-            // Account 1: Active Admin (Matches both)
-            Fact {
-                e: 1,
-                ident: ":account/status".into(),
-                v: Value::String("active".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 1,
-                ident: ":account/type".into(),
-                v: Value::String("admin".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            // Account 2: Inactive Admin (Matches type)
-            Fact {
-                e: 2,
-                ident: ":account/status".into(),
-                v: Value::String("inactive".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 2,
-                ident: ":account/type".into(),
-                v: Value::String("admin".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            // Account 3: Active User (Matches status)
-            Fact {
-                e: 3,
-                ident: ":account/status".into(),
-                v: Value::String("active".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 3,
-                ident: ":account/type".into(),
-                v: Value::String("user".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            // Account 4: Inactive User (Matches NEITHER)
-            Fact {
-                e: 4,
-                ident: ":account/status".into(),
-                v: Value::String("inactive".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 4,
-                ident: ":account/type".into(),
-                v: Value::String("user".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-
-        // THE QUERY: Find any account that is EITHER 'active' OR an 'admin'
-        let query = r#"
-            [:find ?e
-             :where
-                (or [?e :account/status "active"]
-                    [?e :account/type "admin"])]
-        "#;
-
-        let results = db.query(query).await.unwrap();
-
-        // Sum the rows across all parallel Arrow partitions
-        let total_rows: usize = results.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(
-            total_rows, 3,
-            "OR clause should return the union of the matching branches"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_datalog_not_clause() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":account/status", ValueType::String, false);
-        schema.add_attribute(":account/type", ValueType::String, false);
-
-        let db = MesoDb::open(dir.path().join("not_logic.db"), schema, Config::default()).unwrap();
-
-        db.transact(vec![
-            // Account 1: Active Admin
-            Fact {
-                e: 1,
-                ident: ":account/status".into(),
-                v: Value::String("active".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 1,
-                ident: ":account/type".into(),
-                v: Value::String("admin".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            // Account 2: Inactive Admin
-            Fact {
-                e: 2,
-                ident: ":account/status".into(),
-                v: Value::String("inactive".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 2,
-                ident: ":account/type".into(),
-                v: Value::String("admin".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-
-        // THE QUERY: Find 'admins' who are NOT 'active'
-        let query = r#"
-            [:find ?e
-             :where
-                [?e :account/type "admin"]
-                (not [?e :account/status "active"])]
-        "#;
-
-        let results = db.query(query).await.unwrap();
-
-        let total_rows: usize = results.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(
-            total_rows, 1,
-            "NOT clause should filter out the active admin"
-        );
-
-        // Find the actual row regardless of which partition it landed in
-        let mut found_e = 0;
-        for batch in results {
-            if batch.num_rows() > 0 {
-                let e_col = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<arrow::array::UInt64Array>()
-                    .unwrap();
-                found_e = e_col.value(0);
-                break;
-            }
-        }
-        assert_eq!(found_e, 2);
-    }
-
-    // =====================================================================
-    // SUITE 7: REIFIED TRANSACTIONS
-    // =====================================================================
-
-    #[tokio::test]
-    async fn test_reified_transactions() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":tx/author", ValueType::String, false);
-        schema.add_attribute(":user/name", ValueType::String, false);
-
-        let db = MesoDb::open(dir.path().join("reified.db"), schema, Config::default()).unwrap();
-
-        // Transact a user, AND attach metadata to the transaction itself using `e: 0`
-        let report = db
-            .transact(vec![
-                Fact {
-                    e: 100,
-                    ident: ":user/name".into(),
-                    v: Value::String("Alice".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-                Fact {
-                    e: 0,
-                    ident: ":tx/author".into(),
-                    v: Value::String("SystemAdmin".into()),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                },
-            ])
-            .await
-            .unwrap();
-
-        let actual_tx = report.tx_id;
-
-        // QUERY 1: Did the transaction entity get written?
-        let query_tx = format!("[:find ?author :where [{} :tx/author ?author]]", actual_tx);
-        let results_tx = db.query_native(&query_tx).await.unwrap();
-
-        assert_eq!(results_tx.len(), 1, "Transaction entity should exist");
-        assert_eq!(
-            results_tx[0].get("author"),
-            Some(&Value::String("SystemAdmin".into()))
-        );
-
-        // QUERY 2: The History Audit Join!
-        // "Find the user's name, and the author of the transaction that wrote it."
-        let query_audit = r#"
-            [:find ?name ?author
-             :where
-                [100 :user/name ?name ?tx true]
-                [?tx :tx/author ?author]]
-        "#;
-
-        let opts = QueryOptions {
-            history: true,
-            format: OutputFormat::Tabular,
-            ..Default::default()
-        };
-        let results_audit = db
-            .query_native_with_options(query_audit, opts)
-            .await
-            .unwrap();
-
-        assert_eq!(results_audit.len(), 1);
-        assert_eq!(
-            results_audit[0].get("name"),
-            Some(&Value::String("Alice".into()))
-        );
-        assert_eq!(
-            results_audit[0].get("author"),
-            Some(&Value::String("SystemAdmin".into()))
-        );
-    }
-
-    // =====================================================================
-    // SUITE 8: USER-SPACE LOCKING & CONCURRENCY EDGE CASES
-    // =====================================================================
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_parking_lot_split_lock_avoidance() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(
-            MesoDb::open(
-                dir.path().join("pl_split.db"),
-                SchemaMap::new(),
-                Config::default(),
-            )
-            .unwrap(),
-        );
-
-        db.transact(vec![Fact {
-            e: 1,
-            ident: ":test/a".into(),
-            v: Value::Int64(1),
-            op: true,
-            cas_old_v: None,
-            valid_time: None,
-        }])
-        .await
-        .unwrap();
-        let initial_tx_id = db.transactor.lock().await.current_tx_id - 1;
-
-        let db_clone = db.clone();
-
-        // Emulate the background compactor removing a batch using the Option 1 In-Lock Mutation
-        let worker_handle = tokio::spawn(async move {
-            let mut writer = db_clone.world_view.write();
-            tokio::task::block_in_place(|| {
-                std::thread::sleep(std::time::Duration::from_millis(50))
-            }); // Force a contention window inside the lock
-
-            let current_view = writer.as_ref().clone();
-            let mut new_ram = current_view.ram_batches.as_ref().clone();
-            new_ram.retain(|(id, _)| *id != initial_tx_id);
-
-            *writer = Arc::new(WorldView {
-                ram_batches: Arc::new(new_ram),
-                data_dir: current_view.data_dir.clone(),
-                schema: current_view.schema.clone(),
-                timeline: current_view.timeline.clone(),
-                now_index: current_view.now_index.clone(),
-                avt_index: current_view.avt_index.clone(),
-                bitmap_index: current_view.bitmap_index.clone(),
-                dirty_entities: current_view.dirty_entities.clone(),
-                compacted_files: current_view.compacted_files.clone(),
-                volatile_files: current_view.volatile_files.clone(),
-            });
-        });
-
-        // Concurrently push a new transaction. It MUST wait for the background worker's write lock to release.
-        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-        db.transact(vec![Fact {
-            e: 2,
-            ident: ":test/b".into(),
-            v: Value::Int64(2),
-            op: true,
-            cas_old_v: None,
-            valid_time: None,
-        }])
-        .await
-        .unwrap();
-
-        worker_handle.await.unwrap();
-
-        let final_view = db.world_view.read().clone();
-
-        // VALIDATION: The split-lock bug is dead! The compactor removal succeeded, AND the new transaction exists.
-        assert!(
-            !final_view
-                .ram_batches
-                .iter()
-                .any(|(id, _)| id == &initial_tx_id),
-            "Background removal should succeed"
-        );
-        assert!(
-            final_view
-                .ram_batches
-                .iter()
-                .any(|(k, _)| *k > initial_tx_id),
-            "Concurrent transaction insertion should succeed"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_snapshot_read_isolation() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(
-            MesoDb::open(
-                dir.path().join("pl_vis.db"),
-                SchemaMap::new(),
-                Config::default(),
-            )
-            .unwrap(),
-        );
-
-        db.transact(vec![Fact {
-            e: 1,
-            ident: ":sys/init".into(),
-            v: Value::Boolean(true),
-            op: true,
-            cas_old_v: None,
-            valid_time: None,
-        }])
-        .await
-        .unwrap();
-
-        // 1. Thread A loads a snapshot (Tx 0 Genesis + Tx 1)
-        let view_snapshot_early = db.world_view.read().clone();
-
-        // 2. Thread B mutates the database state while Thread A is "reading"
-        db.transact(vec![Fact {
-            e: 2,
-            ident: ":sys/next".into(),
-            v: Value::Boolean(true),
-            op: true,
-            cas_old_v: None,
-            valid_time: None,
-        }])
-        .await
-        .unwrap();
-
-        // 3. Thread C loads a fresh snapshot
-        let view_snapshot_late = db.world_view.read().clone();
-
-        // VALIDATION: Thread A's isolated Arc pointer MUST NOT see Thread B's changes
-        assert_eq!(
-            view_snapshot_early.ram_batches.len(),
-            2,
-            "Early snapshot should only see the genesis and init batches"
-        );
-        assert_eq!(
-            view_snapshot_late.ram_batches.len(),
-            3,
-            "Late snapshot should see all three batches"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn test_parking_lot_high_contention_saturation() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(
-            MesoDb::open(
-                dir.path().join("pl_sat.db"),
-                SchemaMap::new(),
-                Config::default(),
-            )
-            .unwrap(),
-        );
-
-        let mut handles = vec![];
-
-        // Spawn 100 furious reader threads pounding the user-space read lock
-        for _ in 0..100 {
-            let db_clone = db.clone();
-            handles.push(tokio::spawn(async move {
-                for _ in 0..50 {
-                    let _view = db_clone.world_view.read().clone();
-                    tokio::task::yield_now().await;
-                }
-            }));
-        }
-
-        // Spawn a writer pushing updates concurrently
-        let writer_db = db.clone();
-        let writer_handle = tokio::spawn(async move {
-            for i in 1..=10 {
-                writer_db
-                    .transact(vec![Fact {
-                        e: i,
-                        ident: ":sys/count".into(),
-                        v: Value::Int64(i as i64),
-                        op: true,
-                        cas_old_v: None,
-                        valid_time: None,
-                    }])
-                    .await
-                    .unwrap();
-            }
-        });
-
-        let _ = tokio::join!(writer_handle);
-        for h in handles {
-            let _ = h.await;
-        }
-
-        let final_view = db.world_view.read().clone();
-        assert_eq!(
-            final_view.ram_batches.len(),
-            11,
-            "All writes must commit without starvation despite 100 furious readers"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_schema_update_vs_compactor_in_lock_race() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(
-            MesoDb::open(
-                dir.path().join("pl_schema_race.db"),
-                SchemaMap::new(),
-                Config::default(),
-            )
-            .unwrap(),
-        );
-
-        db.transact(vec![Fact {
-            e: 1,
-            ident: ":test/a".into(),
-            v: Value::Int64(1),
-            op: true,
-            cas_old_v: None,
-            valid_time: None,
-        }])
-        .await
-        .unwrap();
-        let tx_id = db.transactor.lock().await.current_tx_id - 1;
-
-        let db_clone = db.clone();
-
-        let compactor_handle = tokio::spawn(async move {
-            let mut writer = db_clone.world_view.write();
-            tokio::task::block_in_place(|| {
-                std::thread::sleep(std::time::Duration::from_millis(100))
-            });
-
-            let current_view = writer.as_ref().clone();
-            let mut new_ram = current_view.ram_batches.as_ref().clone();
-            new_ram.retain(|(id, _)| *id != tx_id);
-
-            *writer = Arc::new(WorldView {
-                ram_batches: Arc::new(new_ram),
-                data_dir: current_view.data_dir.clone(),
-                schema: current_view.schema.clone(),
-                timeline: current_view.timeline.clone(),
-                now_index: current_view.now_index.clone(),
-                avt_index: current_view.avt_index.clone(),
-                bitmap_index: current_view.bitmap_index.clone(),
-                dirty_entities: current_view.dirty_entities.clone(),
-                compacted_files: current_view.compacted_files.clone(),
-                volatile_files: current_view.volatile_files.clone(),
-            });
-        });
-
-        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
-
-        let attr_def = AttributeDefinition {
-            ident: ":new/racing_attr".into(),
-            value_type: ValueType::String,
-            is_unique: false,
-            cardinality: crate::schema::Cardinality::One,
-        };
-        db.transact_schema(vec![attr_def]).await.unwrap();
-
-        compactor_handle.await.unwrap();
-
-        let final_view = db.world_view.read().clone();
-        assert!(
-            !final_view.ram_batches.iter().any(|(id, _)| id == &tx_id),
-            "The compactor must successfully remove the batch"
-        );
-        assert!(
-            final_view.schema.contains_ident(":new/racing_attr"),
-            "The schema update MUST perfectly stack on top of the compactor's removal"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_idempotent_ghost_flush_handling() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = MesoDb::open(
-            dir.path().join("pl_ghost.db"),
-            SchemaMap::new(),
-            Config::default(),
-        )
-        .unwrap();
-
-        // Emulate the background compactor trying to remove a batch that doesn't exist
-        {
-            let writer = db.world_view.write();
-            let current_view = writer.as_ref().clone();
-            let new_ram = current_view.ram_batches.as_ref().clone();
-
-            let pos = new_ram.iter().position(|(id, _)| *id == 9999);
-            if pos.is_none() {
-                // Do nothing. Drop the lock. The pointer remains entirely unmodified.
+}
+
+impl From<AttributeDefinition> for AttributeSpec {
+    fn from(def: AttributeDefinition) -> Self {
+        Self {
+            ident: def.ident,
+            value_type: def.value_type,
+            unique: if def.is_unique {
+                UniqueMode::Value
             } else {
-                panic!("Should not execute");
-            }
+                UniqueMode::None
+            },
+            cardinality: def.cardinality,
+            is_component: false,
+            no_history: false,
         }
-
-        let final_view = db.world_view.read().clone();
-        assert_eq!(
-            final_view.ram_batches.len(),
-            1,
-            "Ghost flushes do not corrupt the RAM map"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn test_monotonic_time_with_safe_ids() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(
-            MesoDb::open(
-                dir.path().join("pl_mono.db"),
-                SchemaMap::new(),
-                Config::default(),
-            )
-            .unwrap(),
-        );
-
-        let mut read_handles = vec![];
-        let mut write_handles = vec![];
-
-        for w in 0..5 {
-            let db_clone = db.clone();
-            write_handles.push(tokio::spawn(async move {
-                for i in 0..20 {
-                    let safe_e = 1000 + (w * 100) + i; // Shifted ID to dodge reified Tx collision
-                    db_clone
-                        .transact(vec![Fact {
-                            e: safe_e,
-                            ident: ":sys/val".into(),
-                            v: Value::Int64(1),
-                            op: true,
-                            cas_old_v: None,
-                            valid_time: None,
-                        }])
-                        .await
-                        .unwrap();
-                }
-            }));
-        }
-
-        for _ in 0..10 {
-            let db_clone = db.clone();
-            read_handles.push(tokio::spawn(async move {
-                let mut max_seen_batches = 0;
-                for _ in 0..100 {
-                    let view = db_clone.world_view.read().clone();
-                    let current_len = view.ram_batches.len();
-                    assert!(
-                        current_len >= max_seen_batches,
-                        "CRITICAL: A reader's view of time moved backwards!"
-                    );
-                    max_seen_batches = current_len;
-                    tokio::task::yield_now().await;
-                }
-            }));
-        }
-
-        for w in write_handles {
-            w.await.unwrap();
-        }
-        for r in read_handles {
-            r.await.unwrap();
-        }
-
-        let final_view = db.world_view.read().clone();
-        assert_eq!(
-            final_view.ram_batches.len(),
-            101,
-            "1 genesis + 100 safe transactions must fully commit"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_generational_memory_pinning_via_arc() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = MesoDb::open(
-            dir.path().join("pl_pin.db"),
-            SchemaMap::new(),
-            Config::default(),
-        )
-        .unwrap();
-
-        let pin_1 = db.world_view.read().clone();
-        db.transact(vec![Fact {
-            e: 1,
-            ident: ":test/a".into(),
-            v: Value::Int64(1),
-            op: true,
-            cas_old_v: None,
-            valid_time: None,
-        }])
-        .await
-        .unwrap();
-
-        let pin_2 = db.world_view.read().clone();
-        db.transact(vec![Fact {
-            e: 2,
-            ident: ":test/b".into(),
-            v: Value::Int64(2),
-            op: true,
-            cas_old_v: None,
-            valid_time: None,
-        }])
-        .await
-        .unwrap();
-
-        // VALIDATION: `parking_lot` + `Arc` preserves the exact memory graph for existing readers
-        assert_eq!(pin_1.ram_batches.len(), 1);
-        assert_eq!(pin_2.ram_batches.len(), 2);
-        assert_eq!(db.world_view.read().ram_batches.len(), 3);
-    }
-
-    #[tokio::test]
-    async fn test_background_compaction_trigger_and_cleanup() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("compaction_test.db");
-
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/score", ValueType::Int64, false);
-
-        // Custom config to force fast flushes and compactions
-        let mut config = Config::embedded();
-        config.compactor.backpressure_threshold = 2; // Compact after 2 files
-        config.storage.memtable_max_rows = 1; // Flush every single datom immediately
-
-        let db = MesoDb::open(db_path, schema, config).unwrap();
-
-        // 1. First transaction -> Fills the 1-row MemTable, flushes to part-000000000001.parquet
-        db.transact(vec![Fact {
-            e: 1,
-            ident: ":user/score".into(),
-            v: Value::Int64(100),
-            op: true,
-            cas_old_v: None,
-            valid_time: None,
-        }])
-        .await
-        .unwrap();
-
-        // Give the async worker a moment to write the first file and clear RAM
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
-        // 2. Second transaction -> Fills MemTable, flushes to part-000000000002.parquet
-        // Since our threshold is 2, this TRIGGERS the detached compaction task!
-        db.transact(vec![Fact {
-            e: 2,
-            ident: ":user/score".into(),
-            v: Value::Int64(200),
-            op: true,
-            cas_old_v: None,
-            valid_time: None,
-        }])
-        .await
-        .unwrap();
-
-        // Wait for the heavy background compaction task to finish merging and cleaning up
-        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
-
-        // 3. Query the data - DataFusion should seamlessly route the query to the new compacted file
-        let query = r#"[:find ?score :where [?e :user/score ?score]]"#;
-        let results = db.query_native(query).await.unwrap();
-
-        assert_eq!(results.len(), 2, "Should find both scores seamlessly");
-
-        // 4. Verify the filesystem state physically matches our architecture
-        let pq_dir = dir.path().join("parquet");
-        let entries = std::fs::read_dir(pq_dir).unwrap();
-        let mut compacted_count = 0;
-        let mut volatile_count = 0;
-
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("compacted-") {
-                compacted_count += 1;
-            } else if name.starts_with("part-") {
-                volatile_count += 1;
-            }
-        }
-
-        assert_eq!(
-            volatile_count, 0,
-            "Volatile parts should have been deleted by the compactor"
-        );
-        assert_eq!(
-            compacted_count, 1,
-            "There should be exactly one compacted file containing all data"
-        );
-    }
-
-    // =====================================================================
-    // PHASE 1: EXPANDED FAST-PATH ROUTER TESTS
-    // =====================================================================
-
-    #[tokio::test]
-    async fn test_fast_path_multi_attribute_eav_lookup() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/name", ValueType::String, false);
-        schema.add_attribute(":user/age", ValueType::Int64, false);
-
-        let db = MesoDb::open(dir.path().join("fp_multi.db"), schema, Config::default()).unwrap();
-
-        db.transact(vec![
-            Fact {
-                e: 101,
-                ident: ":user/name".into(),
-                v: Value::String("Alice".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 101,
-                ident: ":user/age".into(),
-                v: Value::Int64(30),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-
-        // Wait for background worker to flush to index
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-
-        let query = r#"[:find ?n ?a :where [101 :user/name ?n] [101 :user/age ?a]]"#;
-        let results = db.query(query).await.unwrap();
-
-        assert_eq!(results.len(), 1);
-        let batch = &results[0];
-        assert_eq!(batch.num_rows(), 1);
-
-        let n_col = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::StringArray>()
-            .unwrap();
-        let a_col = batch
-            .column(1)
-            .as_any()
-            .downcast_ref::<arrow::array::Int64Array>()
-            .unwrap();
-
-        assert_eq!(n_col.value(0), "Alice");
-        assert_eq!(a_col.value(0), 30);
-    }
-
-    #[tokio::test]
-    async fn test_fast_path_ave_inverted_lookup() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/email", ValueType::String, true);
-
-        let db = MesoDb::open(dir.path().join("fp_ave.db"), schema, Config::default()).unwrap();
-
-        db.transact(vec![Fact {
-            e: 88,
-            ident: ":user/email".into(),
-            v: Value::String("target@example.com".into()),
-            op: true,
-            cas_old_v: None,
-            valid_time: None,
-        }])
-        .await
-        .unwrap();
-
-        // Wait for background worker to update AveIndex
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-
-        let query = r#"[:find ?e :where [?e :user/email "target@example.com"]]"#;
-        let results = db.query(query).await.unwrap();
-
-        assert_eq!(results.len(), 1);
-        let batch = &results[0];
-        assert_eq!(batch.num_rows(), 1);
-
-        let e_col = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::UInt64Array>()
-            .unwrap();
-        assert_eq!(e_col.value(0), 88);
-    }
-
-    #[tokio::test]
-    async fn test_fast_path_constant_entity_pull() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/name", ValueType::String, false);
-        schema.add_attribute(":user/age", ValueType::Int64, false);
-
-        let mut config = Config::default();
-        config.storage.memtable_max_rows = 1;
-        config.compactor.backpressure_threshold = 1;
-
-        let db = MesoDb::open(dir.path().join("fp_pull.db"), schema, config).unwrap();
-
-        db.transact(vec![
-            Fact {
-                e: 42,
-                ident: ":user/name".into(),
-                v: Value::String("Bob".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 42,
-                ident: ":user/age".into(),
-                v: Value::Int64(45),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-
-        let query = r#"[:find (pull ?e [:user/name :user/age]) :where [42 :user/name _]]"#;
-        let json_res = db.query_json(query).await.unwrap();
-
-        assert!(json_res.contains(r#""user/name":"Bob""#));
-        assert!(json_res.contains(r#""user/age":45"#));
-    }
-
-    #[tokio::test]
-    async fn test_fast_path_ram_dirty_set_fallback() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/score", ValueType::Int64, false);
-
-        let db = MesoDb::open(dir.path().join("fp_dirty.db"), schema, Config::default()).unwrap();
-
-        // Fact in RAM (Not yet flushed to index)
-        db.transact(vec![Fact {
-            e: 777,
-            ident: ":user/score".into(),
-            v: Value::Int64(9000),
-            op: true,
-            cas_old_v: None,
-            valid_time: None,
-        }])
-        .await
-        .unwrap();
-
-        // 1. Immediate query when entity is in dirty set -> Must fall back to DataFusion safely and find result
-        let query = r#"[:find ?s :where [777 :user/score ?s]]"#;
-        let results_ram = db.query(query).await.unwrap();
-        let total_rows_ram: usize = results_ram.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows_ram, 1);
-
-        // 2. Wait for flush -> Dirty set clears, fast-path executes from B+Tree directly
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-
-        let results_disk = db.query(query).await.unwrap();
-        let total_rows_disk: usize = results_disk.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows_disk, 1);
-    }
-
-    #[tokio::test]
-    async fn test_fast_path_bitmap_intersection_join() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/status", ValueType::String, false);
-        schema.add_attribute(":user/name", ValueType::String, false);
-
-        let db = MesoDb::open(dir.path().join("fp_join.db"), schema, Config::default()).unwrap();
-
-        db.transact(vec![
-            Fact {
-                e: 200,
-                ident: ":user/status".into(),
-                v: Value::String("active".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 200,
-                ident: ":user/name".into(),
-                v: Value::String("ActiveAlice".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 201,
-                ident: ":user/status".into(),
-                v: Value::String("inactive".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 201,
-                ident: ":user/name".into(),
-                v: Value::String("InactiveBob".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-
-        // Wait for background worker to flush RAM to the B-Tree / Bitmap indices
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-
-        let query = r#"[:find ?name :where [?e :user/status "active"] [?e :user/name ?name]]"#;
-        let results = db.query(query).await.unwrap();
-
-        assert_eq!(results.len(), 1);
-        let batch = &results[0];
-        assert_eq!(
-            batch.num_rows(),
-            1,
-            "Should bypass DataFusion and return exactly one row natively"
-        );
-
-        let name_col = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::StringArray>()
-            .unwrap();
-
-        assert_eq!(name_col.value(0), "ActiveAlice");
-    }
-
-    #[tokio::test]
-    async fn test_fast_path_entity_range_scan() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":sys/log", ValueType::String, false);
-
-        // FIX: Force immediate background flushes to clear RAM and enable the Fast-Path
-        let mut config = Config::default();
-        config.storage.memtable_max_rows = 1;
-        config.compactor.backpressure_threshold = 1;
-
-        let db = MesoDb::open(dir.path().join("fp_range.db"), schema, config).unwrap();
-
-        let mut facts = Vec::new();
-        for i in 100..=105 {
-            facts.push(Fact {
-                e: i,
-                ident: ":sys/log".into(),
-                v: Value::String(format!("Log {}", i)),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            });
-        }
-        db.transact(facts).await.unwrap();
-
-        // Flush RAM state to the native B-Tree index
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-
-        let query = r#"[:find ?v :where [?e :sys/log ?v] [(>= ?e 102)] [(< ?e 105)]]"#;
-        let results = db.query(query).await.unwrap();
-
-        assert_eq!(
-            results.len(),
-            1,
-            "Should bypass DataFusion and return exactly one row natively"
-        );
-        let batch = &results[0];
-
-        // Excludes 100, 101, and 105
-        assert_eq!(
-            batch.num_rows(),
-            3,
-            "Range scan should cleanly fetch 102, 103, and 104 natively"
-        );
-
-        let val_col = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::StringArray>()
-            .unwrap();
-        assert_eq!(val_col.value(0), "Log 102");
-        assert_eq!(val_col.value(2), "Log 104");
-    }
-
-    #[tokio::test]
-    async fn test_fast_path_value_range_scan() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":item/price", ValueType::Int64, false);
-
-        // Force background syncs immediately
-        let mut config = Config::default();
-        config.storage.memtable_max_rows = 1;
-        config.compactor.backpressure_threshold = 1;
-
-        let db = MesoDb::open(dir.path().join("fp_val_range.db"), schema, config).unwrap();
-
-        let mut facts = Vec::new();
-        for i in 1..=5 {
-            facts.push(Fact {
-                e: i,
-                ident: ":item/price".into(),
-                v: Value::Int64(i as i64 * 10), // Prices: 10, 20, 30, 40, 50
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            });
-        }
-        db.transact(facts).await.unwrap();
-
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-
-        let query =
-            r#"[:find ?e :where [?e :item/price ?price] [(>= ?price 20)] [(<= ?price 40)]]"#;
-        let results = db.query(query).await.unwrap();
-
-        assert_eq!(results.len(), 1, "Should bypass DataFusion natively");
-        let batch = &results[0];
-
-        // Excludes 10 and 50
-        assert_eq!(
-            batch.num_rows(),
-            3,
-            "Range scan should fetch 20, 30, and 40"
-        );
-
-        let e_col = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::UInt64Array>()
-            .unwrap();
-
-        let mut e_ids = vec![e_col.value(0), e_col.value(1), e_col.value(2)];
-        e_ids.sort();
-        // Since price = e * 10, target entities are 2, 3, and 4
-        assert_eq!(e_ids, vec![2, 3, 4]);
-    }
-
-    #[tokio::test]
-    async fn test_cumulative_memtable_row_threshold_flush() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":item/val", ValueType::Int64, false);
-
-        let mut config = Config::default();
-        config.storage.memtable_max_rows = 3;
-        config.compactor.backpressure_threshold = 10;
-
-        let db = MesoDb::open(dir.path().join("cum_rows.db"), schema, config).unwrap();
-
-        // Three 1-row transactions: individually below threshold (3), cumulatively hit 3
-        for i in 1..=3 {
-            db.transact(vec![Fact {
-                e: i,
-                ident: ":item/val".into(),
-                v: Value::Int64(i as i64 * 10),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }])
-            .await
-            .unwrap();
-        }
-
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-
-        let view = db.world_view.read().clone();
-        assert_eq!(
-            view.ram_batches.len(),
-            1,
-            "All 3 cumulative batches should be evicted from RAM once threshold is reached"
-        );
-        assert!(
-            view.dirty_entities.is_empty(),
-            "Dirty entities should clear after cumulative flush"
-        );
-
-        let res = db
-            .query_native(r#"[:find ?v :where [2 :item/val ?v]]"#)
-            .await
-            .unwrap();
-        assert_eq!(res.len(), 1);
-        assert_eq!(res[0].get("v"), Some(&Value::Int64(20)));
-    }
-
-    #[tokio::test]
-    async fn test_cumulative_memtable_byte_threshold_flush() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":doc/body", ValueType::String, false);
-
-        let mut config = Config::default();
-        config.storage.memtable_max_rows = 100_000;
-        config.storage.memtable_max_bytes = 2048; // 2 KB byte cap
-        config.compactor.backpressure_threshold = 10;
-
-        let db = MesoDb::open(dir.path().join("cum_bytes.db"), schema, config).unwrap();
-
-        let large_payload = "x".repeat(1500);
-        for i in 1..=2 {
-            db.transact(vec![Fact {
-                e: i,
-                ident: ":doc/body".into(),
-                v: Value::String(large_payload.clone()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }])
-            .await
-            .unwrap();
-        }
-
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-
-        let view = db.world_view.read().clone();
-        assert_eq!(
-            view.ram_batches.len(),
-            1,
-            "Byte threshold should trigger flush and RAM eviction even when row count is low"
-        );
-        assert!(view.dirty_entities.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_startup_wal_recovery_populates_tier1_indexes() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("wal_idx_recovery.db");
-
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/name", ValueType::String, false);
-
-        // Keep memtable large so data stays only in the WAL before drop
-        let mut config = Config::default();
-        config.storage.memtable_max_rows = 50_000;
-
-        {
-            let db = MesoDb::open(&db_path, schema.clone(), config.clone()).unwrap();
-            db.transact(vec![Fact {
-                e: 55,
-                ident: ":user/name".into(),
-                v: Value::String("RecoveredAlice".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }])
-            .await
-            .unwrap();
-        }
-
-        // Reopen and allow background worker to index the WAL-recovered batch
-        let recovered_db = MesoDb::open(&db_path, schema, config).unwrap();
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-
-        let view = recovered_db.world_view.read().clone();
-        assert!(
-            view.dirty_entities.is_empty(),
-            "Recovered batch should be indexed and evicted from dirty_entities"
-        );
-        assert_eq!(
-            view.now_index.get(55, 100).unwrap(),
-            Some(Value::String("RecoveredAlice".into())),
-            "NowIndex must be populated from WAL recovery"
-        );
-
-        let res = recovered_db
-            .query_native(r#"[:find ?n :where [55 :user/name ?n]]"#)
-            .await
-            .unwrap();
-        assert_eq!(res.len(), 1);
-        assert_eq!(
-            res[0].get("n"),
-            Some(&Value::String("RecoveredAlice".into()))
-        );
-    }
-
-    #[tokio::test]
-    async fn test_wal_checkpoint_and_idempotent_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("wal_checkpoint.db");
-
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/name", ValueType::String, false);
-
-        let config = Config::default();
-        let initial_wal_len;
-
-        {
-            let db = MesoDb::open(&db_path, schema.clone(), config.clone()).unwrap();
-            for i in 1..=20 {
-                db.transact(vec![Fact {
-                    e: i,
-                    ident: ":user/name".into(),
-                    v: Value::String(format!("User_{}", i)),
-                    op: true,
-                    cas_old_v: None,
-                    valid_time: None,
-                }])
-                .await
-                .unwrap();
-            }
-
-            let pre_flush_len = std::fs::metadata(&db_path).unwrap().len();
-            assert!(pre_flush_len > 0);
-
-            // Explicit flush persists Parquet + Tier-1 indexes and checkpoints the WAL
-            db.flush().await.unwrap();
-            initial_wal_len = std::fs::metadata(&db_path).unwrap().len();
-            assert!(
-                initial_wal_len < pre_flush_len,
-                "WAL should shrink after checkpointing flushed transactions"
-            );
-
-            db.shutdown().await.unwrap();
-        }
-
-        // Reopen and verify zero duplicate rows in history or current queries
-        let reopened = MesoDb::open(&db_path, schema, config).unwrap();
-        let hist = reopened
-            .history_native(r#"[:find ?v ?op :where [10 :user/name ?v _ ?op]]"#)
-            .await
-            .unwrap();
-        assert_eq!(
-            hist.len(),
-            1,
-            "Restart must not duplicate already-persisted Parquet datoms"
-        );
-        assert_eq!(hist[0].get("v"), Some(&Value::String("User_10".into())));
-    }
-
-    #[tokio::test]
-    async fn test_explicit_compact_and_atomic_manifest() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":order/total", ValueType::Int64, false);
-
-        let mut config = Config::default();
-        config.compactor.backpressure_threshold = 100; // Prevent auto-compaction
-
-        let db = MesoDb::open(dir.path().join("explicit_compact.db"), schema, config).unwrap();
-
-        for i in 1..=3 {
-            db.transact(vec![Fact {
-                e: i,
-                ident: ":order/total".into(),
-                v: Value::Int64(i as i64 * 100),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            }])
-            .await
-            .unwrap();
-            db.flush().await.unwrap();
-        }
-
-        assert_eq!(db.world_view.read().volatile_files.len(), 3);
-        assert_eq!(db.world_view.read().compacted_files.len(), 0);
-
-        db.compact().await.unwrap();
-
-        let view = db.world_view.read().clone();
-        assert_eq!(view.volatile_files.len(), 0);
-        assert_eq!(view.compacted_files.len(), 1);
-
-        let res = db
-            .query_native(r#"[:find (sum ?t) :where [?e :order/total ?t]]"#)
-            .await
-            .unwrap();
-        assert_eq!(res[0].get("sum_t"), Some(&Value::Int64(600)));
-    }
-
-    #[tokio::test]
-    async fn test_attribute_scoped_dirty_tracking_isolation() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/name", ValueType::String, false);
-        schema.add_attribute(":user/status", ValueType::String, false);
-
-        // Large threshold so subsequent writes stay in RAM
-        let mut config = Config::default();
-        config.storage.memtable_max_rows = 100_000;
-
-        let db = MesoDb::open(dir.path().join("scoped_dirty.db"), schema, config).unwrap();
-
-        db.transact(vec![
-            Fact {
-                e: 1,
-                ident: ":user/name".into(),
-                v: Value::String("Alice".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 1,
-                ident: ":user/status".into(),
-                v: Value::String("active".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-
-        // Flush initial batch to Tier-1/2 indexes
-        db.flush().await.unwrap();
-        assert!(db.world_view.read().dirty_entities.is_empty());
-
-        // Mutate ONLY :user/status in RAM without flushing
-        db.transact(vec![Fact {
-            e: 1,
-            ident: ":user/status".into(),
-            v: Value::String("paused".into()),
-            op: true,
-            cas_old_v: None,
-            valid_time: None,
-        }])
-        .await
-        .unwrap();
-
-        let view = db.world_view.read().clone();
-        let name_attr = view.schema.get_id(":user/name").unwrap();
-        let status_attr = view.schema.get_id(":user/status").unwrap();
-
-        // :user/name must remain completely clean for fast-path queries
-        assert!(!view.is_attr_dirty(name_attr));
-        assert!(!view.is_entity_attr_dirty(1, name_attr));
-        assert!(view.is_attr_dirty(status_attr));
-        assert!(view.is_entity_attr_dirty(1, status_attr));
-
-        let fast_name = db
-            .try_fast_path(
-                &parser::parse_query(r#"[:find ?n :where [1 :user/name ?n]]"#).unwrap(),
-                &QueryOptions::default(),
-                &view,
-            )
-            .unwrap();
-        assert!(
-            fast_name.is_some(),
-            "Fast path for :user/name must remain active when only :user/status is dirty"
-        );
-
-        let dirty_status = db
-            .try_fast_path(
-                &parser::parse_query(r#"[:find ?s :where [1 :user/status ?s]]"#).unwrap(),
-                &QueryOptions::default(),
-                &view,
-            )
-            .unwrap();
-        assert!(
-            dirty_status.is_none(),
-            "Fast path for dirty :user/status must fall back to DataFusion"
-        );
-
-        let resolved = db
-            .query_native(r#"[:find ?s :where [1 :user/status ?s]]"#)
-            .await
-            .unwrap();
-        assert_eq!(resolved[0].get("s"), Some(&Value::String("paused".into())));
-    }
-
-    #[tokio::test]
-    async fn test_fast_path_string_range_scan_and_uuid_indexing() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":item/code", ValueType::String, false);
-        schema.add_attribute(":item/uuid", ValueType::Uuid, false);
-
-        let db =
-            MesoDb::open(dir.path().join("fp_str_uuid.db"), schema, Config::default()).unwrap();
-
-        let u_target = [0xAB; 16];
-        db.transact(vec![
-            // Long strings sharing an identical 8-byte prefix ("product_")
-            Fact {
-                e: 1,
-                ident: ":item/code".into(),
-                v: Value::String("product_100".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 2,
-                ident: ":item/code".into(),
-                v: Value::String("product_200".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 3,
-                ident: ":item/code".into(),
-                v: Value::String("product_300".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 2,
-                ident: ":item/uuid".into(),
-                v: Value::Uuid(u_target),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-
-        db.flush().await.unwrap();
-
-        // Verify strict > and < on strings sharing an 8-byte prefix via try_fast_path
-        let view = db.world_view.read().clone();
-        let ast = parser::parse_query(
-            r#"[:find ?e :where [?e :item/code ?c] [(> ?c "product_100")] [(< ?c "product_300")]]"#,
-        )
-        .unwrap();
-        let fast_res = db
-            .try_fast_path(&ast, &QueryOptions::default(), &view)
-            .unwrap()
-            .expect("String range scan must hit fast path");
-        assert_eq!(fast_res[0].num_rows(), 1);
-        let e_col = fast_res[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::UInt64Array>()
-            .unwrap();
-        assert_eq!(e_col.value(0), 2);
-
-        // Verify UUID was indexed into NowIndex and BitmapStore
-        let uuid_attr = view.schema.get_id(":item/uuid").unwrap();
-        assert_eq!(
-            view.now_index.get(2, uuid_attr).unwrap(),
-            Some(Value::Uuid(u_target))
-        );
-        let bm = view
-            .bitmap_index
-            .get(uuid_attr, &Value::Uuid(u_target))
-            .unwrap()
-            .unwrap();
-        assert!(bm.contains(2));
-    }
-
-    #[tokio::test]
-    async fn test_sql_single_quote_escaping_and_polymorphic_attr_var() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/name", ValueType::String, false);
-        schema.add_attribute(":user/age", ValueType::Int64, false);
-
-        let db = MesoDb::open(dir.path().join("quote_poly.db"), schema, Config::default()).unwrap();
-
-        db.transact(vec![
-            Fact {
-                e: 1,
-                ident: ":user/name".into(),
-                v: Value::String("O'Reilly".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 1,
-                ident: ":user/age".into(),
-                v: Value::Int64(42),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-
-        // String literal containing single quote must not break SQL planning
-        let res_quote = db
-            .query_native(r#"[:find ?e :where [?e :user/name "O'Reilly"]]"#)
-            .await
-            .unwrap();
-        assert_eq!(res_quote.len(), 1);
-        assert_eq!(res_quote[0].get("e"), Some(&Value::Ref(1)));
-
-        // Unbound attribute variable [1 ?a ?v] must resolve both String and Int64 values
-        let res_poly = db
-            .query_native(r#"[:find ?a ?v :where [1 ?a ?v]]"#)
-            .await
-            .unwrap();
-        assert_eq!(res_poly.len(), 2);
-        let vals: Vec<Value> = res_poly
-            .iter()
-            .filter_map(|row| row.get("v").cloned())
-            .collect();
-        assert!(vals.contains(&Value::String("O'Reilly".into())));
-        assert!(vals.contains(&Value::String("42".into())));
-    }
-
-    #[tokio::test]
-    async fn test_or_join_not_join_and_constant_pull_wildcard_fallback() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/name", ValueType::String, false);
-        schema.add_attribute(":user/role", ValueType::String, false);
-        schema.add_attribute(":user/suspended", ValueType::Boolean, false);
-
-        let db = MesoDb::open(dir.path().join("joins_pull.db"), schema, Config::default()).unwrap();
-
-        db.transact(vec![
-            Fact {
-                e: 1,
-                ident: ":user/name".into(),
-                v: Value::String("Alice".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 1,
-                ident: ":user/role".into(),
-                v: Value::String("admin".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 2,
-                ident: ":user/name".into(),
-                v: Value::String("Bob".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 2,
-                ident: ":user/role".into(),
-                v: Value::String("staff".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 2,
-                ident: ":user/suspended".into(),
-                v: Value::Boolean(true),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-
-        db.flush().await.unwrap();
-
-        // or-join projects only [?e] across branches with differing internal variables
-        let or_res = db
-            .query_native(
-                r#"[:find ?e
-                    :where (or-join [?e]
-                             [?e :user/role "admin"]
-                             [?e :user/suspended true])]"#,
-            )
-            .await
-            .unwrap();
-        assert_eq!(or_res.len(), 2);
-
-        // not-join correlates strictly on [?e], ignoring ?any_val
-        let not_res = db
-            .query_native(
-                r#"[:find ?e
-                    :where [?e :user/name ?any_val]
-                           (not-join [?e] [?e :user/suspended ?any_val])]"#,
-            )
-            .await
-            .unwrap();
-        assert_eq!(not_res.len(), 1);
-        assert_eq!(not_res[0].get("e"), Some(&Value::Ref(1)));
-
-        // Pull with wildcard [*] must fall back to PullEngine and populate all attributes
-        let json = db
-            .query_json(r#"[:find (pull ?e [*]) :where [?e :user/name _] [(= ?e 1)]]"#)
-            .await
-            .unwrap();
-        assert!(json.contains(r#""user/name":"Alice""#));
-        assert!(json.contains(r#""user/role":"admin""#));
-    }
-
-    #[tokio::test]
-    async fn test_parameterized_in_bindings_scalar_collection_tuple_relation() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/name", ValueType::String, false);
-        schema.add_attribute(":user/dept", ValueType::String, false);
-        schema.add_attribute(":user/level", ValueType::Int64, false);
-
-        let db =
-            MesoDb::open(dir.path().join("in_bindings.db"), schema, Config::default()).unwrap();
-
-        db.transact(vec![
-            Fact {
-                e: 1,
-                ident: ":user/name".into(),
-                v: Value::String("Alice".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 1,
-                ident: ":user/dept".into(),
-                v: Value::String("eng".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 1,
-                ident: ":user/level".into(),
-                v: Value::Int64(5),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 2,
-                ident: ":user/name".into(),
-                v: Value::String("Bob".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 2,
-                ident: ":user/dept".into(),
-                v: Value::String("ops".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 2,
-                ident: ":user/level".into(),
-                v: Value::Int64(4),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 3,
-                ident: ":user/name".into(),
-                v: Value::String("Carol".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 3,
-                ident: ":user/dept".into(),
-                v: Value::String("eng".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 3,
-                ident: ":user/level".into(),
-                v: Value::Int64(3),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-
-        // 1. Scalar :in binding
-        let scalar_res = db
-            .query_native_with_options(
-                r#"[:find ?name :in $ ?target_dept :where [?e :user/dept ?target_dept] [?e :user/name ?name]]"#,
-                QueryOptions {
-                    inputs: vec![QueryInput::Scalar(Value::String("ops".into()))],
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(scalar_res.len(), 1);
-        assert_eq!(
-            scalar_res[0].get("name"),
-            Some(&Value::String("Bob".into()))
-        );
-
-        // 2. Collection :in [?e ...] binding
-        let coll_res = db
-            .query_native_with_options(
-                r#"[:find ?name :in $ [?e ...] :where [?e :user/name ?name]]"#,
-                QueryOptions {
-                    inputs: vec![QueryInput::Collection(vec![
-                        Value::Int64(1),
-                        Value::Int64(3),
-                    ])],
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(coll_res.len(), 2);
-
-        // 3. Tuple :in [?dept ?lvl] binding
-        let tuple_res = db
-            .query_native_with_options(
-                r#"[:find ?name :in $ [?dept ?lvl] :where [?e :user/dept ?dept] [?e :user/level ?lvl] [?e :user/name ?name]]"#,
-                QueryOptions {
-                    inputs: vec![QueryInput::Tuple(vec![
-                        Value::String("eng".into()),
-                        Value::Int64(5),
-                    ])],
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(tuple_res.len(), 1);
-        assert_eq!(
-            tuple_res[0].get("name"),
-            Some(&Value::String("Alice".into()))
-        );
-
-        // 4. Relation :in [[?dept ?lvl]] binding
-        let rel_res = db
-            .query_native_with_options(
-                r#"[:find ?name :in $ [[?dept ?lvl]] :where [?e :user/dept ?dept] [?e :user/level ?lvl] [?e :user/name ?name]]"#,
-                QueryOptions {
-                    inputs: vec![QueryInput::Relation(vec![
-                        vec![Value::String("ops".into()), Value::Int64(4)],
-                        vec![Value::String("eng".into()), Value::Int64(3)],
-                    ])],
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(rel_res.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn test_cardinality_many_accumulation_retraction_and_compaction() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut schema = SchemaMap::new();
-        schema.add_attribute(":user/name", ValueType::String, false);
-        schema.add_attribute_with_cardinality(
-            ":user/tag",
-            ValueType::String,
-            false,
-            crate::schema::Cardinality::Many,
-        );
-
-        let db = MesoDb::open(dir.path().join("card_many.db"), schema, Config::default()).unwrap();
-
-        // Assert multiple tags on the same entity without overwriting prior values
-        db.transact(vec![
-            Fact {
-                e: 1,
-                ident: ":user/name".into(),
-                v: Value::String("Alice".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 1,
-                ident: ":user/tag".into(),
-                v: Value::String("rust".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 1,
-                ident: ":user/tag".into(),
-                v: Value::String("datalog".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-
-        db.flush().await.unwrap();
-
-        // Add a third tag and retract one specific tag ("rust")
-        db.transact(vec![
-            Fact {
-                e: 1,
-                ident: ":user/tag".into(),
-                v: Value::String("systems".into()),
-                op: true,
-                cas_old_v: None,
-                valid_time: None,
-            },
-            Fact {
-                e: 1,
-                ident: ":user/tag".into(),
-                v: Value::String("rust".into()),
-                op: false,
-                cas_old_v: None,
-                valid_time: None,
-            },
-        ])
-        .await
-        .unwrap();
-
-        let tags_res = db
-            .query_native(r#"[:find ?tag :where [1 :user/tag ?tag]]"#)
-            .await
-            .unwrap();
-        let mut tags: Vec<String> = tags_res
-            .iter()
-            .filter_map(|row| match row.get("tag") {
-                Some(Value::String(s)) => Some(s.clone()),
-                _ => None,
-            })
-            .collect();
-        tags.sort();
-        assert_eq!(tags, vec!["datalog".to_string(), "systems".to_string()]);
-
-        // Verify Pull renders Cardinality::Many as an array
-        let pull_json = db
-            .query_json(
-                r#"[:find (pull ?e [:user/name :user/tag]) :where [?e :user/name "Alice"]]"#,
-            )
-            .await
-            .unwrap();
-        assert!(pull_json.contains("\"user/tag\":["));
-
-        // Verify Option A compaction preserves all surviving multi-valued members
-        db.compact().await.unwrap();
-        let post_compact = db
-            .query_native(r#"[:find ?tag :where [1 :user/tag ?tag]]"#)
-            .await
-            .unwrap();
-        assert_eq!(post_compact.len(), 2);
     }
 }

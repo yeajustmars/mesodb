@@ -1,5 +1,7 @@
 // mesodb-bench/benches/query.rs
 
+use mesodb_bench as _; // Use compiler/allocator settings from ../src/lib.rs.
+
 use criterion::{Criterion, criterion_group, criterion_main};
 use tempfile::TempDir;
 
@@ -24,14 +26,14 @@ fn setup_populated_db(dir: &TempDir) -> MesoDb {
 
     // Populate with 100,000 facts (25,000 users + 25,000 orders)
     let mut facts = Vec::with_capacity(100_000);
-    for i in 1..=25_000 {
-        let e_user = i as u64;
-        let e_order = (i + 25_000) as u64;
+    for i in 1u32..=25_000 {
+        let e_user = u64::from(i);
+        let e_order = u64::from(i + 25_000);
 
         facts.push(Fact {
             e: e_user,
             ident: ":user/name".into(),
-            v: Value::String(format!("User_{}", i)),
+            v: Value::String(format!("User_{i}")),
             op: true,
             cas_old_v: None,
             valid_time: None,
@@ -39,7 +41,7 @@ fn setup_populated_db(dir: &TempDir) -> MesoDb {
         facts.push(Fact {
             e: e_user,
             ident: ":user/age".into(),
-            v: Value::Int64(20 + (i % 50) as i64),
+            v: Value::Int64(20 + i64::from(i % 50)),
             op: true,
             cas_old_v: None,
             valid_time: None,
@@ -56,7 +58,7 @@ fn setup_populated_db(dir: &TempDir) -> MesoDb {
         facts.push(Fact {
             e: e_order,
             ident: ":order/amount".into(),
-            v: Value::Float64(10.0 + (i as f64 % 100.0)),
+            v: Value::Float64(10.0 + (f64::from(i) % 100.0)),
             op: true,
             cas_old_v: None,
             valid_time: None,
@@ -72,7 +74,7 @@ fn setup_populated_db(dir: &TempDir) -> MesoDb {
 }
 
 fn bench_queries(c: &mut Criterion) {
-    let mut group = c.benchmark_group("DataFusion Query Engine (100k Facts)");
+    let mut group = c.benchmark_group("Pure-Rust Query Engine (100k Facts)");
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();
@@ -82,11 +84,11 @@ fn bench_queries(c: &mut Criterion) {
 
     // 1. Standard Relational Join (Find all order amounts for users aged 30)
     group.bench_function("Relational Join", |b| {
-        let query = r#"[:find ?name ?amount
+        let query = r"[:find ?name ?amount
                         :where [?u :user/age 30]
                                [?u :user/name ?name]
                                [?o :order/user ?u]
-                               [?o :order/amount ?amount]]"#;
+                               [?o :order/amount ?amount]]";
         b.to_async(&rt).iter(|| async {
             db.query(query).await.unwrap();
         });
@@ -94,10 +96,10 @@ fn bench_queries(c: &mut Criterion) {
 
     // 2. Aggregation (Sum of all orders per user age)
     group.bench_function("Aggregation (Sum/Group By)", |b| {
-        let query = r#"[:find ?age (sum ?amount)
+        let query = r"[:find ?age (sum ?amount)
                         :where [?u :user/age ?age]
                                [?o :order/user ?u]
-                               [?o :order/amount ?amount]]"#;
+                               [?o :order/amount ?amount]]";
         b.to_async(&rt).iter(|| async {
             db.query(query).await.unwrap();
         });
@@ -105,8 +107,8 @@ fn bench_queries(c: &mut Criterion) {
 
     // 3. Graph Traversal (Pull nested JSON for a specific user block)
     group.bench_function("Pull (Nested Graph Traversal)", |b| {
-        let query = r#"[:find (pull ?u [:user/name :user/age])
-                        :where [?u :user/age 30]]"#;
+        let query = r"[:find (pull ?u [:user/name :user/age])
+                        :where [?u :user/age 30]]";
         let opts = QueryOptions {
             format: OutputFormat::Json,
             ..Default::default()
@@ -119,9 +121,9 @@ fn bench_queries(c: &mut Criterion) {
     // 4. Across-Time History Audit
     group.bench_function("Across-Time History Audit", |b| {
         // Pseudo-boxing the literal `25001` to force HashJoin
-        let query = r#"[:find ?amount ?tx ?op
+        let query = r"[:find ?amount ?tx ?op
                         :where [?e :order/amount ?amount ?tx ?op]
-                               [(= ?e 25001)]]"#;
+                               [(= ?e 25001)]]";
         let opts = QueryOptions {
             history: true,
             ..Default::default()

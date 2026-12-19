@@ -2,7 +2,7 @@
 
 [package]
 name = "mesodb-server"
-description.workspace = true
+description = "MesoDB server"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -14,19 +14,24 @@ mesodb-core.workspace = true
 arrow.workspace = true
 arrow-flight.workspace = true
 axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
 color-eyre.workspace = true
 futures.workspace = true
+mimalloc.workspace = true
+parking_lot.workspace = true
 prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
+toml.workspace = true
 tonic.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
-tikv-jemallocator = "0.7.0"
-
 [dev-dependencies]
 tempfile.workspace = true
+
+[lints]
+workspace = true

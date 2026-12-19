@@ -1,5 +1,7 @@
 // mesodb-bench/benches/velocity_sentinel.rs
 
+use mesodb_bench as _; // Use compiler/allocator settings from ../src/lib.rs.
+
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -26,7 +28,7 @@ fn setup_scaling_db(dir: &TempDir, num_facts: usize) -> MesoDb {
     config.storage.memtable_max_rows = 1_500_000;
 
     let db = MesoDb::open(
-        dir.path().join(format!("scale_{}.db", num_facts)),
+        dir.path().join(format!("scale_{num_facts}.db")),
         schema,
         config,
     )
@@ -34,10 +36,11 @@ fn setup_scaling_db(dir: &TempDir, num_facts: usize) -> MesoDb {
 
     let mut facts = Vec::with_capacity(num_facts);
     for i in 0..num_facts {
+        let idx = u64::try_from(i).unwrap();
         facts.push(Fact {
-            e: i as u64,
+            e: idx,
             ident: ":sys/scale".into(),
-            v: Value::Int64(i as i64),
+            v: Value::Int64(idx.cast_signed()),
             op: true,
             cas_old_v: None,
             valid_time: None,
@@ -76,7 +79,7 @@ fn bench_velocity_sentinel(c: &mut Criterion) {
             &scale,
             |b, _scale| {
                 // A full table scan aggregation to force DataFusion to process every single row
-                let query = r#"[:find (count ?e) :where [?e :sys/scale ?v]]"#;
+                let query = r"[:find (count ?e) :where [?e :sys/scale ?v]]";
                 b.to_async(&rt).iter(|| async {
                     db.query(query).await.unwrap();
                 });
@@ -88,7 +91,7 @@ fn bench_velocity_sentinel(c: &mut Criterion) {
             &scale,
             |b, _scale| {
                 // Bypasses the masking node to pull the raw history trail
-                let query = r#"[:find (count ?e) :where [?e :sys/scale ?v _ true]]"#;
+                let query = r"[:find (count ?e) :where [?e :sys/scale ?v _ true]]";
                 let opts = QueryOptions {
                     history: true,
                     ..Default::default()

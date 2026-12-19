@@ -1,0 +1,18 @@
+[package]
+name = "mesodb-edn-macros-impl"
+description = "MesoDB inline EDN and compile-time validated Datalog query macros implementation"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "extra-traits"] }
+
+[lints]
+workspace = true

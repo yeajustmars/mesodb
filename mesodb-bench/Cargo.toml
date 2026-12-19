@@ -1,6 +1,6 @@
 [package]
 name = "mesodb-bench"
-description.workspace = true
+description = "MesoDB benchmark suite"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -10,8 +10,9 @@ license.workspace = true
 ahash.workspace = true
 arrow.workspace = true
 arrow-flight.workspace = true
-datafusion.workspace = true
 futures.workspace = true
+mimalloc.workspace = true
+parquet.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["full"] }
@@ -24,6 +25,9 @@ mesodb-server.workspace = true
 [dev-dependencies]
 criterion = { version = "0.8.2", features = ["async_tokio"] }
 proptest = "1.11.0"
+
+[lints]
+workspace = true
 
 [[bench]]
 name = "ingestion"
@@ -47,4 +51,8 @@ harness = false
 
 [[bench]]
 name = "fast_path"
+harness = false
+
+[[bench]]
+name = "htap_competitive"
 harness = false

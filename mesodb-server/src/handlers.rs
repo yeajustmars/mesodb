@@ -1,306 +1,817 @@
 // mesodb-server/src/handlers.rs
 
-use axum::{
-    Json,
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+use std::{fmt::Write as _, sync::Arc};
+
+use arrow::{
+    array::{
+        Array, BinaryArray, BooleanArray, FixedSizeBinaryArray, Float64Array, Int64Array,
+        LargeBinaryArray, LargeListArray, LargeStringArray, ListArray, StringArray,
+        StringViewArray, StructArray, TimestampMicrosecondArray, UInt64Array,
+    },
+    datatypes::DataType,
+    record_batch::RecordBatch,
 };
-use serde_json::Value as JsonValue;
-use std::sync::Arc;
+use axum::{
+    body::Bytes,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    response::Response,
+};
+use chrono::{DateTime, SecondsFormat};
+use mesodb_core::{
+    db::{AttributeSpec, QueryOptions},
+    edn::parse_transaction_ops,
+    types::{decode_decimal_bytes, format_decimal},
+};
 
-use crate::dto::SchemaRequest;
-use crate::dto::{ErrorResponse, TransactionRequest};
-use mesodb_core::db::{AttributeDefinition, MesoDb};
-use mesodb_core::schema::ValueType;
-use mesodb_core::transactor::Fact;
-use mesodb_core::types::Value as MesoValue;
+use crate::{
+    dto::{
+        QueryRequest, ResolvedJsonTx, ResolvedWithRequest, SchemaAttributeDto, SchemaRequest,
+        SpeculativeTxSource, WithRequest, format_tx_report, parse_edn_query, parse_edn_schema,
+        parse_edn_with_request, parse_json_transaction,
+    },
+    error::ApiError,
+    negotiate::{
+        RequestBodyFormat, ResponseFormat, build_formatted_response, detect_request_body_format,
+        escape_edn_string, escape_json_string, negotiate_format, negotiate_header_format,
+    },
+    state::AppState,
+};
 
-/// POST /transact
-pub async fn handle_transact(
-    State(db): State<Arc<MesoDb>>,
-    Json(payload): Json<TransactionRequest>,
-) -> impl IntoResponse {
-    let mut core_facts = Vec::with_capacity(payload.facts.len());
+#[cfg(test)]
+#[path = "tests/handlers_tests.rs"]
+mod tests;
 
-    let parse_json = |val: JsonValue| -> Result<MesoValue, String> {
-        match val {
-            JsonValue::Bool(b) => Ok(MesoValue::Boolean(b)),
-            JsonValue::Number(num) => {
-                if let Some(i) = num.as_i64() {
-                    Ok(MesoValue::Int64(i))
-                } else if let Some(f) = num.as_f64() {
-                    Ok(MesoValue::Float64(f))
-                } else {
-                    Err("Invalid numeric type".into())
+// =============================================================================
+// 1. DEPENDENCY-FREE UTF-8 TABULAR FORMATTER
+// =============================================================================
+
+/// Renders Arrow `RecordBatch`es into a zero-dependency UTF-8 box-drawing table.
+pub fn format_batches_tabular(batches: &[RecordBatch]) -> String {
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    if total_rows == 0 {
+        return "(0 rows)\n".to_string();
+    }
+
+    let Some(first_batch) = batches.first() else {
+        return "(0 rows)\n".to_string();
+    };
+    let schema = first_batch.schema();
+    let num_cols = schema.fields().len();
+    if num_cols == 0 {
+        return format!("({total_rows} rows)\n");
+    }
+
+    let headers: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    let mut formatted_rows: Vec<Vec<String>> = Vec::with_capacity(total_rows);
+
+    for batch in batches {
+        for row_idx in 0..batch.num_rows() {
+            let mut row_cells = Vec::with_capacity(num_cols);
+            for col_idx in 0..num_cols {
+                let cell_str = match batch.columns().get(col_idx) {
+                    Some(col) => {
+                        let mut buf = String::new();
+                        format_tabular_cell(&mut buf, col.as_ref(), row_idx, true);
+                        buf
+                    }
+                    None => "nil".to_string(),
+                };
+                let char_width = cell_str.chars().count();
+                if let Some(w) = widths.get_mut(col_idx)
+                    && char_width > *w
+                {
+                    *w = char_width;
                 }
+                row_cells.push(cell_str);
             }
-            JsonValue::String(s) => Ok(MesoValue::String(s)),
-            _ => Err("Unsupported value type".into()),
+            formatted_rows.push(row_cells);
+        }
+    }
+
+    let row_char_est: usize = widths.iter().map(|w| w + 3).sum::<usize>() + 4;
+    let mut out = String::with_capacity((total_rows + 5) * row_char_est);
+
+    // Top border: ┌───┬───┐
+    push_horizontal_border(&mut out, &widths, '┌', '┬', '┐');
+
+    // Header row: │ col │ col │
+    out.push('│');
+    for (col_idx, header) in headers.iter().enumerate() {
+        out.push(' ');
+        out.push_str(header);
+        let target_w = widths.get(col_idx).copied().unwrap_or(0);
+        let pad = target_w.saturating_sub(header.chars().count());
+        for _ in 0..pad {
+            out.push(' ');
+        }
+        out.push_str(" │");
+    }
+    out.push('\n');
+
+    // Header separator: ├───┼───┤
+    push_horizontal_border(&mut out, &widths, '├', '┼', '┤');
+
+    // Data rows
+    for row in &formatted_rows {
+        out.push('│');
+        for (col_idx, cell) in row.iter().enumerate() {
+            out.push(' ');
+            out.push_str(cell);
+            let target_w = widths.get(col_idx).copied().unwrap_or(0);
+            let pad = target_w.saturating_sub(cell.chars().count());
+            for _ in 0..pad {
+                out.push(' ');
+            }
+            out.push_str(" │");
+        }
+        out.push('\n');
+    }
+
+    // Bottom border: └───┴───┘
+    push_horizontal_border(&mut out, &widths, '└', '┴', '┘');
+    let _ = writeln!(out, "({total_rows} rows)");
+
+    out
+}
+
+fn push_horizontal_border(out: &mut String, widths: &[usize], left: char, mid: char, right: char) {
+    out.push(left);
+    for (idx, &w) in widths.iter().enumerate() {
+        if idx > 0 {
+            out.push(mid);
+        }
+        for _ in 0..(w + 2) {
+            out.push('─');
+        }
+    }
+    out.push(right);
+    out.push('\n');
+}
+
+fn push_sanitized_single_line(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+}
+
+fn format_tabular_cell(out: &mut String, column: &dyn Array, row: usize, top_level: bool) {
+    if column.is_null(row) {
+        out.push_str("nil");
+        return;
+    }
+
+    match column.data_type() {
+        DataType::Boolean => {
+            if let Some(arr) = column.as_any().downcast_ref::<BooleanArray>() {
+                out.push_str(if arr.value(row) { "true" } else { "false" });
+            } else {
+                out.push_str("nil");
+            }
+        }
+        DataType::Int64 => {
+            if let Some(arr) = column.as_any().downcast_ref::<Int64Array>() {
+                let _ = write!(out, "{}", arr.value(row));
+            } else {
+                out.push_str("nil");
+            }
+        }
+        DataType::UInt64 => {
+            if let Some(arr) = column.as_any().downcast_ref::<UInt64Array>() {
+                let _ = write!(out, "{}", arr.value(row));
+            } else {
+                out.push_str("nil");
+            }
+        }
+        DataType::Float64 => {
+            if let Some(arr) = column.as_any().downcast_ref::<Float64Array>() {
+                let _ = write!(out, "{}", arr.value(row));
+            } else {
+                out.push_str("nil");
+            }
+        }
+        DataType::Timestamp(_, _) => {
+            if let Some(arr) = column.as_any().downcast_ref::<TimestampMicrosecondArray>() {
+                let us = arr.value(row);
+                if let Some(dt) = DateTime::from_timestamp_micros(us) {
+                    out.push_str("#inst \"");
+                    out.push_str(&dt.to_rfc3339_opts(SecondsFormat::AutoSi, true));
+                    out.push('"');
+                } else {
+                    let _ = write!(out, "{us}");
+                }
+            } else if let Some(arr) = column.as_any().downcast_ref::<Int64Array>() {
+                let _ = write!(out, "{}", arr.value(row));
+            } else {
+                out.push_str("nil");
+            }
+        }
+        DataType::Utf8 => {
+            if let Some(arr) = column.as_any().downcast_ref::<StringArray>() {
+                format_tabular_str(out, arr.value(row), top_level);
+            } else {
+                out.push_str("nil");
+            }
+        }
+        DataType::Utf8View => {
+            if let Some(arr) = column.as_any().downcast_ref::<StringViewArray>() {
+                format_tabular_str(out, arr.value(row), top_level);
+            } else {
+                out.push_str("nil");
+            }
+        }
+        DataType::LargeUtf8 => {
+            if let Some(arr) = column.as_any().downcast_ref::<LargeStringArray>() {
+                format_tabular_str(out, arr.value(row), top_level);
+            } else {
+                out.push_str("nil");
+            }
+        }
+        DataType::FixedSizeBinary(16) => {
+            if let Some(arr) = column.as_any().downcast_ref::<FixedSizeBinaryArray>()
+                && let Ok(b) = <[u8; 16]>::try_from(arr.value(row))
+            {
+                let _ = write!(
+                    out,
+                    "#uuid \"{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}\"",
+                    b[0],
+                    b[1],
+                    b[2],
+                    b[3],
+                    b[4],
+                    b[5],
+                    b[6],
+                    b[7],
+                    b[8],
+                    b[9],
+                    b[10],
+                    b[11],
+                    b[12],
+                    b[13],
+                    b[14],
+                    b[15]
+                );
+            } else {
+                out.push_str("nil");
+            }
+        }
+        DataType::FixedSizeBinary(17) => {
+            if let Some(arr) = column.as_any().downcast_ref::<FixedSizeBinaryArray>()
+                && let Ok((mantissa, scale)) = decode_decimal_bytes(arr.value(row))
+            {
+                out.push_str(&format_decimal(mantissa, scale));
+            } else {
+                out.push_str("nil");
+            }
+        }
+        DataType::Binary => {
+            if let Some(arr) = column.as_any().downcast_ref::<BinaryArray>() {
+                out.push_str("#bytes \"");
+                for byte in arr.value(row) {
+                    let _ = write!(out, "{byte:02x}");
+                }
+                out.push('"');
+            } else {
+                out.push_str("nil");
+            }
+        }
+        DataType::LargeBinary => {
+            if let Some(arr) = column.as_any().downcast_ref::<LargeBinaryArray>() {
+                out.push_str("#bytes \"");
+                for byte in arr.value(row) {
+                    let _ = write!(out, "{byte:02x}");
+                }
+                out.push('"');
+            } else {
+                out.push_str("nil");
+            }
+        }
+        DataType::List(_) => {
+            if let Some(arr) = column.as_any().downcast_ref::<ListArray>() {
+                let child = arr.value(row);
+                out.push('[');
+                for i in 0..child.len() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    format_tabular_cell(out, child.as_ref(), i, false);
+                }
+                out.push(']');
+            } else {
+                out.push_str("nil");
+            }
+        }
+        DataType::LargeList(_) => {
+            if let Some(arr) = column.as_any().downcast_ref::<LargeListArray>() {
+                let child = arr.value(row);
+                out.push('[');
+                for i in 0..child.len() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    format_tabular_cell(out, child.as_ref(), i, false);
+                }
+                out.push(']');
+            } else {
+                out.push_str("nil");
+            }
+        }
+        DataType::Struct(_) => {
+            if let Some(arr) = column.as_any().downcast_ref::<StructArray>() {
+                out.push('[');
+                for (i, field_col) in arr.columns().iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    format_tabular_cell(out, field_col.as_ref(), row, false);
+                }
+                out.push(']');
+            } else {
+                out.push_str("nil");
+            }
+        }
+        _ => out.push_str("nil"),
+    }
+}
+
+fn format_tabular_str(out: &mut String, val: &str, top_level: bool) {
+    if top_level {
+        push_sanitized_single_line(out, val);
+    } else {
+        out.push('"');
+        out.push_str(&escape_edn_string(val));
+        out.push('"');
+    }
+}
+
+// =============================================================================
+// 2. UNAUTHENTICATED LIVENESS & READINESS PROBES
+// =============================================================================
+
+/// GET /health
+pub async fn handle_health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    build_probe_response(&state, &headers)
+}
+
+/// GET /ready
+pub async fn handle_ready(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    build_probe_response(&state, &headers)
+}
+
+fn build_probe_response(state: &AppState, headers: &HeaderMap) -> Response {
+    let (last_tx_id, attribute_count) = state.health_snapshot();
+    let format = negotiate_header_format(headers);
+    let body = match format {
+        ResponseFormat::Json => format!(
+            "{{\"status\":\"ok\",\"last_tx_id\":{last_tx_id},\"attribute_count\":{attribute_count}}}"
+        ),
+        ResponseFormat::Edn | ResponseFormat::Tabular => format!(
+            "{{:status \"ok\" :last-tx-id {last_tx_id} :attribute-count {attribute_count}}}"
+        ),
+    };
+    build_formatted_response(StatusCode::OK, format, body)
+}
+
+// =============================================================================
+// 3. AUTHENTICATED V1 & LEGACY ENDPOINTS
+// =============================================================================
+
+fn ensure_body_within_limit(state: &AppState, body: &[u8]) -> Result<(), ApiError> {
+    let max_bytes = state.config.max_body_bytes;
+    if body.len() > max_bytes {
+        Err(ApiError::PayloadTooLarge(format!(
+            "Request body exceeded max_body_bytes limit ({} > {max_bytes})",
+            body.len()
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn parse_query_payload(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(QueryRequest, Vec<mesodb_core::db::QueryInput>), ApiError> {
+    let body_fmt =
+        detect_request_body_format(headers, body).map_err(ApiError::UnsupportedMediaType)?;
+
+    match body_fmt {
+        RequestBodyFormat::Edn => {
+            let edn_str = std::str::from_utf8(body).map_err(|_| {
+                ApiError::BadRequest("EDN query payload is not valid UTF-8".to_string())
+            })?;
+            let parsed = parse_edn_query(edn_str)?;
+            Ok((parsed.request, parsed.core_inputs))
+        }
+        RequestBodyFormat::Json => {
+            let req: QueryRequest = serde_json::from_slice(body)
+                .map_err(|e| ApiError::BadRequest(format!("Invalid JSON query request: {e}")))?;
+            if req.query.trim().is_empty() {
+                return Err(ApiError::BadRequest(
+                    "Query string cannot be empty".to_string(),
+                ));
+            }
+            let inputs = req.resolve_core_inputs()?;
+            Ok((req, inputs))
+        }
+    }
+}
+
+fn parse_schema_payload(headers: &HeaderMap, body: &[u8]) -> Result<Vec<AttributeSpec>, ApiError> {
+    let body_fmt =
+        detect_request_body_format(headers, body).map_err(ApiError::UnsupportedMediaType)?;
+
+    match body_fmt {
+        RequestBodyFormat::Edn => {
+            let edn_str = std::str::from_utf8(body).map_err(|_| {
+                ApiError::BadRequest("EDN schema payload is not valid UTF-8".to_string())
+            })?;
+            parse_edn_schema(edn_str)
+        }
+        RequestBodyFormat::Json => {
+            let trimmed = body.trim_ascii();
+            let dtos: Vec<SchemaAttributeDto> = if trimmed.first() == Some(&b'[') {
+                serde_json::from_slice(trimmed)
+                    .map_err(|e| ApiError::BadRequest(format!("Invalid JSON schema array: {e}")))?
+            } else {
+                let req: SchemaRequest = serde_json::from_slice(trimmed).map_err(|e| {
+                    ApiError::BadRequest(format!("Invalid JSON schema request: {e}"))
+                })?;
+                req.attributes
+            };
+
+            let mut specs = Vec::with_capacity(dtos.len());
+            for dto in dtos {
+                specs.push(dto.into_attribute_spec()?);
+            }
+            Ok(specs)
+        }
+    }
+}
+
+fn parse_with_payload(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<ResolvedWithRequest, ApiError> {
+    let body_fmt =
+        detect_request_body_format(headers, body).map_err(ApiError::UnsupportedMediaType)?;
+
+    match body_fmt {
+        RequestBodyFormat::Edn => {
+            let edn_str = std::str::from_utf8(body).map_err(|_| {
+                ApiError::BadRequest("EDN /with payload is not valid UTF-8".to_string())
+            })?;
+            parse_edn_with_request(edn_str)
+        }
+        RequestBodyFormat::Json => {
+            let req: WithRequest = serde_json::from_slice(body).map_err(|e| {
+                ApiError::BadRequest(format!("Invalid JSON /api/v1/with request: {e}"))
+            })?;
+            if req.query.trim().is_empty() {
+                return Err(ApiError::BadRequest(
+                    "Query string cannot be empty".to_string(),
+                ));
+            }
+            let view = state.db.world_view();
+            req.into_resolved(&view.schema)
+        }
+    }
+}
+
+/// POST /api/v1/schema (and legacy POST /schema)
+pub async fn handle_schema(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let err_fmt = negotiate_header_format(&headers);
+    if let Err(err) = ensure_body_within_limit(&state, &body) {
+        return err.into_response_with_format(err_fmt);
+    }
+
+    let resp_fmt = match negotiate_format(&headers, None, false) {
+        Ok(fmt) => fmt,
+        Err(msg) => return ApiError::BadRequest(msg).into_response_with_format(err_fmt),
+    };
+
+    let specs = match parse_schema_payload(&headers, &body) {
+        Ok(s) => s,
+        Err(err) => return err.into_response_with_format(resp_fmt),
+    };
+
+    match state.propose_schema_full(specs).await {
+        Ok(added) => {
+            let count = added.len();
+            let out = match resp_fmt {
+                ResponseFormat::Json => {
+                    format!("{{\"status\":\"success\",\"attributes_added\":{count}}}")
+                }
+                ResponseFormat::Edn | ResponseFormat::Tabular => {
+                    format!("{{:status \"success\" :attributes-added {count}}}")
+                }
+            };
+            build_formatted_response(StatusCode::OK, resp_fmt, out)
+        }
+        Err(err) => err.into_response_with_format(resp_fmt),
+    }
+}
+
+/// POST /api/v1/transact (and legacy POST /transact)
+pub async fn handle_transact(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let err_fmt = negotiate_header_format(&headers);
+    if let Err(err) = ensure_body_within_limit(&state, &body) {
+        return err.into_response_with_format(err_fmt);
+    }
+
+    let resp_fmt = match negotiate_format(&headers, None, false) {
+        Ok(fmt) => fmt,
+        Err(msg) => return ApiError::BadRequest(msg).into_response_with_format(err_fmt),
+    };
+
+    let body_fmt = match detect_request_body_format(&headers, &body) {
+        Ok(fmt) => fmt,
+        Err(msg) => {
+            return ApiError::UnsupportedMediaType(msg).into_response_with_format(resp_fmt);
         }
     };
 
-    for wire in payload.facts {
-        let core_value = match parse_json(wire.v) {
-            Ok(v) => v,
-            Err(e) => {
-                return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })).into_response();
-            }
-        };
-
-        let core_cas = match wire.cas_old_v {
-            Some(val) => match parse_json(val) {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e }))
-                        .into_response();
+    let tx_res = match body_fmt {
+        RequestBodyFormat::Edn => match std::str::from_utf8(&body) {
+            Ok(edn_str) => state.propose_edn(edn_str, None).await,
+            Err(_) => Err(ApiError::BadRequest(
+                "EDN transaction payload is not valid UTF-8".to_string(),
+            )),
+        },
+        RequestBodyFormat::Json => {
+            let view = state.db.world_view();
+            match parse_json_transaction(&body, &view.schema) {
+                Ok(ResolvedJsonTx::Facts { facts, tx_time }) => {
+                    state.propose_facts(facts, tx_time).await
                 }
-            },
-            None => None,
-        };
-
-        core_facts.push(Fact {
-            e: wire.e,
-            ident: wire.ident,
-            v: core_value,
-            op: wire.op,
-            cas_old_v: core_cas,
-            valid_time: None,
-        });
-    }
-
-    let tx_res = match payload.tx_time {
-        Some(t) => db.transact_at(core_facts, t).await,
-        None => db.transact(core_facts).await,
+                Ok(ResolvedJsonTx::Ops { ops, tx_time }) => state.propose_ops(ops, tx_time).await,
+                Err(err) => Err(err),
+            }
+        }
     };
 
     match tx_res {
-        Ok(report) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "tx_id": report.tx_id,
-                "timestamp": report.timestamp,
-                "datoms_written": report.datoms_written
-            })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: format!("{:?}", e),
-            }),
-        )
-            .into_response(),
-    }
-}
-
-/// POST /query
-pub async fn handle_query(
-    State(db): State<Arc<MesoDb>>,
-    headers: HeaderMap,
-    Json(payload): Json<crate::dto::QueryRequest>,
-) -> impl IntoResponse {
-    // Determine target format via HTTP Accept header
-    let is_edn = headers
-        .get(axum::http::header::ACCEPT)
-        .and_then(|val| val.to_str().ok())
-        .is_some_and(|s| s.contains("application/edn"));
-
-    let opts = mesodb_core::db::QueryOptions {
-        as_of: payload.as_of,
-        rules: payload.rules.clone(),
-        format: if is_edn {
-            mesodb_core::db::OutputFormat::Edn
-        } else {
-            mesodb_core::db::OutputFormat::Json
-        },
-        history: false,
-        inputs: Vec::new(),
-    };
-
-    // Route directly to the highly-optimized zero-copy formatter
-    let query_result = if is_edn {
-        db.query_edn_with_options(&payload.query, opts).await
-    } else {
-        db.query_json_with_options(&payload.query, opts).await
-    };
-
-    match query_result {
-        Ok(response_str) => {
-            let content_type = if is_edn {
-                "application/edn"
-            } else {
-                "application/json"
-            };
-            (
-                StatusCode::OK,
-                [(axum::http::header::CONTENT_TYPE, content_type)],
-                response_str,
-            )
-                .into_response()
+        Ok(report) => {
+            let out = format_tx_report(&report, resp_fmt);
+            build_formatted_response(StatusCode::OK, resp_fmt, out)
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": format!("{:?}", e)})),
-        )
-            .into_response(),
+        Err(err) => err.into_response_with_format(resp_fmt),
     }
 }
 
-pub async fn handle_schema(
-    State(db): State<Arc<MesoDb>>,
-    Json(payload): Json<SchemaRequest>,
-) -> impl IntoResponse {
-    let mut defs = Vec::with_capacity(payload.attributes.len());
-
-    for attr in payload.attributes {
-        let vt = match attr.value_type.as_str() {
-            "Int64" => ValueType::Int64,
-            "Float64" => ValueType::Float64,
-            "Boolean" => ValueType::Boolean,
-            "Ref" => ValueType::Ref,
-            "Timestamp" => ValueType::Timestamp,
-            "Uuid" => ValueType::Uuid,
-            _ => ValueType::String,
-        };
-
-        defs.push(AttributeDefinition {
-            ident: attr.ident,
-            value_type: vt,
-            is_unique: attr.is_unique,
-            cardinality: mesodb_core::schema::Cardinality::One,
-        });
+/// POST /api/v1/query (and legacy POST /query)
+pub async fn handle_query(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let err_fmt = negotiate_header_format(&headers);
+    if let Err(err) = ensure_body_within_limit(&state, &body) {
+        return err.into_response_with_format(err_fmt);
     }
 
-    match db.transact_schema(defs).await {
-        Ok(added) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "status": "success",
-                "attributes_added": added.len()
-            })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: format!("Failed to apply schema: {:?}", e),
-            }),
-        )
-            .into_response(),
+    let (req, core_inputs) = match parse_query_payload(&headers, &body) {
+        Ok(parsed) => parsed,
+        Err(err) => return err.into_response_with_format(err_fmt),
+    };
+
+    let resp_fmt = match negotiate_format(&headers, req.format.as_deref(), true) {
+        Ok(fmt) => fmt,
+        Err(msg) => return ApiError::BadRequest(msg).into_response_with_format(err_fmt),
+    };
+
+    let timeout = state.config.effective_timeout(req.timeout_ms);
+    let opts = QueryOptions {
+        as_of: req.as_of,
+        as_of_tx: req.as_of_tx,
+        as_of_tx_time: req.as_of_tx_time,
+        format: resp_fmt.to_core_output_format(),
+        rules: req.rules,
+        history: req.history,
+        inputs: core_inputs,
+    };
+
+    let query_fut = async {
+        match resp_fmt {
+            ResponseFormat::Edn => state.db.query_edn_with_options(&req.query, opts).await,
+            ResponseFormat::Json => state.db.query_json_with_options(&req.query, opts).await,
+            ResponseFormat::Tabular => state
+                .db
+                .query_with_options(&req.query, opts)
+                .await
+                .map(|batches| format_batches_tabular(&batches)),
+        }
+    };
+
+    match tokio::time::timeout(timeout, query_fut).await {
+        Ok(Ok(out_str)) => build_formatted_response(StatusCode::OK, resp_fmt, out_str),
+        Ok(Err(meso_err)) => ApiError::from(meso_err).into_response_with_format(resp_fmt),
+        Err(_) => ApiError::Timeout(format!("Query timed out after {} ms", timeout.as_millis()))
+            .into_response_with_format(resp_fmt),
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::Json;
-    use axum::extract::State;
-    use axum::http::HeaderMap;
-    use axum::response::IntoResponse;
-    use serde_json::Value as JsonValue;
-    use std::sync::Arc;
-    use tempfile::tempdir;
-
-    use mesodb_core::config::Config;
-    use mesodb_core::db::MesoDb;
-    use mesodb_core::schema::SchemaMap;
-
-    async fn setup_test_db() -> Arc<MesoDb> {
-        let dir = tempdir().unwrap();
-        let db_path = dir.path().join("server_test.db");
-        Arc::new(MesoDb::open(db_path, SchemaMap::new(), Config::default()).unwrap())
+/// POST /api/v1/explain
+pub async fn handle_explain(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let err_fmt = negotiate_header_format(&headers);
+    if let Err(err) = ensure_body_within_limit(&state, &body) {
+        return err.into_response_with_format(err_fmt);
     }
 
-    async fn extract_json(
-        response: axum::response::Response,
-    ) -> (axum::http::StatusCode, JsonValue) {
-        let status = response.status();
-        let body = response.into_body();
-        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-        let json: JsonValue = serde_json::from_slice(&bytes).unwrap();
-        (status, json)
+    let (req, core_inputs) = match parse_query_payload(&headers, &body) {
+        Ok(parsed) => parsed,
+        Err(err) => return err.into_response_with_format(err_fmt),
+    };
+
+    let resp_fmt = match negotiate_format(&headers, req.format.as_deref(), false) {
+        Ok(fmt) => fmt,
+        Err(msg) => return ApiError::BadRequest(msg).into_response_with_format(err_fmt),
+    };
+
+    let opts = QueryOptions {
+        as_of: req.as_of,
+        as_of_tx: req.as_of_tx,
+        as_of_tx_time: req.as_of_tx_time,
+        format: resp_fmt.to_core_output_format(),
+        rules: req.rules,
+        history: req.history,
+        inputs: core_inputs,
+    };
+
+    match state.db.explain(&req.query, opts) {
+        Ok(plan) => {
+            let out = match resp_fmt {
+                ResponseFormat::Json => {
+                    format!("{{\"plan\":\"{}\"}}", escape_json_string(&plan))
+                }
+                ResponseFormat::Edn | ResponseFormat::Tabular => {
+                    format!("{{:plan \"{}\"}}", escape_edn_string(&plan))
+                }
+            };
+            build_formatted_response(StatusCode::OK, resp_fmt, out)
+        }
+        Err(meso_err) => ApiError::from(meso_err).into_response_with_format(resp_fmt),
+    }
+}
+
+/// POST /api/v1/with
+pub async fn handle_with(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let err_fmt = negotiate_header_format(&headers);
+    if let Err(err) = ensure_body_within_limit(&state, &body) {
+        return err.into_response_with_format(err_fmt);
     }
 
-    #[tokio::test]
-    async fn test_server_handlers_end_to_end() {
-        let db = setup_test_db().await;
-        let state = State(db.clone());
+    let resolved = match parse_with_payload(&state, &headers, &body) {
+        Ok(r) => r,
+        Err(err) => return err.into_response_with_format(err_fmt),
+    };
 
-        // 1. TEST SCHEMA HANDLER
-        let schema_payload = serde_json::json!({
-            "attributes": [
-                { "ident": ":user/name", "value_type": "String", "is_unique": false },
-                { "ident": ":user/age", "value_type": "Int64", "is_unique": false }
-            ]
-        });
+    let resp_fmt = match negotiate_format(&headers, resolved.query.format.as_deref(), true) {
+        Ok(fmt) => fmt,
+        Err(msg) => return ApiError::BadRequest(msg).into_response_with_format(err_fmt),
+    };
 
-        let schema_req = serde_json::from_value(schema_payload).unwrap();
-        let schema_res = handle_schema(state.clone(), Json(schema_req))
-            .await
-            .into_response();
-        let (status, schema_json) = extract_json(schema_res).await;
+    let spec_res = match (resolved.tx, resolved.tx_time) {
+        (SpeculativeTxSource::Edn(edn_str), None) => state.db.with_edn(&edn_str),
+        (SpeculativeTxSource::Edn(edn_str), Some(t)) => {
+            parse_transaction_ops(&edn_str).and_then(|ops| state.db.with_at(ops, t))
+        }
+        (SpeculativeTxSource::Ops(ops), None) => state.db.with(ops),
+        (SpeculativeTxSource::Ops(ops), Some(t)) => state.db.with_at(ops, t),
+    };
 
-        assert_eq!(status, StatusCode::OK, "Schema error: {}", schema_json);
-        assert_eq!(schema_json["status"], "success");
+    let spec_db = match spec_res {
+        Ok(s) => s,
+        Err(meso_err) => return ApiError::from(meso_err).into_response_with_format(resp_fmt),
+    };
 
-        // 2. TEST TRANSACT HANDLER
-        let tx_payload = serde_json::json!({
-            "facts": [
-                { "e": 1, "ident": ":user/name", "v": "Alice", "op": true },
-                { "e": 1, "ident": ":user/age", "v": 30, "op": true }
-            ]
-        });
-        let tx_req = serde_json::from_value(tx_payload).unwrap();
+    let timeout = state.config.effective_timeout(resolved.query.timeout_ms);
+    let opts = QueryOptions {
+        as_of: resolved.query.as_of,
+        as_of_tx: resolved.query.as_of_tx,
+        as_of_tx_time: resolved.query.as_of_tx_time,
+        format: resp_fmt.to_core_output_format(),
+        rules: resolved.query.rules,
+        history: resolved.query.history,
+        inputs: resolved.core_inputs,
+    };
 
-        let tx_res = handle_transact(state.clone(), Json(tx_req))
-            .await
-            .into_response();
-        let (status, tx_json) = extract_json(tx_res).await;
+    let query_str = resolved.query.query;
+    let query_fut = async move {
+        match resp_fmt {
+            ResponseFormat::Edn => spec_db.query_edn_with_options(&query_str, opts).await,
+            ResponseFormat::Json => spec_db.query_json_with_options(&query_str, opts).await,
+            ResponseFormat::Tabular => spec_db
+                .query_with_options(&query_str, opts)
+                .await
+                .map(|batches| format_batches_tabular(&batches)),
+        }
+    };
 
-        assert_eq!(status, StatusCode::OK, "Transact failed: {}", tx_json);
+    match tokio::time::timeout(timeout, query_fut).await {
+        Ok(Ok(out_str)) => build_formatted_response(StatusCode::OK, resp_fmt, out_str),
+        Ok(Err(meso_err)) => ApiError::from(meso_err).into_response_with_format(resp_fmt),
+        Err(_) => ApiError::Timeout(format!("Query timed out after {} ms", timeout.as_millis()))
+            .into_response_with_format(resp_fmt),
+    }
+}
 
-        // 3. TEST QUERY HANDLER (JSON Negotiation)
-        let query_payload = serde_json::json!({
-            "query": "[:find ?n ?a :where [?e :user/name ?n] [?e :user/age ?a]]",
-        });
-        let query_req = serde_json::from_value(query_payload.clone()).unwrap();
+/// POST /api/v1/flush
+pub async fn handle_flush(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let err_fmt = negotiate_header_format(&headers);
+    let resp_fmt = match negotiate_format(&headers, None, false) {
+        Ok(fmt) => fmt,
+        Err(msg) => return ApiError::BadRequest(msg).into_response_with_format(err_fmt),
+    };
 
-        let mut json_headers = HeaderMap::new();
-        json_headers.insert("Accept", "application/json".parse().unwrap());
+    match state.flush_local().await {
+        Ok(()) => {
+            let out = match resp_fmt {
+                ResponseFormat::Json => "{\"status\":\"flushed\"}".to_string(),
+                ResponseFormat::Edn | ResponseFormat::Tabular => {
+                    "{:status \"flushed\"}".to_string()
+                }
+            };
+            build_formatted_response(StatusCode::OK, resp_fmt, out)
+        }
+        Err(err) => err.into_response_with_format(resp_fmt),
+    }
+}
 
-        let query_res = handle_query(state.clone(), json_headers, Json(query_req))
-            .await
-            .into_response();
+/// POST /api/v1/compact
+pub async fn handle_compact(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let err_fmt = negotiate_header_format(&headers);
+    let resp_fmt = match negotiate_format(&headers, None, false) {
+        Ok(fmt) => fmt,
+        Err(msg) => return ApiError::BadRequest(msg).into_response_with_format(err_fmt),
+    };
 
-        let (status, query_json) = extract_json(query_res).await;
-        assert_eq!(status, StatusCode::OK);
+    match state.compact_local().await {
+        Ok(()) => {
+            let out = match resp_fmt {
+                ResponseFormat::Json => "{\"status\":\"compacted\"}".to_string(),
+                ResponseFormat::Edn | ResponseFormat::Tabular => {
+                    "{:status \"compacted\"}".to_string()
+                }
+            };
+            build_formatted_response(StatusCode::OK, resp_fmt, out)
+        }
+        Err(err) => err.into_response_with_format(resp_fmt),
+    }
+}
 
-        let results_array = query_json.as_array().expect("Expected JSON array");
-        assert_eq!(results_array.len(), 1);
-        assert_eq!(results_array[0]["n"], "Alice");
+/// DELETE /api/v1/entities/{id}
+pub async fn handle_evict_entity(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+) -> Response {
+    let err_fmt = negotiate_header_format(&headers);
+    let resp_fmt = match negotiate_format(&headers, None, false) {
+        Ok(fmt) => fmt,
+        Err(msg) => return ApiError::BadRequest(msg).into_response_with_format(err_fmt),
+    };
 
-        // 4. TEST QUERY HANDLER (EDN Negotiation)
-        let edn_req = serde_json::from_value(query_payload).unwrap();
-        let mut edn_headers = HeaderMap::new();
-        edn_headers.insert("Accept", "application/edn".parse().unwrap());
+    let Ok(entity_id) = raw_id.trim().parse::<u64>() else {
+        return ApiError::BadRequest(format!("Invalid entity ID: '{raw_id}'"))
+            .into_response_with_format(resp_fmt);
+    };
 
-        let edn_res = handle_query(state.clone(), edn_headers, Json(edn_req))
-            .await
-            .into_response();
-
-        assert_eq!(edn_res.status(), StatusCode::OK);
-        assert_eq!(
-            edn_res.headers().get("content-type").unwrap(),
-            "application/edn"
-        );
-
-        let body = edn_res.into_body();
-        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-        let edn_string = String::from_utf8_lossy(&bytes);
-
-        // Ensure proper EDN keyword formatting
-        assert!(edn_string.contains(r#":n "Alice""#));
-        assert!(edn_string.contains(":a 30"));
+    match state.propose_evict(entity_id).await {
+        Ok(()) => {
+            let out = match resp_fmt {
+                ResponseFormat::Json => {
+                    format!("{{\"status\":\"evicted\",\"entity_id\":{entity_id}}}")
+                }
+                ResponseFormat::Edn | ResponseFormat::Tabular => {
+                    format!("{{:status \"evicted\" :entity-id {entity_id}}}")
+                }
+            };
+            build_formatted_response(StatusCode::OK, resp_fmt, out)
+        }
+        Err(err) => err.into_response_with_format(resp_fmt),
     }
 }

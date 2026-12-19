@@ -11,7 +11,7 @@ pub fn connect(session: &mut SessionState, input: &str) {
     }
 
     let uri = parts[1].to_string();
-    println!("Connecting to {}...", uri);
+    println!("Connecting to {uri}...");
 
     // Ping logic could go here to verify the server is alive
 

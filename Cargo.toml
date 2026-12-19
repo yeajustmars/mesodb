@@ -3,21 +3,23 @@ resolver = "2"
 members = [
     "mesodb-bench",
     "mesodb-doc",
+    "mesodb-edn-macros",
+    "mesodb-edn-macros-impl",
+    "mesodb-cli",
     "mesodb-core",
     "mesodb-server",
-    "mesodb-cli"
 ]
 
 [workspace.package]
-description = "Bitemporal Datalog engine"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 authors = ["yeajustmars"]
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
-mesodb-core = { path = "mesodb-core", version = "0.2.2" }
-mesodb-server = { path = "mesodb-server", version = "0.2.2" }
+mesodb-core = { path = "mesodb-core", version = "0.3.0" }
+mesodb-edn-macros-impl = { path = "mesodb-edn-macros-impl", version = "0.3.0" }
+mesodb-server = { path = "mesodb-server", version = "0.3.0" }
 
 # Core system (core, server, CLI, ...)
 arrow = "58.2.0"
@@ -29,9 +31,11 @@ chrono = "0.4.44"
 clap = { version = "4.6.1", features = ["derive"] }
 color-eyre = "0.6.5"
 comfy-table = "7.2.2"
-datafusion = "53.1.0"
+crc32fast = "1.4"
+fs2 = "0.4"
 futures = "0.3.32"
 memmap2 = "0.9.11"
+mimalloc = { version = "0.1.52", features = ["v2"] }
 ordered-float = "5.3.0"
 parking_lot = "0.12.5"
 parquet = "58.2.0"
@@ -62,7 +66,62 @@ syntect = "5.3.0"
 # Testing, dev, misc.
 tempfile = "3.27.0"
 
+# ==============================================================================
+# DEV / DEBUG BUILDS (cargo build, cargo run, cargo test)
+# ==============================================================================
+[profile.dev]
+opt-level = 0                 # Fastest local compile
+debug = "line-tables-only"    # Faster linking than full DWARF, keeps backtraces
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 1                 # Lightly optimize crates.io deps for snappy dev runs
+
+[profile.dev.build-override]
+opt-level = 3                 # Max speed for build.rs scripts & proc-macros
+
+# ==============================================================================
+# RELEASE BUILDS (cargo build --release)
+# ==============================================================================
 [profile.release]
-lto = "fat"
-codegen-units = 1
-opt-level = 3
+opt-level = 3                 # Maximum runtime speed
+lto = "fat"                   # Full cross-crate LTO + dead-code elimination
+codegen-units = 1             # Single codegen unit for maximum LLVM optimization
+panic = "abort"               # Removes unwinding tables (faster + smaller binary)
+strip = true                  # Strips symbols for minimal release binary size
+
+# ==============================================================================
+# BENCHMARK BUILDS (cargo bench)
+# Implicitly inherits opt-level = 3, lto = "fat", codegen-units = 1 from release,
+# while retaining line tables + symbols for flamegraphs/samply/perf (0% runtime cost).
+# ==============================================================================
+[profile.bench]
+debug = "line-tables-only"
+strip = false
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# TODO: one-by-one, strip these out and get codebase up to true pedantic status (w/in reason)
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
+wildcard_imports = "allow"
+assert_is_empty = "allow"
+similar_names = "allow"
+verbose_bit_mask = "allow"
+inline_always = "allow"
+# Safe cherry-picked restriction / nursery / cargo lints
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+exit = "warn"
+mem_forget = "warn"
+clone_on_ref_ptr = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+debug_assert_with_mut_call = "warn"
+rc_mutex = "warn"
+wildcard_dependencies = "warn"
+allow_attributes_without_reason = "warn"

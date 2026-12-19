@@ -19,7 +19,7 @@ async fn force_disk_flush(db: &MesoDb, start_e: u64) {
         dummy_facts.push(Fact {
             e: start_e + i,
             ident: ":sys/dummy".into(),
-            v: Value::Int64(i as i64),
+            v: Value::Int64(i.cast_signed()),
             op: true,
             cas_old_v: None,
             valid_time: None,
@@ -97,7 +97,7 @@ async fn test_total_eclipse_masking() {
     .unwrap();
 
     // 3. Query the engine. The NOT EXISTS mask MUST completely block the Parquet rows.
-    let query = r#"[:find ?name ?age :where [1 :user/name ?name] [1 :user/age ?age]]"#;
+    let query = r"[:find ?name ?age :where [1 :user/name ?name] [1 :user/age ?age]]";
     let results = db.query_native(query).await.unwrap();
 
     assert_eq!(
@@ -164,7 +164,7 @@ async fn test_partial_eclipse_merge() {
     .unwrap();
 
     // 3. Query all attributes. The engine must seamlessly merge the RAM age with the Disk name & status.
-    let query = r#"[:find ?name ?age ?status :where [2 :user/name ?name] [2 :user/age ?age] [2 :user/status ?status]]"#;
+    let query = r"[:find ?name ?age ?status :where [2 :user/name ?name] [2 :user/age ?age] [2 :user/status ?status]]";
     let results = db.query_native(query).await.unwrap();
 
     assert_eq!(
@@ -187,4 +187,67 @@ async fn test_partial_eclipse_merge() {
         Some(&Value::Int64(41)),
         "Failed to pull eclipsed attribute from RAM."
     );
+}
+
+#[tokio::test]
+async fn test_explicit_flush_and_retract_eclipse() {
+    let dir = tempdir().unwrap();
+    let db = setup_shadow_db(&dir);
+
+    let target_e = 3;
+
+    // 1. Write entity to disk and compact
+    db.transact(vec![
+        Fact {
+            e: target_e,
+            ident: ":user/name".into(),
+            v: Value::String("Charlie".into()),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+        Fact {
+            e: target_e,
+            ident: ":user/age".into(),
+            v: Value::Int64(50),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        },
+    ])
+    .await
+    .unwrap();
+
+    db.flush().await.unwrap();
+    db.compact().await.unwrap();
+
+    // 2. Retract :user/name in RAM without flushing
+    db.transact(vec![Fact {
+        e: target_e,
+        ident: ":user/name".into(),
+        v: Value::String("Charlie".into()),
+        op: false,
+        cas_old_v: None,
+        valid_time: None,
+    }])
+    .await
+    .unwrap();
+
+    // 3. Compacted :user/name must be eclipsed by the RAM retraction
+    let name_results = db
+        .query_native(r"[:find ?name :where [3 :user/name ?name]]")
+        .await
+        .unwrap();
+    assert!(
+        name_results.is_empty(),
+        "Compacted row was not eclipsed by RAM retraction."
+    );
+
+    // 4. Untouched compacted :user/age must remain visible
+    let age_results = db
+        .query_native(r"[:find ?age :where [3 :user/age ?age]]")
+        .await
+        .unwrap();
+    assert_eq!(age_results.len(), 1);
+    assert_eq!(age_results[0].get("age"), Some(&Value::Int64(50)));
 }
