@@ -2,8 +2,9 @@
 
 //! Core primitive aliases, [`Value`] representation, and canonical numeric encoding utilities.
 
-use rkyv::{Archive, Deserialize, Serialize};
 use std::{cmp::Ordering, fmt};
+
+use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::error::MesoError;
 

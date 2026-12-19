@@ -2,14 +2,15 @@
 
 //! Single-writer [`crate::transactor::Transactor`], transaction operation types, and atomic two-pass transaction planner.
 
-use ahash::{AHashMap, AHashSet};
-use arrow::record_batch::RecordBatch;
 use std::{
     collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+use ahash::{AHashMap, AHashSet};
+use arrow::record_batch::RecordBatch;
 use tokio::sync::oneshot;
 
 use crate::{

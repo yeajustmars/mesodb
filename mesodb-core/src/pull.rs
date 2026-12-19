@@ -1,11 +1,12 @@
 // mesodb-core/src/pull.rs
 
-use ahash::{AHashMap, AHashSet};
-use arrow::array::StringArray as ArrowStringArray;
 use std::{
     collections::{BTreeMap, HashSet},
     sync::{Arc, LazyLock},
 };
+
+use ahash::{AHashMap, AHashSet};
+use arrow::array::StringArray as ArrowStringArray;
 
 use crate::{
     ast::{PullAttrSpec, PullAttribute, PullPattern, PullRecursion, Term},

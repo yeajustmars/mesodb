@@ -1,5 +1,7 @@
 // mesodb-core/src/overlay.rs
 
+use std::collections::BTreeMap;
+
 use ahash::AHashMap;
 use arrow::{
     array::{
@@ -8,7 +10,6 @@ use arrow::{
     },
     record_batch::RecordBatch,
 };
-use std::collections::BTreeMap;
 
 use crate::{
     bitmap::hash_value,

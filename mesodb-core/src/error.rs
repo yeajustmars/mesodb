@@ -3,6 +3,7 @@
 //! Error types returned by `mesodb-core` storage, transaction, and query operations.
 
 use std::io;
+
 use thiserror::Error;
 
 use crate::{schema::ValueType, types::Value};

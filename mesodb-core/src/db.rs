@@ -2,10 +2,6 @@
 
 //! Primary [`MesoDb`] database handle, lock-free [`WorldView`] snapshots, and zero-IO [`SpeculativeDb`] forks.
 
-use ahash::{AHashMap, AHashSet};
-use arrow::{array::Array, record_batch::RecordBatch};
-use parking_lot::RwLock;
-use roaring::RoaringTreemap;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::create_dir_all,
@@ -13,6 +9,11 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+use ahash::{AHashMap, AHashSet};
+use arrow::{array::Array, record_batch::RecordBatch};
+use parking_lot::RwLock;
+use roaring::RoaringTreemap;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::{

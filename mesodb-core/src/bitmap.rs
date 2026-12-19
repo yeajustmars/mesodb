@@ -1,8 +1,5 @@
 // mesodb-core/src/bitmap.rs
 
-use ahash::AHashMap;
-use memmap2::{Mmap, MmapOptions};
-use roaring::RoaringTreemap;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Seek, SeekFrom, Write},
@@ -12,6 +9,10 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+
+use ahash::AHashMap;
+use memmap2::{Mmap, MmapOptions};
+use roaring::RoaringTreemap;
 
 use crate::{
     error::MesoError,

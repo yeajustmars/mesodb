@@ -2,14 +2,15 @@
 
 //! EDN transaction lexer and parser producing [`TxOp`] and [`Fact`] lists.
 
-use chrono::DateTime;
-use std::borrow::Cow;
-use std::iter::Peekable;
-use std::str::Chars;
+use std::{borrow::Cow, iter::Peekable, str::Chars};
 
-use crate::error::MesoError;
-use crate::transactor::{EntityRef, Fact, TxOp, TxValue};
-use crate::types::{Result, Value};
+use chrono::DateTime;
+
+use crate::{
+    error::MesoError,
+    transactor::{EntityRef, Fact, TxOp, TxValue},
+    types::{Result, Value},
+};
 
 #[cfg(test)]
 #[path = "tests/edn_tests.rs"]

@@ -2,9 +2,10 @@
 
 //! Schema attribute definitions, [`SchemaMap`] registry, and versioned [`crate::schema::SchemaTimeline`].
 
+use std::{collections::BTreeMap, sync::Arc};
+
 use ahash::AHashMap;
 use rkyv::{Archive, Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{
     error::MesoError,

@@ -1,11 +1,12 @@
 // mesodb-core/src/lock.rs
 
-use fs2::FileExt;
 use std::{
     fs::{File, OpenOptions},
     io::ErrorKind,
     path::Path,
 };
+
+use fs2::FileExt;
 
 use crate::{error::MesoError, types::Result};
 

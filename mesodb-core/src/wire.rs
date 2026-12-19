@@ -2,12 +2,13 @@
 
 //! Columnar Arrow IPC wire format for serializing and deserializing [`Fact`] transaction batches.
 
+use std::sync::Arc;
+
 use arrow::{
     array::*,
     datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit},
     record_batch::RecordBatch,
 };
-use std::sync::Arc;
 
 use crate::{
     error::MesoError,

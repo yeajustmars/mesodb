@@ -1,6 +1,5 @@
 // mesodb-core/src/wal.rs
 
-use rkyv::{Archive, Deserialize, Serialize};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
@@ -10,6 +9,8 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+
+use rkyv::{Archive, Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{

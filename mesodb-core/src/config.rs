@@ -2,8 +2,9 @@
 
 //! Configuration presets and TOML loaders for `MesoDB` storage and background compaction.
 
-use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
+
+use serde::{Deserialize, Serialize};
 
 use crate::error::MesoError;
 

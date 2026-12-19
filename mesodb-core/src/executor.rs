@@ -1,5 +1,7 @@
 // mesodb-core/src/executor.rs
 
+use std::{cmp::Ordering, collections::BTreeSet, sync::Arc, time::Instant};
+
 use ahash::{AHashMap, AHashSet};
 use arrow::{
     array::{
@@ -12,7 +14,6 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use chrono::{DateTime, Datelike, Timelike};
-use std::{cmp::Ordering, collections::BTreeSet, sync::Arc, time::Instant};
 
 use crate::{
     ast::{Binding, FindReturnShape, FindSpec, Query, SortDir, Term},

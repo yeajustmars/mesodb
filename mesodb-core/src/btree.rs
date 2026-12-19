@@ -1,11 +1,12 @@
 // mesodb-core/src/btree.rs
 
-use bytemuck::Zeroable;
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
     sync::Arc,
 };
+
+use bytemuck::Zeroable;
 
 use crate::{
     error::MesoError,

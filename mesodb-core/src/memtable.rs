@@ -1,7 +1,8 @@
 // mesodb-core/src/memtable.rs
 
-use arrow::{array::*, datatypes::*, record_batch::RecordBatch};
 use std::sync::Arc;
+
+use arrow::{array::*, datatypes::*, record_batch::RecordBatch};
 
 use crate::{
     datom::Datom,

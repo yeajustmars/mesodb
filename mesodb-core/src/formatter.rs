@@ -2,10 +2,10 @@
 
 //! Direct Arrow `RecordBatch` serializers for JSON, EDN, and native Rust [`Value`] maps.
 
+use std::{collections::HashMap, fmt::Write as _};
+
 use arrow::{array::*, datatypes::DataType, record_batch::RecordBatch};
 use chrono::{DateTime, SecondsFormat};
-use std::collections::HashMap;
-use std::fmt::Write as _;
 
 use crate::{
     ast::{FindReturnShape, FindSpec, Query, ReturnKeys},

@@ -1,16 +1,17 @@
 // mesodb-core/src/wcoj.rs
 
-use ahash::{AHashMap, AHashSet};
-use arrow::{
-    array::{ArrayRef, UInt64Array, UInt64Builder},
-    datatypes::{DataType, Field},
-};
 use std::{
     cmp::{Ordering, Reverse},
     collections::{VecDeque, hash_map::Entry},
     ops::ControlFlow,
     sync::{Arc, OnceLock},
     time::Instant,
+};
+
+use ahash::{AHashMap, AHashSet};
+use arrow::{
+    array::{ArrayRef, UInt64Array, UInt64Builder},
+    datatypes::{DataType, Field},
 };
 
 use crate::{

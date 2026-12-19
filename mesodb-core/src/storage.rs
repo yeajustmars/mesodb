@@ -1,5 +1,12 @@
 // mesodb-core/src/storage.rs
 
+use std::{
+    cmp::Ordering,
+    collections::{BinaryHeap, VecDeque},
+    fs::{self, File},
+    path::{Path, PathBuf},
+};
+
 use ahash::AHashSet;
 use arrow::{array::*, record_batch::RecordBatch};
 use parquet::{
@@ -13,12 +20,6 @@ use parquet::{
         properties::{EnabledStatistics, WriterProperties},
         statistics::Statistics,
     },
-};
-use std::{
-    cmp::Ordering,
-    collections::{BinaryHeap, VecDeque},
-    fs::{self, File},
-    path::{Path, PathBuf},
 };
 
 use crate::{

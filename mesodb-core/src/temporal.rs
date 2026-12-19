@@ -1,5 +1,7 @@
 // mesodb-core/src/temporal.rs
 
+use std::{fs::File, path::PathBuf, sync::Arc, time::Instant};
+
 use ahash::{AHashMap, AHashSet};
 use arrow::{
     array::{
@@ -24,7 +26,6 @@ use parquet::{
     },
 };
 use roaring::RoaringTreemap;
-use std::{fs::File, path::PathBuf, sync::Arc, time::Instant};
 
 use crate::{
     error::MesoError,

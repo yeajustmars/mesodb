@@ -1,5 +1,13 @@
 // mesodb-core/src/planner.rs
 
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fmt::Write as _,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
 use ahash::{AHashMap, AHashSet};
 use arrow::{
     array::{
@@ -11,13 +19,6 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use roaring::RoaringTreemap;
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashMap},
-    fmt::Write as _,
-    sync::Arc,
-    time::{Duration, Instant},
-};
 
 use crate::{
     ast::{

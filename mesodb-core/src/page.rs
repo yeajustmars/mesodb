@@ -1,7 +1,8 @@
 // mesodb-core/src/page.rs
 
-use bytemuck::{Pod, Zeroable};
 use std::mem::{align_of, offset_of, size_of};
+
+use bytemuck::{Pod, Zeroable};
 
 use crate::{
     bitmap::hash_value,

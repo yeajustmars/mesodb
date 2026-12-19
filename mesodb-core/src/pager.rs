@@ -1,7 +1,5 @@
 // mesodb-core/src/pager.rs
 
-use bytemuck::Pod;
-use memmap2::{Mmap, MmapOptions};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
@@ -11,6 +9,9 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+
+use bytemuck::Pod;
+use memmap2::{Mmap, MmapOptions};
 
 use crate::{
     error::MesoError,
