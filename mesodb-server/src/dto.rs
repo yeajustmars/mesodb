@@ -111,22 +111,33 @@ impl SchemaAttributeDto {
 ///
 /// Returns [`ApiError::BadRequest`] if `raw` does not match any of the 10 supported `ValueType`s.
 pub fn parse_value_type_str(raw: &str) -> Result<ValueType, ApiError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "boolean" | "bool" | ":boolean" | ":bool" | ":db.type/boolean" => Ok(ValueType::Boolean),
-        "int64" | "int" | "long" | ":int64" | ":int" | ":long" | ":db.type/long"
-        | ":db.type/int64" => Ok(ValueType::Int64),
-        "float64" | "float" | "double" | ":float64" | ":float" | ":double" | ":db.type/double"
-        | ":db.type/float64" => Ok(ValueType::Float64),
-        "string" | ":string" | ":db.type/string" => Ok(ValueType::String),
-        "ref" | ":ref" | ":db.type/ref" => Ok(ValueType::Ref),
-        "timestamp" | "instant" | ":timestamp" | ":instant" | ":db.type/instant"
-        | ":db.type/timestamp" => Ok(ValueType::Timestamp),
-        "uuid" | ":uuid" | ":db.type/uuid" => Ok(ValueType::Uuid),
-        "keyword" | ":keyword" | ":db.type/keyword" => Ok(ValueType::Keyword),
-        "decimal" | "bigdec" | ":decimal" | ":bigdec" | ":db.type/bigdec" | ":db.type/decimal" => {
-            Ok(ValueType::Decimal)
-        }
-        "bytes" | ":bytes" | ":db.type/bytes" => Ok(ValueType::Bytes),
+    let normalized = raw.trim().to_ascii_lowercase();
+    let name = normalized
+        .strip_prefix(":db.type/")
+        .or_else(|| normalized.strip_prefix(':'))
+        .unwrap_or(&normalized);
+
+    match name {
+        "boolean" | "bool" => Ok(ValueType::Boolean),
+
+        "int64" | "int" | "long" => Ok(ValueType::Int64),
+
+        "float64" | "float" | "double" => Ok(ValueType::Float64),
+
+        "string" => Ok(ValueType::String),
+
+        "ref" => Ok(ValueType::Ref),
+
+        "timestamp" | "instant" => Ok(ValueType::Timestamp),
+
+        "uuid" => Ok(ValueType::Uuid),
+
+        "keyword" => Ok(ValueType::Keyword),
+
+        "decimal" | "bigdec" => Ok(ValueType::Decimal),
+
+        "bytes" => Ok(ValueType::Bytes),
+
         _ => Err(ApiError::BadRequest(format!("Unknown value_type: '{raw}'"))),
     }
 }
