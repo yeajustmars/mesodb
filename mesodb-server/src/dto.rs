@@ -118,26 +118,27 @@ pub fn parse_value_type_str(raw: &str) -> Result<ValueType, ApiError> {
         .unwrap_or(&normalized);
 
     match name {
+        // Booleans
         "boolean" | "bool" => Ok(ValueType::Boolean),
-
+        // Ints
         "int64" | "int" | "long" => Ok(ValueType::Int64),
-
+        // FLoats
         "float64" | "float" | "double" => Ok(ValueType::Float64),
-
+        // Strings
         "string" => Ok(ValueType::String),
-
+        // Refs
         "ref" => Ok(ValueType::Ref),
-
+        // Timestamps
         "timestamp" | "instant" => Ok(ValueType::Timestamp),
-
+        // UUID's
         "uuid" => Ok(ValueType::Uuid),
-
+        // Keywords
         "keyword" => Ok(ValueType::Keyword),
-
+        // Decimals
         "decimal" | "bigdec" => Ok(ValueType::Decimal),
-
+        // Bytes
         "bytes" => Ok(ValueType::Bytes),
-
+        // [else]
         _ => Err(ApiError::BadRequest(format!("Unknown value_type: '{raw}'"))),
     }
 }
