@@ -1,87 +1,84 @@
 # MesoDB
 
-MesoDB is a high-performance, bitemporal Datalog database written entirely in Rust. It combines the expressive, graph-relational power of Datalog with the vectorized, zero-copy analytics of Apache Arrow and DataFusion.
+MesoDB is an EDN-flavored, bitemporal Datalog database written in Rust.
 
-Designed for both heavy transactional ingestion and complex historical analytics, MesoDB leverages a custom lock-free Copy-On-Write (COW) B+Tree for sub-microsecond point lookups, while seamlessly falling back to a vectorized SQL execution engine for massive analytical aggregations.
+It stores facts as bitemporal datoms—tracking both transaction time and valid time—and supports point-in-time (`as_of`) snapshots, full audit history queries, pull patterns, recursive rules, and zero-IO speculative transactions (`with`).
 
-## 🚀 Key Features
+Under the hood, MesoDB uses a write-ahead log (WAL), an in-memory Arrow `MemTable` and overlay, copy-on-write 4 KiB B+Tree covering indexes (`EAVT`, `AEVT`, `AVET`, `VAET`), Roaring bitmaps, and Apache Parquet files for compacted historical storage.
 
-*   **Bitemporal Time Travel:** Built-in auditing and historical querying. MesoDB retains all historical states non-destructively. You can query the database exactly as it existed at any microsecond in the past using point-in-time (`as_of`) snapshots or across-time `history` queries.
-*   **Zero-Copy Execution:** Powered by Apache Arrow memory models. Data remains in native columnar formats from disk (Parquet) through the query engine (DataFusion) and over the network (Arrow Flight gRPC).
-*   **7-Tier Fast-Path Router:** Simple point lookups, bitmap intersections, and range scans dynamically bypass the DataFusion SQL compiler, hitting memory-mapped B-Trees for $O(1)$ to $O(\log N)$ microsecond response times.
-*   **Lock-Free Read Isolation:** A lock-free `Arc<WorldView>` pointer architecture guarantees that active readers are *never* blocked by the transactor or background compaction threads.
-*   **Log-Structured Compaction:** High-throughput sequential Write-Ahead Log (WAL) buffered into MemTables, merged seamlessly into Parquet by background compactor threads.
+## Workspace Crates
 
-## 📦 Workspace Structure
+Published to crates.io:
 
-MesoDB is structured as a Rust Cargo Workspace containing several interconnected crates:
+- `mesodb-core` — Embedded database engine, storage layer, and Datalog query planner.
+- `mesodb-server` — Standalone HTTP (EDN/JSON) and Apache Arrow Flight gRPC server.
+- `mesodb-edn-macros` — `edn!` and `query!` macros with compile-time validation and `Edn` runtime types.
+- `mesodb-edn-macros-impl` — Internal procedural macro implementation for `mesodb-edn-macros`.
+- `mesodb-bench` — Benchmark suite for the workspace.
 
-### 1. `mesodb-core`
-The heart of the database. This crate can be used as an embedded database library within any Rust application. It contains the Transactor, the B+Tree and Roaring Bitmap tiering indices, the Datalog AST parser, and the DataFusion query planner.
-> 📖 **Architecture Deep Dive:** Please refer to [core.md](core.md) for exhaustive documentation on the internal storage engine, index structures, and the bitemporal concurrency model.
+Internal workspace crates:
 
-### 2. `mesodb-server`
-A standalone, production-ready server binary. It exposes the core engine over the network using two high-performance protocols:
-*   **Axum HTTP API:** For standard web clients, serving RESTful JSON and EDN payloads (`/transact`, `/query`, `/schema`).
-*   **Tonic Arrow Flight gRPC:** A specialized, zero-copy data streaming protocol for analytics clients. It streams binary Arrow `RecordBatches` directly from the engine's memory over the wire, bypassing serialization overhead.
+- `mesodb-cli` — Interactive CLI client (work in progress).
+- `mesodb-doc` — Terminal documentation viewer used by the CLI.
 
-### 3. `mesodb-bench`
-A rigorous `criterion` benchmarking suite designed to guard against performance regressions. It includes:
-*   `ingestion.rs`: High-throughput WAL and bitemporal collision stress tests.
-*   `fast_path.rs`: Microsecond-latency routing validations.
-*   `query.rs`: DataFusion relational join and aggregation profiling.
-*   `flight.rs`: Arrow IPC network throughput tests.
+## Documentation
 
-### 4. `mesodb-cli` *(Work in Progress)*
-A command-line interface for connecting to `mesodb-server` instances, managing schemas, and executing interactive Datalog queries.
+API documentation for each published crate is available on docs.rs:
 
-## 🛠️ Configuration Profiles
+- [mesodb-core](https://docs.rs/mesodb-core)
+- [mesodb-server](https://docs.rs/mesodb-server)
+- [mesodb-edn-macros](https://docs.rs/mesodb-edn-macros)
 
-MesoDB can be tuned for different environments using presets:
+To build and open the documentation locally from this repository:
 
-*   **Embedded:** Strict low-memory profile (<50MB heap target) for IoT or resource-constrained sidecars. Forces strict OS-level fsyncs.
-*   **Balanced (Default):** Suitable for standard cloud microservices. 64MB MemTable buffers with moderate background thread pooling.
-*   **Server:** High-throughput dedicated hardware profile. Features 512MB RAM buffers, aggressive background WAL syncs, and heavy thread allocation for Parquet compaction.
+```bash
+cargo doc --workspace --no-deps --open
+```
 
-## ⚡ Quick Start
+## Quick Start
 
-### Running the Server
+### Embedded Library (`mesodb-core`)
 
-Start the MesoDB server using Cargo. By default, it binds the HTTP API to port `8000` and the Arrow Flight gRPC service to port `50051`.
+```rust
+use mesodb_core::{Config, MesoDb, SchemaMap};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let db = MesoDb::open("./data/demo.db", SchemaMap::new(), Config::balanced())?;
+
+    db.transact_edn(r#"[[:db/add 1 :user/name "Alice"] [:db/add 1 :user/age 30]]"#)
+        .await?;
+
+    let result = db
+        .query_edn("[:find ?name ?age :where [?e :user/name ?name] [?e :user/age ?age]]")
+        .await?;
+    println!("{result}");
+
+    db.shutdown().await?;
+    Ok(())
+}
+```
+
+### Standalone Server (`mesodb-server`)
+
+Start the server (defaults to `127.0.0.1:8080` for HTTP and `127.0.0.1:50051` for Arrow Flight):
 
 ```bash
 cargo run --release --bin mesodb-server
 ```
 
-### Transacting Data (HTTP JSON)
-
-You can transact data using standard JSON via the `/transact` endpoint. MesoDB uses standard Datalog EAV (Entity-Attribute-Value) fact structures.
+Transact and query using EDN over HTTP:
 
 ```bash
-curl -X POST http://localhost:8000/transact \
-  -H "Content-Type: application/json" \
-  -d '{
-    "facts": [
-      { "e": 1, "ident": ":user/name", "v": "Alice", "op": true },
-      { "e": 1, "ident": ":user/age", "v": 30, "op": true },
-      { "e": 2, "ident": ":user/name", "v": "Bob", "op": true }
-    ]
-  }'
+curl -X POST http://127.0.0.1:8080/api/v1/transact \
+  -H "Content-Type: application/edn" \
+  -d '[[:db/add 1 :user/name "Alice"] [:db/add 1 :user/age 30]]'
+
+curl -X POST http://127.0.0.1:8080/api/v1/query \
+  -H "Content-Type: application/edn" \
+  -d '[:find ?name ?age :where [?e :user/name ?name] [?e :user/age ?age]]'
 ```
 
-### Querying Data (HTTP EDN or JSON)
+## License
 
-Execute Datalog queries using the `/query` endpoint. Use the `Accept` header to negotiate between JSON and EDN formats.
-
-```bash
-curl -X POST http://localhost:8000/query \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json" \
-  -d '{
-    "query": "[:find ?name ?age :where [?e :user/name ?name] [?e :user/age ?age] [(> ?age 25)]]"
-  }'
-```
-
-## 🗺️ Roadmap: Vector 4
-
-The current major engineering phase (Vector 4) is focused on **Zero-Copy Network Streaming**. The objective is to refactor the Axum HTTP and Tonic gRPC handlers to stream query results chunk-by-chunk, eliminating monolithic heap-allocated response strings. This will cap the server's RAM footprint strictly to the size of a single active Arrow `RecordBatch`, ensuring infinite horizontal read scalability regardless of query result cardinality.
+Licensed under `AGPL-3.0-only`.
