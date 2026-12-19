@@ -98,7 +98,10 @@ where
     TestFixture { _dir: dir, view }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test fixture helper accepts full query parameters"
+)]
 fn insert_datom(
     schema: &SchemaMap,
     eavt: &mut EavtIndex,
@@ -108,21 +111,21 @@ fn insert_datom(
     bmp: &mut BitmapStore,
     e: EntityId,
     a: AttributeId,
-    val: Value,
+    val: &Value,
 ) {
     let is_many = schema
         .get_by_id(a)
         .is_some_and(|m| m.cardinality == Cardinality::Many);
     if is_many {
-        eavt.put_many(e, a, &val).unwrap();
-        aevt.put_many(a, e, &val).unwrap();
+        eavt.put_many(e, a, val).unwrap();
+        aevt.put_many(a, e, val).unwrap();
     } else {
-        eavt.put_one(e, a, &val).unwrap();
-        aevt.put_one(a, e, &val).unwrap();
+        eavt.put_one(e, a, val).unwrap();
+        aevt.put_one(a, e, val).unwrap();
     }
-    avet.put(a, &val, e, true).unwrap();
-    bmp.put(a, &val, e, true).unwrap();
-    if let Value::Ref(target) = val {
+    avet.put(a, val, e, true).unwrap();
+    bmp.put(a, val, e, true).unwrap();
+    if let Value::Ref(target) = *val {
         vaet.put(target, a, e, true).unwrap();
     }
 }
@@ -145,7 +148,7 @@ fn test_1_cyclic_recursive_rule_termination() {
             bmp,
             1,
             a_next,
-            Value::Ref(2),
+            &Value::Ref(2),
         );
         insert_datom(
             schema,
@@ -156,7 +159,7 @@ fn test_1_cyclic_recursive_rule_termination() {
             bmp,
             2,
             a_next,
-            Value::Ref(3),
+            &Value::Ref(3),
         );
         insert_datom(
             schema,
@@ -167,7 +170,7 @@ fn test_1_cyclic_recursive_rule_termination() {
             bmp,
             3,
             a_next,
-            Value::Ref(1),
+            &Value::Ref(1),
         );
     });
 
@@ -232,7 +235,7 @@ fn test_2_index_driven_join_and_vaet_reverse_ref() {
             bmp,
             10,
             a_name,
-            Value::String("Alice".into()),
+            &Value::String("Alice".into()),
         );
         insert_datom(
             schema,
@@ -243,7 +246,7 @@ fn test_2_index_driven_join_and_vaet_reverse_ref() {
             bmp,
             20,
             a_name,
-            Value::String("Bob".into()),
+            &Value::String("Bob".into()),
         );
 
         // 500 orders for Bob, 2 orders (1001, 1002) for Alice
@@ -257,7 +260,7 @@ fn test_2_index_driven_join_and_vaet_reverse_ref() {
                 bmp,
                 oid,
                 a_order_user,
-                Value::Ref(20),
+                &Value::Ref(20),
             );
         }
         insert_datom(
@@ -269,7 +272,7 @@ fn test_2_index_driven_join_and_vaet_reverse_ref() {
             bmp,
             1001,
             a_order_user,
-            Value::Ref(10),
+            &Value::Ref(10),
         );
         insert_datom(
             schema,
@@ -280,7 +283,7 @@ fn test_2_index_driven_join_and_vaet_reverse_ref() {
             bmp,
             1002,
             a_order_user,
-            Value::Ref(10),
+            &Value::Ref(10),
         );
     });
 
@@ -328,7 +331,7 @@ fn test_3_polymorphic_entity_scan_and_quote_safety() {
             bmp,
             1,
             name_id,
-            Value::String("O'Reilly".into()),
+            &Value::String("O'Reilly".into()),
         );
         insert_datom(
             schema,
@@ -339,7 +342,7 @@ fn test_3_polymorphic_entity_scan_and_quote_safety() {
             bmp,
             1,
             age_id,
-            Value::Int64(42),
+            &Value::Int64(42),
         );
     });
 
@@ -403,7 +406,7 @@ fn test_4_aggregations_or_join_not_join_and_in_bindings() {
             bmp,
             1,
             a_name,
-            Value::String("Alice".into()),
+            &Value::String("Alice".into()),
         );
         insert_datom(
             schema,
@@ -414,7 +417,7 @@ fn test_4_aggregations_or_join_not_join_and_in_bindings() {
             bmp,
             1,
             a_role,
-            Value::String("admin".into()),
+            &Value::String("admin".into()),
         );
         insert_datom(
             schema,
@@ -425,7 +428,7 @@ fn test_4_aggregations_or_join_not_join_and_in_bindings() {
             bmp,
             1,
             a_salary,
-            Value::Int64(100),
+            &Value::Int64(100),
         );
 
         // Entity 2: Bob, staff, 250
@@ -438,7 +441,7 @@ fn test_4_aggregations_or_join_not_join_and_in_bindings() {
             bmp,
             2,
             a_name,
-            Value::String("Bob".into()),
+            &Value::String("Bob".into()),
         );
         insert_datom(
             schema,
@@ -449,7 +452,7 @@ fn test_4_aggregations_or_join_not_join_and_in_bindings() {
             bmp,
             2,
             a_role,
-            Value::String("staff".into()),
+            &Value::String("staff".into()),
         );
         insert_datom(
             schema,
@@ -460,7 +463,7 @@ fn test_4_aggregations_or_join_not_join_and_in_bindings() {
             bmp,
             2,
             a_salary,
-            Value::Int64(250),
+            &Value::Int64(250),
         );
 
         // Entity 3: Mallory, admin, 400, banned = true
@@ -473,7 +476,7 @@ fn test_4_aggregations_or_join_not_join_and_in_bindings() {
             bmp,
             3,
             a_name,
-            Value::String("Mallory".into()),
+            &Value::String("Mallory".into()),
         );
         insert_datom(
             schema,
@@ -484,7 +487,7 @@ fn test_4_aggregations_or_join_not_join_and_in_bindings() {
             bmp,
             3,
             a_role,
-            Value::String("admin".into()),
+            &Value::String("admin".into()),
         );
         insert_datom(
             schema,
@@ -495,7 +498,7 @@ fn test_4_aggregations_or_join_not_join_and_in_bindings() {
             bmp,
             3,
             a_salary,
-            Value::Int64(400),
+            &Value::Int64(400),
         );
         insert_datom(
             schema,
@@ -506,7 +509,7 @@ fn test_4_aggregations_or_join_not_join_and_in_bindings() {
             bmp,
             3,
             a_banned,
-            Value::Boolean(true),
+            &Value::Boolean(true),
         );
     });
 
@@ -763,7 +766,7 @@ fn test_5_bitmap_fast_paths_flushed_and_live_ram_overwrites_and_retractions() {
                 bmp,
                 e,
                 a_role,
-                Value::String(role.into()),
+                &Value::String(role.into()),
             );
             insert_datom(
                 schema,
@@ -774,7 +777,7 @@ fn test_5_bitmap_fast_paths_flushed_and_live_ram_overwrites_and_retractions() {
                 bmp,
                 e,
                 a_dept,
-                Value::String(dept.into()),
+                &Value::String(dept.into()),
             );
             insert_datom(
                 schema,
@@ -785,7 +788,7 @@ fn test_5_bitmap_fast_paths_flushed_and_live_ram_overwrites_and_retractions() {
                 bmp,
                 e,
                 a_active,
-                Value::Boolean(active),
+                &Value::Boolean(active),
             );
             insert_datom(
                 schema,
@@ -796,7 +799,7 @@ fn test_5_bitmap_fast_paths_flushed_and_live_ram_overwrites_and_retractions() {
                 bmp,
                 e,
                 a_name,
-                Value::String(name.into()),
+                &Value::String(name.into()),
             );
             insert_datom(
                 schema,
@@ -807,7 +810,7 @@ fn test_5_bitmap_fast_paths_flushed_and_live_ram_overwrites_and_retractions() {
                 bmp,
                 e,
                 a_score,
-                Value::Int64(score),
+                &Value::Int64(score),
             );
         }
 
@@ -821,7 +824,7 @@ fn test_5_bitmap_fast_paths_flushed_and_live_ram_overwrites_and_retractions() {
                 bmp,
                 e,
                 a_tags,
-                Value::String(tag.into()),
+                &Value::String(tag.into()),
             );
         }
     });
@@ -1998,13 +2001,14 @@ fn tc_build_rank_csr(edges: &[(u64, u64)]) -> crate::wcoj::RankCsr {
         node_set.insert(u);
         node_set.insert(v);
     }
+
     let all_nodes: Vec<u64> = node_set.into_iter().collect();
     let v = all_nodes.len();
     let mut fwd_adj: Vec<Vec<u32>> = vec![Vec::new(); v];
     let mut rev_adj: Vec<Vec<u32>> = vec![Vec::new(); v];
     for &(u, w) in edges {
-        let ur = all_nodes.binary_search(&u).unwrap() as u32;
-        let wr = all_nodes.binary_search(&w).unwrap() as u32;
+        let ur = u32::try_from(all_nodes.binary_search(&u).unwrap()).unwrap();
+        let wr = u32::try_from(all_nodes.binary_search(&w).unwrap()).unwrap();
         fwd_adj[ur as usize].push(wr);
         rev_adj[wr as usize].push(ur);
     }
@@ -2016,7 +2020,7 @@ fn tc_build_rank_csr(edges: &[(u64, u64)]) -> crate::wcoj::RankCsr {
         nbrs.sort_unstable();
         nbrs.dedup();
         fwd_targets.extend_from_slice(nbrs);
-        fwd_offsets.push(fwd_targets.len() as u32);
+        fwd_offsets.push(u32::try_from(fwd_targets.len()).unwrap());
     }
 
     let mut rev_offsets = Vec::with_capacity(v + 1);
@@ -2026,7 +2030,7 @@ fn tc_build_rank_csr(edges: &[(u64, u64)]) -> crate::wcoj::RankCsr {
         nbrs.sort_unstable();
         nbrs.dedup();
         rev_sources.extend_from_slice(nbrs);
-        rev_offsets.push(rev_sources.len() as u32);
+        rev_offsets.push(u32::try_from(rev_sources.len()).unwrap());
     }
 
     crate::wcoj::RankCsr {
@@ -2749,7 +2753,7 @@ fn test_phase6c_dag_vs_cycle_1plus_hop_reflexivity_and_variants() {
             .add_attribute_with_cardinality(":parent", ValueType::Ref, false, Cardinality::Many)
             .id;
         for (u, v) in [(1, 2), (2, 3)] {
-            insert_datom(schema, eavt, aevt, avet, vaet, bmp, u, a_to, Value::Ref(v));
+            insert_datom(schema, eavt, aevt, avet, vaet, bmp, u, a_to, &Value::Ref(v));
         }
         for (child, parent) in [(2, 1), (3, 2)] {
             insert_datom(
@@ -2761,7 +2765,7 @@ fn test_phase6c_dag_vs_cycle_1plus_hop_reflexivity_and_variants() {
                 bmp,
                 child,
                 a_parent,
-                Value::Ref(parent),
+                &Value::Ref(parent),
             );
         }
     });
@@ -2910,7 +2914,7 @@ fn test_phase6c_dag_vs_cycle_1plus_hop_reflexivity_and_variants() {
             .add_attribute_with_cardinality(":edge/to", ValueType::Ref, false, Cardinality::Many)
             .id;
         for (u, v) in [(1, 2), (2, 3), (3, 1)] {
-            insert_datom(schema, eavt, aevt, avet, vaet, bmp, u, a_to, Value::Ref(v));
+            insert_datom(schema, eavt, aevt, avet, vaet, bmp, u, a_to, &Value::Ref(v));
         }
     });
 
@@ -2971,7 +2975,7 @@ fn test_phase6c_dag_vs_cycle_1plus_hop_reflexivity_and_variants() {
             .add_attribute_with_cardinality(":edge/to", ValueType::Ref, false, Cardinality::Many)
             .id;
         for (u, v) in [(1, 2), (2, 150), (150, 3), (2, 50), (50, 75)] {
-            insert_datom(schema, eavt, aevt, avet, vaet, bmp, u, a_to, Value::Ref(v));
+            insert_datom(schema, eavt, aevt, avet, vaet, bmp, u, a_to, &Value::Ref(v));
         }
     });
     let guard_rules = r"
@@ -3311,27 +3315,27 @@ async fn test_phase6c_unboxed_u64_join_and_fd_dedup_soundness() {
 
         let n = 4_600u64;
         // Build side (`left`): 4,600 Ref rows + duplicate key on entity 42 (exercises intrusive chain!)
-        let mut left = Relation::with_capacity(vec![v_e, v_l], (n + 1) as usize);
+        let mut left = Relation::with_capacity(vec![v_e, v_l], usize::try_from(n + 1).unwrap());
         for id in 1..=n {
-            left.push_row_slice(&[Value::Ref(id), Value::Int64(id as i64)]);
+            left.push_row_slice(&[Value::Ref(id), Value::Int64(id.cast_signed())]);
         }
         left.push_row_slice(&[Value::Ref(42), Value::Int64(99_999)]);
 
         // Probe side (`right`): larger side with cross-variant `Int64(id)` matching `Ref(id)`
         // AND negative `Int64(-1)` which MUST be rejected!
-        let mut right = Relation::with_capacity(vec![v_e, v_r], (n + 10) as usize);
+        let mut right = Relation::with_capacity(vec![v_e, v_r], usize::try_from(n + 10).unwrap());
         right.push_row_slice(&[Value::Int64(-1), Value::String("neg_rejected".into())]);
         for id in 1..=n {
             let key = if id % 2 == 0 {
-                Value::Int64(id as i64)
+                Value::Int64(id.cast_signed())
             } else {
                 Value::Ref(id)
             };
-            right.push_row_slice(&[key, Value::Int64((id * 10) as i64)]);
+            right.push_row_slice(&[key, Value::Int64((id * 10).cast_signed())]);
         }
 
         let joined = hash_join_with_deadline(&left, &right, None).unwrap();
-        assert_eq!(joined.rows, (n + 1) as usize);
+        assert_eq!(joined.rows, usize::try_from(n + 1).unwrap());
 
         // Verify duplicate chain on entity 42 visited in ascending build-row order!
         let mut vals_42 = Vec::new();
@@ -3384,7 +3388,7 @@ async fn test_phase6c_unboxed_u64_join_and_fd_dedup_soundness() {
         facts.push(Fact {
             e: id,
             ident: ":item/a".into(),
-            v: Value::Int64(id as i64),
+            v: Value::Int64(id.cast_signed()),
             op: true,
             cas_old_v: None,
             valid_time: None,
@@ -3392,7 +3396,7 @@ async fn test_phase6c_unboxed_u64_join_and_fd_dedup_soundness() {
         facts.push(Fact {
             e: id,
             ident: ":item/b".into(),
-            v: Value::Int64((id * 2) as i64),
+            v: Value::Int64((id * 2).cast_signed()),
             op: true,
             cas_old_v: None,
             valid_time: None,
@@ -3465,7 +3469,7 @@ async fn test_phase6c_unboxed_u64_join_and_fd_dedup_soundness() {
         matches!(
             (&r["e"], &r["a"], &r["b"]),
             (Value::Ref(e), Value::Int64(a), Value::Int64(b))
-                if *a == (*e as i64) && *b == (*e as i64) * 2
+                if *a == e.cast_signed() && *b == e.cast_signed() * 2
         )
     }));
 

@@ -139,6 +139,7 @@ impl Relation {
     }
 
     /// Deduplicates all rows across `self.vars` using set semantics.
+    #[must_use]
     pub fn deduplicate(&self) -> Self {
         if self.rows <= 1 {
             return self.clone();
@@ -203,7 +204,7 @@ impl Relation {
 pub fn value_as_entity_id(v: &Value) -> Option<EntityId> {
     match v {
         Value::Ref(u) => Some(*u),
-        Value::Int64(i) if *i >= 0 => Some(*i as u64),
+        Value::Int64(i) if *i >= 0 => Some((*i).cast_unsigned()),
         _ => None,
     }
 }
@@ -213,7 +214,7 @@ pub fn value_as_entity_id(v: &Value) -> Option<EntityId> {
 pub fn values_join_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Ref(u), Value::Int64(i)) | (Value::Int64(i), Value::Ref(u)) => {
-            *i >= 0 && (*i as u64) == *u
+            *i >= 0 && (*i).cast_unsigned() == *u
         }
         _ => a == b,
     }
@@ -231,7 +232,7 @@ impl JoinScalar {
     pub fn from_value(v: &Value) -> Self {
         match v {
             Value::Ref(u) => JoinScalar::NonNegInt(*u),
-            Value::Int64(i) if *i >= 0 => JoinScalar::NonNegInt(*i as u64),
+            Value::Int64(i) if *i >= 0 => JoinScalar::NonNegInt((*i).cast_unsigned()),
             Value::Int64(i) => JoinScalar::NegInt(*i),
             other => JoinScalar::Other(other.clone()),
         }
@@ -256,14 +257,18 @@ pub fn values_pred_equal(lhs: &Value, rhs: &Value) -> bool {
         if a.is_nan() || b.is_nan() {
             return false;
         }
+        #[allow(
+            clippy::float_cmp,
+            reason = "exact Datalog value equality on canonicalized floats"
+        )]
         return canonicalize_f64(*a) == canonicalize_f64(*b);
     }
     match (lhs, rhs) {
-        (Value::Ref(_) | Value::Float64(_) | Value::Decimal { .. }, Value::Int64(_)) |
-(Value::Int64(_) | Value::Float64(_), Value::Ref(_)) |
-(Value::Int64(_) | Value::Ref(_) | Value::Decimal { .. }, Value::Float64(_)) |
-(Value::Int64(_), Value::Decimal { .. }) |
-(Value::Float64(_), Value::Decimal { .. }) => {
+        (Value::Ref(_) | Value::Float64(_) | Value::Decimal { .. }, Value::Int64(_))
+        | (Value::Int64(_) | Value::Float64(_), Value::Ref(_))
+        | (Value::Int64(_) | Value::Ref(_) | Value::Decimal { .. }, Value::Float64(_))
+        | (Value::Int64(_), Value::Decimal { .. })
+        | (Value::Float64(_), Value::Decimal { .. }) => {
             compare_values_pred(lhs, rhs) == Some(Ordering::Equal)
         }
         _ => lhs == rhs,
@@ -272,10 +277,16 @@ pub fn values_pred_equal(lhs: &Value, rhs: &Value) -> bool {
 
 /// Ordered comparison for `<`, `<=`, `>`, `>=` with cross-variant numeric coercion.
 /// Returns `None` if types are incomparable or involve `NaN`.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Datalog numeric promotion / floating-point comparison"
+)]
 pub fn compare_values_pred(lhs: &Value, rhs: &Value) -> Option<Ordering> {
     match (lhs, rhs) {
         (Value::Boolean(a), Value::Boolean(b)) => Some(a.cmp(b)),
-        (Value::Int64(a), Value::Int64(b)) => Some(a.cmp(b)),
+        (Value::Int64(a), Value::Int64(b)) | (Value::Timestamp(a), Value::Timestamp(b)) => {
+            Some(a.cmp(b))
+        }
         (Value::Ref(a), Value::Ref(b)) => Some(a.cmp(b)),
         (Value::Ref(u), Value::Int64(i)) => Some(i128::from(*u).cmp(&i128::from(*i))),
         (Value::Int64(i), Value::Ref(u)) => Some(i128::from(*i).cmp(&i128::from(*u))),
@@ -297,9 +308,9 @@ pub fn compare_values_pred(lhs: &Value, rhs: &Value) -> Option<Ordering> {
         (Value::Float64(f), Value::Decimal { mantissa, scale }) => {
             f.partial_cmp(&decimal_to_f64(*mantissa, *scale))
         }
-        (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
-        (Value::Keyword(a), Value::Keyword(b)) => Some(a.cmp(b)),
-        (Value::Timestamp(a), Value::Timestamp(b)) => Some(a.cmp(b)),
+        (Value::String(a), Value::String(b)) | (Value::Keyword(a), Value::Keyword(b)) => {
+            Some(a.cmp(b))
+        }
         (Value::Uuid(a), Value::Uuid(b)) => Some(a.cmp(b)),
         (Value::Bytes(a), Value::Bytes(b)) => Some(a.cmp(b)),
         (Value::List(a), Value::List(b)) => Some(a.cmp(b)),
@@ -308,6 +319,10 @@ pub fn compare_values_pred(lhs: &Value, rhs: &Value) -> Option<Ordering> {
 }
 
 #[inline]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Datalog numeric promotion / floating-point aggregation"
+)]
 pub fn decimal_to_f64(mantissa: i128, scale: u8) -> f64 {
     let (m, s) = normalize_decimal(mantissa, scale);
     (m as f64) / 10_f64.powi(i32::from(s))
@@ -479,7 +494,12 @@ pub fn hash_join_with_deadline(
                     check_deadline(deadline)?;
                 }
                 let k = value_as_entity_id(&build_rel.row(br)[build_col]).unwrap();
-                if let Some(prev) = head.insert(k, br as u32) {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "hash join build-side row index fits in u32"
+                )]
+                let br_u32 = br as u32;
+                if let Some(prev) = head.insert(k, br_u32) {
                     next[br] = prev;
                 }
             }
@@ -846,9 +866,7 @@ pub fn eval_function_clause(
     interner: &mut VarInterner,
 ) -> Result<Relation, MesoError> {
     if !is_known_function(fn_name) {
-        return Err(MesoError::PlanError(format!(
-            "Unknown function: {fn_name}"
-        )));
+        return Err(MesoError::PlanError(format!("Unknown function: {fn_name}")));
     }
 
     let mut resolved_args = Vec::with_capacity(args.len());
@@ -985,7 +1003,7 @@ pub fn eval_function_clause(
             for r in 0..rel.rows {
                 let row = rel.row(r);
                 fill_row_args(row, &resolved_args, &mut arg_vals);
-                let items = eval_collection_fn(fn_name, &arg_vals)?;
+                let items = eval_collection_fn(fn_name, &arg_vals);
                 for val in items {
                     if let Some(existing_idx) = existing_col {
                         if values_pred_equal(&row[existing_idx], &val) {
@@ -1098,7 +1116,9 @@ fn eval_predicate(fn_name: &str, args: &[Option<Value>]) -> bool {
                     Some(Ordering::Greater | Ordering::Equal)
                 ),
                 "starts-with?" | "starts_with" => match (lhs, rhs) {
-                    (Value::String(s) | Value::Keyword(s), Value::String(pat)) => s.starts_with(pat),
+                    (Value::String(s) | Value::Keyword(s), Value::String(pat)) => {
+                        s.starts_with(pat)
+                    }
                     _ => false,
                 },
                 "ends-with?" | "ends_with" => match (lhs, rhs) {
@@ -1195,10 +1215,16 @@ fn eval_scalar(fn_name: &str, args: &[Option<Value>]) -> Option<Value> {
             }
         }
         "length" => match args.first()?.as_ref()? {
-            Value::String(s) => Some(Value::Int64(s.chars().count() as i64)),
-            Value::Keyword(k) => Some(Value::Int64(k.chars().count() as i64)),
-            Value::Bytes(b) => Some(Value::Int64(b.len() as i64)),
-            Value::List(items) => Some(Value::Int64(items.len() as i64)),
+            Value::String(s) => Some(Value::Int64(
+                i64::try_from(s.chars().count()).unwrap_or(i64::MAX),
+            )),
+            Value::Keyword(k) => Some(Value::Int64(
+                i64::try_from(k.chars().count()).unwrap_or(i64::MAX),
+            )),
+            Value::Bytes(b) => Some(Value::Int64(i64::try_from(b.len()).unwrap_or(i64::MAX))),
+            Value::List(items) => {
+                Some(Value::Int64(i64::try_from(items.len()).unwrap_or(i64::MAX)))
+            }
             _ => None,
         },
         "abs" => match args.first()?.as_ref()? {
@@ -1322,12 +1348,20 @@ fn float_to_int_or_float(f: f64) -> Option<Value> {
     }
     // Safe range where f64 -> i64 conversion never saturates/overflows
     if (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&f) {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "explicit Datalog float-to-int truncation"
+        )]
         Some(Value::Int64(f as i64))
     } else {
         Some(Value::Float64(canonicalize_f64(f)))
     }
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Datalog numeric promotion / floating-point aggregation"
+)]
 fn coerce_ref_numeric(v: &Value) -> Value {
     match v {
         Value::Ref(u) => {
@@ -1341,6 +1375,10 @@ fn coerce_ref_numeric(v: &Value) -> Value {
     }
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Datalog numeric promotion / floating-point aggregation"
+)]
 fn eval_binary_math(op: &str, lhs_raw: &Value, rhs_raw: &Value) -> Option<Value> {
     let lhs = coerce_ref_numeric(lhs_raw);
     let rhs = coerce_ref_numeric(rhs_raw);
@@ -1581,24 +1619,24 @@ fn eval_tuple_fn(
     }
 }
 
-fn eval_collection_fn(fn_name: &str, args: &[Option<Value>]) -> Result<Vec<Value>, MesoError> {
+fn eval_collection_fn(fn_name: &str, args: &[Option<Value>]) -> Vec<Value> {
     match fn_name {
         "split" if args.len() == 2 => {
             let (Some(Value::String(s)), Some(Value::String(delim))) = (&args[0], &args[1]) else {
-                return Ok(Vec::new());
+                return Vec::new();
             };
-            Ok(s.split(delim.as_str())
+            s.split(delim.as_str())
                 .map(|p| Value::String(p.to_string()))
-                .collect())
+                .collect()
         }
         "range" if args.len() == 2 => {
             let (Some(Value::Int64(start)), Some(Value::Int64(end))) = (&args[0], &args[1]) else {
-                return Ok(Vec::new());
+                return Vec::new();
             };
             if start >= end {
-                return Ok(Vec::new());
+                return Vec::new();
             }
-            let cap = (*end - *start).min(100_000) as usize;
+            let cap = usize::try_from((*end - *start).min(100_000)).unwrap_or(0);
             let mut items = Vec::with_capacity(cap);
             for v in *start..*end {
                 items.push(Value::Int64(v));
@@ -1606,22 +1644,22 @@ fn eval_collection_fn(fn_name: &str, args: &[Option<Value>]) -> Result<Vec<Value
                     break;
                 }
             }
-            Ok(items)
+            items
         }
         "ground" | "untuple" | "tuple" | "vector" => {
             if args.len() == 1
                 && let Some(Value::List(items)) = &args[0]
             {
-                return Ok(items.clone());
+                return items.clone();
             }
             if matches!(fn_name, "tuple" | "vector") {
-                return Ok(args.iter().flatten().cloned().collect());
+                return args.iter().flatten().cloned().collect();
             }
-            Ok(Vec::new())
+            Vec::new()
         }
         _ => match eval_scalar(fn_name, args) {
-            Some(Value::List(items)) => Ok(items),
-            _ => Ok(Vec::new()),
+            Some(Value::List(items)) => items,
+            _ => Vec::new(),
         },
     }
 }
@@ -1647,7 +1685,7 @@ fn eval_relation_fn(
             if start >= end {
                 return Ok(Vec::new());
             }
-            let cap = (*end - *start).min(100_000) as usize;
+            let cap = usize::try_from((*end - *start).min(100_000)).unwrap_or(0);
             let mut rows = Vec::with_capacity(cap);
             for v in *start..*end {
                 rows.push(vec![Value::Int64(v)]);
@@ -1748,6 +1786,10 @@ impl AggKind {
 }
 
 #[inline]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Datalog numeric promotion / floating-point aggregation"
+)]
 fn value_as_finite_f64(val: &Value) -> Option<f64> {
     match val {
         Value::Int64(i) => Some(*i as f64),
@@ -1853,6 +1895,10 @@ impl AggAccumulator {
         }
     }
 
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Datalog numeric promotion / floating-point aggregation"
+    )]
     pub fn update(&mut self, val: &Value) {
         match self {
             AggAccumulator::Count(n) => {
@@ -2037,6 +2083,10 @@ impl AggAccumulator {
                 if reservoir.len() < *k {
                     reservoir.push(val.clone());
                 } else if *k > 0 {
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        reason = "reservoir sample index bounded by sample size"
+                    )]
                     let j = (splitmix64(rng_state) % *seen) as usize;
                     if j < *k {
                         reservoir[j] = val.clone();
@@ -2046,10 +2096,16 @@ impl AggAccumulator {
         }
     }
 
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Datalog numeric promotion / floating-point aggregation"
+    )]
     pub fn finalize(&self) -> Option<Value> {
         match self {
             AggAccumulator::Count(n) => Some(Value::Int64(*n)),
-            AggAccumulator::CountDistinct(set) => Some(Value::Int64(set.len() as i64)),
+            AggAccumulator::CountDistinct(set) => {
+                Some(Value::Int64(i64::try_from(set.len()).unwrap_or(i64::MAX)))
+            }
             AggAccumulator::Sum(state) => match state {
                 SumState::Empty => None,
                 SumState::Int(i) => Some(Value::Int64(*i)),
@@ -2064,7 +2120,7 @@ impl AggAccumulator {
                     Some(Value::Float64(canonicalize_f64(*sum / (*count as f64))))
                 }
             }
-            AggAccumulator::Distinct(set) => {
+            AggAccumulator::Distinct(set) | AggAccumulator::MinN { set, .. } => {
                 if set.is_empty() {
                     None
                 } else {
@@ -2098,13 +2154,6 @@ impl AggAccumulator {
                 let out = if *is_stddev { var.sqrt() } else { var };
                 Some(Value::Float64(canonicalize_f64(out)))
             }
-            AggAccumulator::MinN { set, .. } => {
-                if set.is_empty() {
-                    None
-                } else {
-                    Some(Value::List(set.iter().cloned().collect()))
-                }
-            }
             AggAccumulator::MaxN { set, .. } => {
                 if set.is_empty() {
                     None
@@ -2135,7 +2184,10 @@ pub struct ProjectedColumns {
     pub cols: Vec<Vec<Value>>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "query materialization requires snapshot view, schema, format, and temporal cutoffs"
+)]
 pub fn materialize_query_output(
     find_specs: &[FindSpec],
     rel: &Relation,
@@ -2165,7 +2217,10 @@ pub fn materialize_query_output(
     columns_to_record_batches(&projected)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "row projection requires query AST, relation, snapshot view, schema, format, temporal cutoffs, and deadline"
+)]
 pub fn project_query_rows(
     query: &Query,
     rel: &Relation,
@@ -2212,7 +2267,10 @@ pub fn project_query_rows(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "column projection requires query AST, relation, snapshot view, schema, format, temporal cutoffs, dedup flag, and deadline"
+)]
 pub fn project_query_columns(
     query: &Query,
     rel: &Relation,
@@ -2225,6 +2283,30 @@ pub fn project_query_columns(
     skip_dedup: bool,
     deadline: Option<Instant>,
 ) -> Result<ProjectedColumns, MesoError> {
+    enum ResolvedFind<'a> {
+        Var {
+            var_name: String,
+            col_name: String,
+            col_idx: usize,
+        },
+        PullVar {
+            var_name: String,
+            col_name: String,
+            col_idx: usize,
+            pattern: &'a crate::ast::PullPattern,
+        },
+        PullConst {
+            col_name: String,
+            entity_id: u64,
+            pattern: &'a crate::ast::PullPattern,
+        },
+        Agg {
+            col_name: String,
+            kind: AggKind,
+            col_idx: usize,
+        },
+    }
+
     check_deadline(deadline)?;
 
     let find_specs = &query.find;
@@ -2274,30 +2356,6 @@ pub fn project_query_columns(
     let has_agg = find_specs
         .iter()
         .any(|fs| matches!(fs, FindSpec::Aggregate { .. }));
-
-    enum ResolvedFind<'a> {
-        Var {
-            var_name: String,
-            col_name: String,
-            col_idx: usize,
-        },
-        PullVar {
-            var_name: String,
-            col_name: String,
-            col_idx: usize,
-            pattern: &'a crate::ast::PullPattern,
-        },
-        PullConst {
-            col_name: String,
-            entity_id: u64,
-            pattern: &'a crate::ast::PullPattern,
-        },
-        Agg {
-            col_name: String,
-            kind: AggKind,
-            col_idx: usize,
-        },
-    }
 
     let mut resolved_finds = Vec::with_capacity(find_specs.len());
     for (idx, spec) in find_specs.iter().enumerate() {
@@ -2832,7 +2890,13 @@ pub fn project_query_columns(
                 {
                     for v in &mut vals {
                         if let Value::Int64(i) = *v {
-                            *v = Value::Float64(canonicalize_f64(i as f64));
+                            #[allow(
+                                clippy::cast_precision_loss,
+                                reason = "Datalog numeric promotion / floating-point aggregation"
+                            )]
+                            {
+                                *v = Value::Float64(canonicalize_f64(i as f64));
+                            }
                         }
                     }
                 }

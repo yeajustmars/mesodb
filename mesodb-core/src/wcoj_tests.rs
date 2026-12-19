@@ -126,8 +126,9 @@ fn verify_csr_and_rank_parity(csr: &CsrGraph, expected_edges: &[(u64, u64)]) {
 
     let mut rank_fwd_pairs = Vec::new();
     for (u_rank, &u_id) in rank.all_nodes.iter().enumerate() {
-        assert_eq!(rank.rank_of(u_id), Some(u_rank as u32));
-        let nbr_ranks = rank.fwd_neighbors(u_rank as u32);
+        let u_rank_u32 = u32::try_from(u_rank).unwrap();
+        assert_eq!(rank.rank_of(u_id), Some(u_rank_u32));
+        let nbr_ranks = rank.fwd_neighbors(u_rank_u32);
         assert!(nbr_ranks.windows(2).all(|w| w[0] < w[1]));
         for &v_rank in nbr_ranks {
             rank_fwd_pairs.push((u_id, rank.all_nodes[v_rank as usize]));
@@ -137,7 +138,7 @@ fn verify_csr_and_rank_parity(csr: &CsrGraph, expected_edges: &[(u64, u64)]) {
 
     let mut rank_rev_pairs = Vec::new();
     for (v_rank, &v_id) in rank.all_nodes.iter().enumerate() {
-        let src_ranks = rank.rev_neighbors(v_rank as u32);
+        let src_ranks = rank.rev_neighbors(u32::try_from(v_rank).unwrap());
         assert!(src_ranks.windows(2).all(|w| w[0] < w[1]));
         for &u_rank in src_ranks {
             rank_rev_pairs.push((rank.all_nodes[u_rank as usize], v_id));
@@ -389,7 +390,7 @@ fn make_leapfrog_csr(edges: &[(u64, u64)]) -> std::sync::Arc<super::CsrGraph> {
             Some(prev) if prev == dst => rev_sources.push(src),
             Some(prev) => {
                 rev_nodes.push(prev);
-                rev_offsets.push(rev_sources.len() as u32);
+                rev_offsets.push(u32::try_from(rev_sources.len()).unwrap());
                 cur_dst = Some(dst);
                 rev_sources.push(src);
             }
@@ -401,7 +402,7 @@ fn make_leapfrog_csr(edges: &[(u64, u64)]) -> std::sync::Arc<super::CsrGraph> {
     }
     if let Some(prev) = cur_dst {
         rev_nodes.push(prev);
-        rev_offsets.push(rev_sources.len() as u32);
+        rev_offsets.push(u32::try_from(rev_sources.len()).unwrap());
     }
 
     let dense_fwd = super::build_dense_index(&nodes);

@@ -192,6 +192,10 @@ impl RamOverlay {
 
             let v_sort = encode_value_sort_key(&val);
             let v_hash = hash_value(&val);
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "intentional low 64-bit tie-breaker from 128-bit value hash"
+            )]
             let v_tie = v_hash as u64;
 
             if is_many {
@@ -237,6 +241,10 @@ impl RamOverlay {
                         && prev_v != &val
                     {
                         let prev_sort = encode_value_sort_key(prev_v);
+                        #[allow(
+                            clippy::cast_possible_truncation,
+                            reason = "intentional low 64-bit tie-breaker from 128-bit value hash"
+                        )]
                         let prev_tie = hash_value(prev_v) as u64;
                         self.avet.insert((a, prev_sort, prev_tie, e), None);
                         if let Value::Ref(prev_target) = prev_v {

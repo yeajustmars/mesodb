@@ -110,15 +110,15 @@ fn compute_file_zone_stats(meta: &ParquetMetaData) -> FileZoneStats {
         if rows <= 0 {
             continue;
         }
-        total_rows = total_rows.saturating_add(rows as u64);
+        total_rows = total_rows.saturating_add(rows.cast_unsigned());
 
         if e_ok {
             if let Some(col) = rg.columns().get(COL_E)
                 && let Some(Statistics::Int64(stats)) = col.statistics()
                 && let (Some(&lo_i), Some(&hi_i)) = (stats.min_opt(), stats.max_opt())
             {
-                let lo = lo_i as u64;
-                let hi = hi_i as u64;
+                let lo = lo_i.cast_unsigned();
+                let hi = hi_i.cast_unsigned();
                 if lo <= hi {
                     min_e = min_e.min(lo);
                     max_e = max_e.max(hi);
@@ -135,8 +135,8 @@ fn compute_file_zone_stats(meta: &ParquetMetaData) -> FileZoneStats {
                 && let Some(Statistics::Int32(stats)) = col.statistics()
                 && let (Some(&lo_i), Some(&hi_i)) = (stats.min_opt(), stats.max_opt())
             {
-                let lo = lo_i as u32;
-                let hi = hi_i as u32;
+                let lo = lo_i.cast_unsigned();
+                let hi = hi_i.cast_unsigned();
                 if lo <= hi {
                     min_a = min_a.min(lo);
                     max_a = max_a.max(hi);
@@ -153,8 +153,8 @@ fn compute_file_zone_stats(meta: &ParquetMetaData) -> FileZoneStats {
                 && let Some(Statistics::Int64(stats)) = col.statistics()
                 && let (Some(&lo_i), Some(&hi_i)) = (stats.min_opt(), stats.max_opt())
             {
-                let lo = lo_i as u64;
-                let hi = hi_i as u64;
+                let lo = lo_i.cast_unsigned();
+                let hi = hi_i.cast_unsigned();
                 if lo <= hi {
                     min_t = min_t.min(lo);
                     max_t = max_t.max(hi);
@@ -414,6 +414,10 @@ pub(crate) fn open_cached_reader_with_batch_size(
 }
 
 #[derive(Clone, Copy)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "local_ prefix distinguishes projected batch indices from root schema indices"
+)]
 struct ProjectedSysIndices {
     local_e: usize,
     local_a: usize,
@@ -846,8 +850,8 @@ pub(crate) fn select_row_groups(
             && let Some(Statistics::Int64(stats)) = col_e.statistics()
             && let (Some(&min_i), Some(&max_i)) = (stats.min_opt(), stats.max_opt())
         {
-            let min_e = min_i as u64;
-            let max_e = max_i as u64;
+            let min_e = min_i.cast_unsigned();
+            let max_e = max_i.cast_unsigned();
             if min_e <= max_e {
                 if let Some(target_e) = filter.entity_id {
                     if target_e < min_e || target_e > max_e {
@@ -868,7 +872,7 @@ pub(crate) fn select_row_groups(
         if let Some(target_e) = filter.entity_id
             && !e_definitely_present
             && let Some(sbbf) = builder.get_row_group_column_bloom_filter(rg_idx, COL_E)?
-            && !sbbf.check(&(target_e as i64))
+            && !sbbf.check(&target_e.cast_signed())
         {
             continue;
         }
@@ -880,8 +884,8 @@ pub(crate) fn select_row_groups(
                 && let Some(Statistics::Int32(stats)) = col_a.statistics()
                 && let (Some(&min_i), Some(&max_i)) = (stats.min_opt(), stats.max_opt())
             {
-                let min_a = min_i as u32;
-                let max_a = max_i as u32;
+                let min_a = min_i.cast_unsigned();
+                let max_a = max_i.cast_unsigned();
                 if min_a <= max_a {
                     if target_a < min_a || target_a > max_a {
                         continue;
@@ -894,7 +898,7 @@ pub(crate) fn select_row_groups(
 
             if !a_definitely_present
                 && let Some(sbbf) = builder.get_row_group_column_bloom_filter(rg_idx, COL_A)?
-                && !sbbf.check(&(target_a as i32))
+                && !sbbf.check(&target_a.cast_signed())
             {
                 continue;
             }
@@ -906,8 +910,8 @@ pub(crate) fn select_row_groups(
             && let Some(Statistics::Int64(stats)) = col_t.statistics()
             && let (Some(&min_i), Some(&max_i)) = (stats.min_opt(), stats.max_opt())
         {
-            let min_t = min_i as u64;
-            let max_t_rg = max_i as u64;
+            let min_t = min_i.cast_unsigned();
+            let max_t_rg = max_i.cast_unsigned();
             if min_t <= max_t_rg && min_t > max_t {
                 continue;
             }
@@ -1325,8 +1329,7 @@ pub fn scan_temporal_cached(
 
                         if !retroactive_abutment {
                             let t_retract = closed_by_next.map_or(row.t, |n| n.t);
-                            let tx_time_retract =
-                                closed_by_next.map_or(row.tx_time, |n| n.tx_time);
+                            let tx_time_retract = closed_by_next.map_or(row.tx_time, |n| n.tx_time);
 
                             if within_tx_cutoffs(t_retract, tx_time_retract, filter) {
                                 out.push(DatomRow {
@@ -1398,8 +1401,7 @@ pub fn scan_temporal_cached(
                     let retroactive_abutment = closed_by_next.is_some_and(|n| n.t < row.t);
                     if !retroactive_abutment {
                         let t_retract = closed_by_next.map_or(row.t, |n| n.t);
-                        let tx_time_retract =
-                            closed_by_next.map_or(row.tx_time, |n| n.tx_time);
+                        let tx_time_retract = closed_by_next.map_or(row.tx_time, |n| n.tx_time);
                         if within_tx_cutoffs(t_retract, tx_time_retract, filter) {
                             entry.push(DatomRow {
                                 e: row.e,
@@ -1526,8 +1528,8 @@ fn rg_e_monotonic(cached: &CachedParquetFile) -> bool {
         let (Some(&min_i), Some(&max_i)) = (stats.min_opt(), stats.max_opt()) else {
             return false;
         };
-        let min_e = min_i as u64;
-        let max_e = max_i as u64;
+        let min_e = min_i.cast_unsigned();
+        let max_e = max_i.cast_unsigned();
         if min_e > max_e {
             return false;
         }
@@ -2077,17 +2079,13 @@ impl HistoryOutBuilder {
 
     fn finish(self) -> ArrayRef {
         match self {
-            Self::Entity(mut b) => Arc::new(b.finish()),
-            Self::Tx(mut b) => Arc::new(b.finish()),
-            Self::Op(mut b) => Arc::new(b.finish()),
-            Self::ValBool(mut b) => Arc::new(b.finish()),
+            Self::Entity(mut b) | Self::Tx(mut b) | Self::ValRef(mut b) => Arc::new(b.finish()),
+            Self::Op(mut b) | Self::ValBool(mut b) => Arc::new(b.finish()),
             Self::ValInt64(mut b) => Arc::new(b.finish()),
             Self::ValFloat64(mut b) => Arc::new(b.finish()),
             Self::ValUtf8(mut b) => Arc::new(b.finish()),
-            Self::ValRef(mut b) => Arc::new(b.finish()),
             Self::ValTimestamp(mut b) => Arc::new(b.finish()),
-            Self::ValUuid(mut b) => Arc::new(b.finish()),
-            Self::ValDecimal(mut b) => Arc::new(b.finish()),
+            Self::ValUuid(mut b) | Self::ValDecimal(mut b) => Arc::new(b.finish()),
             Self::ValBytes(mut b) => Arc::new(b.finish()),
         }
     }
@@ -2255,6 +2253,10 @@ impl HistoryRowSink for DistinctU64HistorySink {
 }
 
 #[derive(Clone, Copy)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "local_ prefix distinguishes projected batch indices from root schema indices"
+)]
 struct HistoryBatchIndices {
     local_e: usize,
     local_a: usize,
@@ -2267,6 +2269,10 @@ struct HistoryBatchIndices {
 }
 
 impl HistoryBatchIndices {
+    #[allow(
+        clippy::fn_params_excessive_bools,
+        reason = "internal column-projection flags for temporal history streaming"
+    )]
     fn build_projected(
         val_root: Option<usize>,
         need_t: bool,
@@ -2330,6 +2336,10 @@ impl HistoryBatchIndices {
         Ok((cols, indices))
     }
 
+    #[allow(
+        clippy::fn_params_excessive_bools,
+        reason = "internal column-projection flags for temporal history streaming"
+    )]
     fn from_full_batch(
         val_root: Option<usize>,
         need_t: bool,
@@ -2629,7 +2639,7 @@ fn stream_direct_history_batch<S: HistoryRowSink>(
 }
 
 fn flush_pending_retraction<S: HistoryRowSink>(
-    pending: PendingRetraction,
+    pending: &PendingRetraction,
     closed_by_next: Option<(TxId, TimestampMicros)>,
     req: &HistoryStreamRequest<'_>,
     dedup: Option<&mut SortedEntityDedup>,
@@ -2666,7 +2676,10 @@ fn flush_pending_retraction<S: HistoryRowSink>(
     sink.emit_pending(pending.e, pending.v.as_ref(), t_retract, false)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "legacy compacted history streaming requires file metadata, request, projection/dedup flags, and sink"
+)]
 fn stream_legacy_compacted_file<S: HistoryRowSink>(
     cached: &CachedParquetFile,
     req: &HistoryStreamRequest<'_>,
@@ -2707,8 +2720,8 @@ fn stream_legacy_compacted_file<S: HistoryRowSink>(
 
     for batch_res in reader {
         let batch = batch_res?;
-        let n = batch.num_rows();
-        if n == 0 {
+        let num_rows = batch.num_rows();
+        if num_rows == 0 {
             continue;
         }
 
@@ -2750,7 +2763,7 @@ fn stream_legacy_compacted_file<S: HistoryRowSink>(
         let vf_s = vf_arr.values();
         let vto_s = vto_arr.values();
 
-        for i in 0..n {
+        for i in 0..num_rows {
             if (i & 0x3FF) == 0 {
                 check_deadline(req.deadline)?;
             }
@@ -2760,7 +2773,7 @@ fn stream_legacy_compacted_file<S: HistoryRowSink>(
             if a != target_a || target_e.is_some_and(|te| e != te) {
                 if let Some(p) = pending.take()
                     && !flush_pending_retraction(
-                        p,
+                        &p,
                         None,
                         req,
                         dedup.as_mut(),
@@ -2795,7 +2808,7 @@ fn stream_legacy_compacted_file<S: HistoryRowSink>(
                 };
                 let closed = (same_key && vf == p.valid_to).then_some((t, tx_time));
                 if !flush_pending_retraction(
-                    p,
+                    &p,
                     closed,
                     req,
                     dedup.as_mut(),
@@ -2851,7 +2864,7 @@ fn stream_legacy_compacted_file<S: HistoryRowSink>(
     }
 
     if let Some(p) = pending.take()
-        && !flush_pending_retraction(p, None, req, dedup.as_mut(), None, sink)?
+        && !flush_pending_retraction(&p, None, req, dedup.as_mut(), None, sink)?
     {
         return Ok(false);
     }
@@ -2859,7 +2872,11 @@ fn stream_legacy_compacted_file<S: HistoryRowSink>(
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "internal column-projection flags for temporal history streaming"
+)]
 fn stream_history_into_sink<S: HistoryRowSink>(
     compacted_meta: &[CachedParquetFile],
     volatile_meta: &[CachedParquetFile],
@@ -3112,8 +3129,7 @@ pub(crate) fn fast_agg_supported_for_type(
     vt: &ValueType,
 ) -> bool {
     match (target, kind) {
-        (_, FastAggKind::Count) => true,
-        (AggTarget::Entity, _) => true,
+        (_, FastAggKind::Count) | (AggTarget::Entity, _) => true,
         (AggTarget::Value, FastAggKind::Sum | FastAggKind::Avg) => {
             matches!(vt, ValueType::Int64 | ValueType::Float64 | ValueType::Ref)
         }
@@ -3228,6 +3244,10 @@ impl UnboxedAggSlot {
     }
 
     #[inline]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "floating-point temporal pre-aggregation"
+    )]
     pub(crate) fn push_i64(&mut self, v: i64) {
         match self {
             Self::Count(n) => *n += 1,
@@ -3267,6 +3287,10 @@ impl UnboxedAggSlot {
     }
 
     #[inline]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "floating-point temporal pre-aggregation"
+    )]
     pub(crate) fn push_u64(&mut self, v: u64) {
         match self {
             Self::Count(n) => *n += 1,
@@ -3349,12 +3373,19 @@ impl UnboxedAggSlot {
         }
     }
 
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "floating-point temporal pre-aggregation"
+    )]
     pub(crate) fn finalize(&self) -> Option<Value> {
         match self {
             Self::Count(n) => Some(Value::Int64(*n)),
-            Self::CountDistinctI64(set) => Some(Value::Int64(set.len() as i64)),
-            Self::CountDistinctU64(set) => Some(Value::Int64(set.len() as i64)),
-            Self::CountDistinctF64(set) => Some(Value::Int64(set.len() as i64)),
+            Self::CountDistinctI64(set) => {
+                Some(Value::Int64(i64::try_from(set.len()).unwrap_or(i64::MAX)))
+            }
+            Self::CountDistinctU64(set) | Self::CountDistinctF64(set) => {
+                Some(Value::Int64(i64::try_from(set.len()).unwrap_or(i64::MAX)))
+            }
             Self::CountDistinctBool(mask) => Some(Value::Int64(i64::from(mask.count_ones()))),
             Self::SumInt {
                 has_any,
@@ -3404,6 +3435,10 @@ pub(crate) struct UnboxedUngroupedAgg {
 }
 
 impl UnboxedUngroupedAgg {
+    #[allow(
+        clippy::fn_params_excessive_bools,
+        reason = "internal cardinality, uniqueness, and :with key flags for unboxed pre-aggregation"
+    )]
     pub(crate) fn new(
         specs: Vec<(AggTarget, FastAggKind)>,
         vt: &ValueType,
@@ -3489,7 +3524,6 @@ impl UnboxedUngroupedAgg {
     #[inline]
     pub(crate) fn push_i64(&mut self, e: EntityId, v: i64) {
         match &mut self.dedup {
-            PreAggDedup::None => {}
             PreAggDedup::EntityU64(set) => {
                 if !set.insert(e) {
                     return;
@@ -3514,7 +3548,6 @@ impl UnboxedUngroupedAgg {
     #[inline]
     pub(crate) fn push_u64(&mut self, e: EntityId, v: u64) {
         match &mut self.dedup {
-            PreAggDedup::None => {}
             PreAggDedup::EntityU64(set) => {
                 if !set.insert(e) {
                     return;
@@ -3539,7 +3572,6 @@ impl UnboxedUngroupedAgg {
     #[inline]
     pub(crate) fn push_f64(&mut self, e: EntityId, v: f64) {
         match &mut self.dedup {
-            PreAggDedup::None => {}
             PreAggDedup::EntityU64(set) => {
                 if !set.insert(e) {
                     return;
@@ -3564,7 +3596,6 @@ impl UnboxedUngroupedAgg {
     #[inline]
     pub(crate) fn push_bool(&mut self, e: EntityId, v: bool) {
         match &mut self.dedup {
-            PreAggDedup::None => {}
             PreAggDedup::EntityU64(set) => {
                 if !set.insert(e) {
                     return;
@@ -3709,7 +3740,10 @@ fn collect_volatile_entities_for_attr(
 ///
 /// MUST ONLY be called when `as_of.is_some() && as_of_tx.is_none() && as_of_tx_time.is_none()
 /// && !history && compacted_meta.len() <= 1 && vt < i64::MAX`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "1D as_of Parquet aggregation requires source metadata, attribute info, valid_time, accumulator, and deadline"
+)]
 pub(crate) fn aggregate_as_of_1d(
     compacted_meta: &[CachedParquetFile],
     volatile_meta: &[CachedParquetFile],

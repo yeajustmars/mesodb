@@ -40,7 +40,13 @@ async fn test_zero_length_and_retroactive_intervals() {
         .build()
         .unwrap();
     let raw_batches: Vec<RecordBatch> = raw_reader.map(|b| b.unwrap()).collect();
-    assert_eq!(raw_batches.iter().map(arrow::array::RecordBatch::num_rows).sum::<usize>(), 1);
+    assert_eq!(
+        raw_batches
+            .iter()
+            .map(arrow::array::RecordBatch::num_rows)
+            .sum::<usize>(),
+        1
+    );
     let raw_row = crate::storage::decode_batch_rows(&raw_batches[0]).unwrap();
     assert_eq!(raw_row[0].valid_from, 1000);
     assert_eq!(raw_row[0].valid_to, 1000);
@@ -369,12 +375,12 @@ async fn test_zonemap_and_bloom_filter_pruning() {
     let many_attrs = AHashSet::new();
 
     let flush_range = |start: u64, end: u64, tx: u64| -> PathBuf {
-        let mut mt = MemTable::new((end - start) as usize);
+        let mut mt = MemTable::new(usize::try_from(end - start).unwrap());
         for e in start..end {
             mt.append(Datom::assert(
                 e,
                 10,
-                Value::Int64(e as i64 * 10),
+                Value::Int64(e.cast_signed() * 10),
                 tx,
                 1000,
                 1000,

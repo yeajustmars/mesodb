@@ -37,9 +37,8 @@ type RetiredGeneration = (Arc<memmap2::Mmap>, Vec<u32>);
 
 fn parse_valid_metapage(page_bytes: &[u8; PAGE_SIZE]) -> Result<MetaPage, MesoError> {
     verify_page_crc(page_bytes)?;
-    let meta: &MetaPage = bytemuck::try_from_bytes(page_bytes).map_err(|e| {
-        MesoError::CorruptedData(format!("MetaPage alignment or size error: {e}"))
-    })?;
+    let meta: &MetaPage = bytemuck::try_from_bytes(page_bytes)
+        .map_err(|e| MesoError::CorruptedData(format!("MetaPage alignment or size error: {e}")))?;
 
     if meta.magic != BTREE_MAGIC {
         return Err(MesoError::CorruptedData("Invalid MetaPage magic".into()));
@@ -139,9 +138,7 @@ fn load_metapages_and_freelist(
         verify_page_crc(&page_buf)?;
 
         let fl_page: &FreeListPage = bytemuck::try_from_bytes(&page_buf).map_err(|e| {
-            MesoError::CorruptedData(format!(
-                "FreeListPage alignment error at {chain_head}: {e}"
-            ))
+            MesoError::CorruptedData(format!("FreeListPage alignment error at {chain_head}: {e}"))
         })?;
 
         if fl_page.page_type != PAGE_TYPE_FREELIST {
@@ -229,7 +226,12 @@ fn persist_metapage_and_freelist(
             let mut fl_page = FreeListPage::zeroed();
             fl_page.page_type = PAGE_TYPE_FREELIST;
             fl_page.next_page_id = chain_head;
-            fl_page.count = chunk.len() as u32;
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "chunk length is bounded by FREELIST_PAGE_CAP (1020)"
+            )]
+            let chunk_count = chunk.len() as u32;
+            fl_page.count = chunk_count;
             fl_page.pages[..chunk.len()].copy_from_slice(chunk);
 
             write_pager.write_checked_page(page_id, &mut fl_page)?;
@@ -246,7 +248,13 @@ fn persist_metapage_and_freelist(
     meta.tx_gen = tx_gen;
     meta.root_page_id = root_page_id;
     meta.next_page_id = write_pager.next_page_id;
-    meta.inline_free_count = final_inline as u32;
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "final_inline is bounded by METAPAGE_INLINE_FREE_CAP (1014)"
+    )]
+    let inline_free_count = final_inline as u32;
+    meta.inline_free_count = inline_free_count;
+
     meta.freelist_chain_head = chain_head;
     meta.inline_free[..final_inline].copy_from_slice(&all_free[..final_inline]);
 
@@ -606,7 +614,12 @@ impl<K: BTreeKey> CowBTree<K> {
             let page_id = self.allocate_page();
             let mut overflow = OverflowPage::zeroed();
             overflow.page_type = PAGE_TYPE_OVERFLOW;
-            overflow.length = chunk.len() as u32;
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "chunk length is bounded by OVERFLOW_DATA_CAP (4080)"
+            )]
+            let chunk_len = chunk.len() as u32;
+            overflow.length = chunk_len;
             overflow.next_page_id = 0;
             overflow.data[..chunk.len()].copy_from_slice(chunk);
 
@@ -697,9 +710,14 @@ impl<K: BTreeKey> CowBTree<K> {
         if bytes.len() <= INLINE_SSO_CAP {
             let mut payload = [0u8; INLINE_SSO_CAP];
             payload[..bytes.len()].copy_from_slice(bytes);
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "bytes.len() is guarded by <= INLINE_SSO_CAP (22)"
+            )]
+            let inline_len = bytes.len() as u8;
             Ok(CellValue {
                 type_tag,
-                inline_len: bytes.len() as u8,
+                inline_len,
                 payload,
             })
         } else {
@@ -755,13 +773,13 @@ impl<K: BTreeKey> CowBTree<K> {
                     return Ok(Some(cell));
                 }
                 return Ok(None);
-            } else {
-                let mut child_idx = node.keys[..num_cells].partition_point(|k| *k <= target_key);
-                if child_idx > 0 {
-                    child_idx = child_idx.saturating_sub(1);
-                }
-                current_page_id = node.values[child_idx].child_page_id()?;
             }
+
+            let mut child_idx = node.keys[..num_cells].partition_point(|k| *k <= target_key);
+            if child_idx > 0 {
+                child_idx = child_idx.saturating_sub(1);
+            }
+            current_page_id = node.values[child_idx].child_page_id()?;
         }
     }
 
@@ -858,14 +876,20 @@ impl<K: BTreeKey> CowBTree<K> {
                 let left_count = split_idx;
                 let right_count = (NODE_CELLS + 1) - split_idx;
 
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "split cell counts are bounded by NODE_CELLS + 1 (73)"
+                )]
+                let (left_cells, right_cells) = (left_count as u16, right_count as u16);
+
                 let mut right_node = NodePage::<K>::zeroed();
                 right_node.header.page_type = PAGE_TYPE_NODE;
                 right_node.header.is_leaf = 1;
-                right_node.header.num_cells = right_count as u16;
+                right_node.header.num_cells = right_cells;
                 right_node.keys[..right_count].copy_from_slice(&temp_keys[left_count..]);
                 right_node.values[..right_count].copy_from_slice(&temp_vals[left_count..]);
 
-                new_node.header.num_cells = left_count as u16;
+                new_node.header.num_cells = left_cells;
                 new_node.keys[..left_count].copy_from_slice(&temp_keys[..left_count]);
                 new_node.values[..left_count].copy_from_slice(&temp_vals[..left_count]);
                 for i in left_count..NODE_CELLS {
@@ -928,14 +952,20 @@ impl<K: BTreeKey> CowBTree<K> {
                     let left_count = split_idx;
                     let right_count = (NODE_CELLS + 1) - split_idx;
 
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        reason = "split cell counts are bounded by NODE_CELLS + 1 (73)"
+                    )]
+                    let (left_cells, right_cells) = (left_count as u16, right_count as u16);
+
                     let mut right_node = NodePage::<K>::zeroed();
                     right_node.header.page_type = PAGE_TYPE_NODE;
                     right_node.header.is_leaf = 0;
-                    right_node.header.num_cells = right_count as u16;
+                    right_node.header.num_cells = right_cells;
                     right_node.keys[..right_count].copy_from_slice(&temp_keys[left_count..]);
                     right_node.values[..right_count].copy_from_slice(&temp_vals[left_count..]);
 
-                    new_node.header.num_cells = left_count as u16;
+                    new_node.header.num_cells = left_cells;
                     new_node.keys[..left_count].copy_from_slice(&temp_keys[..left_count]);
                     new_node.values[..left_count].copy_from_slice(&temp_vals[..left_count]);
                     for i in left_count..NODE_CELLS {
@@ -980,7 +1010,7 @@ impl<K: BTreeKey> CowBTree<K> {
         self.write_pager.flush()?;
 
         // 3. Stage retired pages behind the old mmap generation
-        let old_mmap = self.read_pager.mmap.clone();
+        let old_mmap = Arc::clone(&self.read_pager.mmap);
         let mut newly_retired = std::mem::take(&mut self.pending_free);
         newly_retired.retain(|&pid| pid >= FIRST_DATA_PAGE_ID);
         if !newly_retired.is_empty() {
@@ -1116,13 +1146,13 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
                     return Ok(Some(cell));
                 }
                 return Ok(None);
-            } else {
-                let mut child_idx = node.keys[..num_cells].partition_point(|k| *k <= target_key);
-                if child_idx > 0 {
-                    child_idx = child_idx.saturating_sub(1);
-                }
-                current_page_id = node.values[child_idx].child_page_id()?;
             }
+
+            let mut child_idx = node.keys[..num_cells].partition_point(|k| *k <= target_key);
+            if child_idx > 0 {
+                child_idx = child_idx.saturating_sub(1);
+            }
+            current_page_id = node.values[child_idx].child_page_id()?;
         }
     }
 
@@ -1851,6 +1881,10 @@ impl AvetIndex {
 impl AvetSnapshot {
     pub fn get_exact(&self, a: AttributeId, v: &Value) -> Result<Vec<EntityId>, MesoError> {
         let v_sort = encode_value_sort_key(v);
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "intentional low 64-bit tie-breaker from 128-bit value hash"
+        )]
         let v_tie = crate::bitmap::hash_value(v) as u64;
 
         let start = AvetKey {

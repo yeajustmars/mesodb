@@ -45,7 +45,9 @@ pub struct MetaPage {
     pub inline_free: [u32; METAPAGE_INLINE_FREE_CAP], // 40..4096 (4056 bytes)
 }
 
+// SAFETY: MetaPage is #[repr(C, align(8))] with only integer/byte-array fields and zero uninitialized padding (verified by size/offset assertions below).
 unsafe impl Zeroable for MetaPage {}
+// SAFETY: MetaPage has no padding bytes, no invalid bit patterns, and is Copy + 'static.
 unsafe impl Pod for MetaPage {}
 
 const _: () = assert!(size_of::<MetaPage>() == PAGE_SIZE);
@@ -66,6 +68,10 @@ const _: () = assert!(offset_of!(MetaPage, inline_free) == 40);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[allow(
+    clippy::pub_underscore_fields,
+    reason = "explicit repr(C) zero-padding field required for bytemuck::Pod layout"
+)]
 pub struct PageHeader {
     pub crc32: u32,         // 0..4
     pub page_type: u8,      // 4..5 (PAGE_TYPE_NODE)
@@ -215,6 +221,10 @@ pub trait BTreeKey: Pod + Zeroable + Ord + Copy + std::fmt::Debug {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Pod, Zeroable)]
+#[allow(
+    clippy::pub_underscore_fields,
+    reason = "explicit repr(C) zero-padding field required for bytemuck::Pod layout"
+)]
 pub struct EavtKey {
     pub e: u64,
     pub a: u32,
@@ -225,6 +235,10 @@ pub struct EavtKey {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Pod, Zeroable)]
+#[allow(
+    clippy::pub_underscore_fields,
+    reason = "explicit repr(C) zero-padding field required for bytemuck::Pod layout"
+)]
 pub struct AevtKey {
     pub a: u32,
     pub _pad: u32,
@@ -235,6 +249,10 @@ pub struct AevtKey {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Pod, Zeroable)]
+#[allow(
+    clippy::pub_underscore_fields,
+    reason = "explicit repr(C) zero-padding field required for bytemuck::Pod layout"
+)]
 pub struct AvetKey {
     pub a: u32,
     pub _pad: u32,
@@ -245,6 +263,10 @@ pub struct AvetKey {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Pod, Zeroable)]
+#[allow(
+    clippy::pub_underscore_fields,
+    reason = "explicit repr(C) zero-padding field required for bytemuck::Pod layout"
+)]
 pub struct VaetKey {
     pub target_e: u64,
     pub a: u32,
@@ -280,6 +302,10 @@ impl EavtKey {
     }
 
     #[inline(always)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "splits 128-bit value hash into explicit high/low u64 halves"
+    )]
     pub fn many(e: EntityId, a: AttributeId, v: &Value) -> Self {
         let h = hash_value(v);
         Self {
@@ -305,6 +331,10 @@ impl AevtKey {
     }
 
     #[inline(always)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "splits 128-bit value hash into explicit high/low u64 halves"
+    )]
     pub fn many(a: AttributeId, e: EntityId, v: &Value) -> Self {
         let h = hash_value(v);
         Self {
@@ -319,6 +349,10 @@ impl AevtKey {
 
 impl AvetKey {
     #[inline(always)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "intentional low 64-bit tie-breaker from 128-bit value hash"
+    )]
     pub fn new(a: AttributeId, v: &Value, e: EntityId) -> Self {
         let v_sort = encode_value_sort_key(v);
         let v_tie = hash_value(v) as u64;
@@ -353,6 +387,10 @@ pub const NODE_CELLS: usize = 72;
 
 #[repr(C, align(64))]
 #[derive(Copy, Clone)]
+#[allow(
+    clippy::pub_underscore_fields,
+    reason = "explicit repr(C) zero-padding field required for bytemuck::Pod layout"
+)]
 pub struct NodePage<K: BTreeKey> {
     pub header: PageHeader,              // 16 bytes (0..16)
     pub keys: [K; NODE_CELLS],           // 72 * 32 = 2304 bytes (16..2320)
@@ -360,7 +398,9 @@ pub struct NodePage<K: BTreeKey> {
     pub _padding: [u8; 48],              // 48 bytes (4048..4096)
 }
 
+// SAFETY: NodePage<K> is #[repr(C, align(64))] composed solely of Pod/Zeroable fields with explicit tail padding totaling 4096 bytes.
 unsafe impl<K: BTreeKey> Zeroable for NodePage<K> {}
+// SAFETY: K: BTreeKey guarantees K is Pod (32B, align 8), leaving zero uninitialized padding in NodePage<K>.
 unsafe impl<K: BTreeKey> Pod for NodePage<K> {}
 
 const _: () = assert!(size_of::<NodePage<EavtKey>>() == PAGE_SIZE);
@@ -381,6 +421,10 @@ pub const FREELIST_PAGE_CAP: usize = 1020;
 
 #[repr(C, align(64))]
 #[derive(Copy, Clone)]
+#[allow(
+    clippy::pub_underscore_fields,
+    reason = "explicit repr(C) zero-padding field required for bytemuck::Pod layout"
+)]
 pub struct OverflowPage {
     pub crc32: u32,                    // 0..4
     pub page_type: u8,                 // 4..5 (PAGE_TYPE_OVERFLOW)
@@ -390,7 +434,9 @@ pub struct OverflowPage {
     pub data: [u8; OVERFLOW_DATA_CAP], // 16..4096
 }
 
+// SAFETY: OverflowPage is #[repr(C, align(64))] composed exclusively of integer/byte-array fields with zero implicit padding.
 unsafe impl Zeroable for OverflowPage {}
+// SAFETY: OverflowPage has no uninitialized padding bytes or invalid bit patterns and is Copy + 'static.
 unsafe impl Pod for OverflowPage {}
 
 const _: () = assert!(size_of::<OverflowPage>() == PAGE_SIZE);
@@ -403,6 +449,10 @@ const _: () = assert!(offset_of!(OverflowPage, data) == 16);
 
 #[repr(C, align(64))]
 #[derive(Copy, Clone)]
+#[allow(
+    clippy::pub_underscore_fields,
+    reason = "explicit repr(C) zero-padding field required for bytemuck::Pod layout"
+)]
 pub struct FreeListPage {
     pub crc32: u32,                      // 0..4
     pub page_type: u8,                   // 4..5 (PAGE_TYPE_FREELIST)
@@ -412,7 +462,9 @@ pub struct FreeListPage {
     pub pages: [u32; FREELIST_PAGE_CAP], // 16..4096
 }
 
+// SAFETY: FreeListPage is #[repr(C, align(64))] composed exclusively of integer/array fields with zero implicit padding.
 unsafe impl Zeroable for FreeListPage {}
+// SAFETY: FreeListPage has no uninitialized padding bytes or invalid bit patterns and is Copy + 'static.
 unsafe impl Pod for FreeListPage {}
 
 const _: () = assert!(size_of::<FreeListPage>() == PAGE_SIZE);
@@ -459,12 +511,12 @@ pub fn verify_page_crc(page_bytes: &[u8]) -> Result<(), MesoError> {
 /// Flips the highest bit so negative i64s sort below positive i64s as u64s.
 #[inline(always)]
 pub fn encode_i64(v: i64) -> u64 {
-    (v as u64) ^ 0x8000_0000_0000_0000
+    v.cast_unsigned() ^ 0x8000_0000_0000_0000
 }
 
 #[inline(always)]
 pub fn decode_i64(v: u64) -> i64 {
-    (v ^ 0x8000_0000_0000_0000) as i64
+    (v ^ 0x8000_0000_0000_0000).cast_signed()
 }
 
 /// Flips the sign bit for positive floats and all bits for negative floats,
@@ -503,6 +555,10 @@ pub fn encode_bytes_prefix(bytes: &[u8]) -> u64 {
 /// for the coarse B+Tree sort prefix. Exact `Value::Decimal` comparison is then performed
 /// against the inline 17-byte `CellValue` in the covering leaf.
 #[inline]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "coarse f64 sort-key prefix approximation; exact Decimal comparison is checked in leaf"
+)]
 pub fn encode_decimal_sort_key(mantissa: i128, scale: u8) -> u64 {
     let (m, s) = normalize_decimal(mantissa, scale);
     encode_f64((m as f64) / 10f64.powi(i32::from(s)))

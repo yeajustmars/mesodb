@@ -4,6 +4,7 @@ use super::*;
 use crate::page::{encode_bytes_prefix, encode_decimal_sort_key, encode_i64};
 use std::{
     collections::BTreeSet,
+    fmt::Write as _,
     fs::OpenOptions,
     io::{Read, Seek, SeekFrom, Write},
     mem::size_of,
@@ -509,7 +510,7 @@ fn test_7_zero_leak_cow_reclamation_and_snapshot_isolation() {
     // Seed both inline keys (1..=80, triggers leaf + internal splits across NODE_CELLS = 72)
     // and multi-page overflow keys (1001..=1015).
     for e in 1..=80 {
-        idx.put_one(e, 1, &Value::Int64(e as i64)).unwrap();
+        idx.put_one(e, 1, &Value::Int64(e.cast_signed())).unwrap();
     }
     for e in 1001..=1015 {
         idx.put_one(e, 2, &Value::String(format!("init_{e}_{base_large}")))
@@ -522,7 +523,7 @@ fn test_7_zero_leak_cow_reclamation_and_snapshot_isolation() {
 
     // Overwrite while `pinned_snap` is alive -> pages from the initial generation MUST NOT be reused yet
     for e in 1..=80 {
-        idx.put_one(e, 1, &Value::Int64((e as i64) + 10_000))
+        idx.put_one(e, 1, &Value::Int64(e.cast_signed() + 10_000))
             .unwrap();
     }
     for e in 1001..=1015 {
@@ -546,7 +547,7 @@ fn test_7_zero_leak_cow_reclamation_and_snapshot_isolation() {
 
     // Warm-up round 0 establishes the two-generation shadow working set
     for e in 1..=80 {
-        idx.put_one(e, 1, &Value::Int64(e as i64)).unwrap();
+        idx.put_one(e, 1, &Value::Int64(e.cast_signed())).unwrap();
     }
     for e in 1001..=1015 {
         idx.put_one(e, 2, &Value::String(format!("r0_{e}_{base_large}")))
@@ -558,7 +559,7 @@ fn test_7_zero_leak_cow_reclamation_and_snapshot_isolation() {
     // Run 25 full overwrite + flush cycles across both inline and overflow records
     for round in 1..=25 {
         for e in 1..=80 {
-            idx.put_one(e, 1, &Value::Int64((round * 1_000 + e) as i64))
+            idx.put_one(e, 1, &Value::Int64((round * 1_000 + e).cast_signed()))
                 .unwrap();
         }
         for e in 1001..=1015 {
@@ -612,7 +613,7 @@ fn test_max_entity_id_multi_leaf_skips_tombstoned_rightmost_leaves() {
 
     // Insert 180 entities to force multiple leaf splits (NODE_CELLS = 72)
     for e in 1..=180u64 {
-        idx.put_one(e, 1, &Value::Int64(e as i64)).unwrap();
+        idx.put_one(e, 1, &Value::Int64(e.cast_signed())).unwrap();
     }
     idx.flush().unwrap();
     assert_eq!(idx.snapshot().max_entity_id().unwrap(), Some(180));
@@ -634,7 +635,7 @@ fn test_max_entity_id_all_keys_tombstoned_returns_none() {
     let mut idx = EavtIndex::open(&path).unwrap();
 
     for e in 1..=10u64 {
-        idx.put_one(e, 1, &Value::Int64(e as i64)).unwrap();
+        idx.put_one(e, 1, &Value::Int64(e.cast_signed())).unwrap();
     }
     idx.flush().unwrap();
 
@@ -890,7 +891,7 @@ fn test_cow_range_scan_stale_right_neighbor_update() {
     let batch1_count = (NODE_CELLS * 3) as u64;
     for i in 1..=batch1_count {
         let e = i * 10;
-        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e.cast_signed()))
             .unwrap();
     }
     tree.flush().unwrap();
@@ -942,7 +943,7 @@ fn test_cow_range_scan_across_multiple_flushes_and_reclamation() {
     for batch in 0..3u64 {
         for i in 0..10_000u64 {
             let e = i * 3 + batch + 1;
-            tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+            tree.put_value(EavtKey::one(e, 1), &Value::Int64(e.cast_signed()))
                 .unwrap();
         }
         tree.flush().unwrap();
@@ -960,7 +961,7 @@ fn test_cow_range_scan_across_multiple_flushes_and_reclamation() {
         assert_eq!(*k, EavtKey::one(expected_e, 1));
         assert_eq!(
             snap.decode_value(cell).unwrap(),
-            Value::Int64(expected_e as i64)
+            Value::Int64(expected_e.cast_signed())
         );
     }
 
@@ -1136,7 +1137,7 @@ fn test_cow_range_scan_empty_tree_and_degenerate_bounds() {
     let count = (NODE_CELLS * 2 + 15) as u64;
     for i in 1..=count {
         let e = i * 10;
-        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e.cast_signed()))
             .unwrap();
     }
     tree.flush().unwrap();
@@ -1202,14 +1203,14 @@ fn test_cow_range_scan_extreme_u64_min_and_max_domain_bounds() {
 
     let mid_count = (NODE_CELLS * 2 + 5) as u64;
     for i in 1..=mid_count {
-        tree.put_value(EavtKey::one(i, 1), &Value::Int64(i as i64))
+        tree.put_value(EavtKey::one(i, 1), &Value::Int64(i.cast_signed()))
             .unwrap();
     }
     tree.flush().unwrap();
 
     let snap = tree.snapshot();
     let all = snap.range_scan(min_key, max_key).unwrap();
-    assert_eq!(all.len(), (mid_count as usize) + 2);
+    assert_eq!(all.len(), usize::try_from(mid_count).unwrap() + 2);
     assert_eq!(all.first().unwrap().0, min_key);
     assert_eq!(all.last().unwrap().0, max_key);
     assert_eq!(
@@ -1245,7 +1246,7 @@ fn test_cow_range_scan_reverse_descending_inserts_and_sub_min_start() {
         let stop = current.saturating_sub(batch_size);
         while current > stop {
             let e = current * 10;
-            tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+            tree.put_value(EavtKey::one(e, 1), &Value::Int64(e.cast_signed()))
                 .unwrap();
             current -= 1;
         }
@@ -1259,13 +1260,13 @@ fn test_cow_range_scan_reverse_descending_inserts_and_sub_min_start() {
     let all = snap
         .range_scan(EavtKey::one(0, 0), EavtKey::one(u64::MAX, u32::MAX))
         .unwrap();
-    assert_eq!(all.len(), total as usize);
+    assert_eq!(all.len(), usize::try_from(total).unwrap());
     for (idx, (k, cell)) in all.iter().enumerate() {
         let expected_e = ((idx as u64) + 1) * 10;
         assert_eq!(*k, EavtKey::one(expected_e, 1));
         assert_eq!(
             snap.decode_value(cell).unwrap(),
-            Value::Int64(expected_e as i64)
+            Value::Int64(expected_e.cast_signed())
         );
     }
 }
@@ -1289,11 +1290,11 @@ fn test_cow_range_scan_deep_6_level_parent_stack_backtracking() {
         leaf.header.num_cells = 2;
         leaf.keys[0] = k0;
         leaf.values[0] = tree
-            .encode_value(&Value::Int64((leaf_idx * 20 + 10) as i64))
+            .encode_value(&Value::Int64((leaf_idx * 20 + 10).cast_signed()))
             .unwrap();
         leaf.keys[1] = k1;
         leaf.values[1] = tree
-            .encode_value(&Value::Int64((leaf_idx * 20 + 20) as i64))
+            .encode_value(&Value::Int64((leaf_idx * 20 + 20).cast_signed()))
             .unwrap();
 
         tree.dirty_nodes.insert(leaf_id, leaf);
@@ -1396,7 +1397,7 @@ fn test_cow_range_scan_across_all_tombstone_ghost_leaves_and_max_key() {
 
     let total = (NODE_CELLS * 5) as u64;
     for e in 1..=total {
-        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e.cast_signed()))
             .unwrap();
     }
     tree.flush().unwrap();
@@ -1459,7 +1460,7 @@ fn test_cow_mvcc_snapshot_isolation_and_deferred_page_reclamation() {
 
     // Generation 1: 1..=1000 -> v = e
     for e in 1..=1_000u64 {
-        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e.cast_signed()))
             .unwrap();
     }
     tree.flush().unwrap();
@@ -1470,12 +1471,12 @@ fn test_cow_mvcc_snapshot_isolation_and_deferred_page_reclamation() {
         if e % 5 == 0 {
             tree.delete_key(EavtKey::one(e, 1)).unwrap();
         } else if e % 2 == 0 {
-            tree.put_value(EavtKey::one(e, 1), &Value::Int64((e * 10) as i64))
+            tree.put_value(EavtKey::one(e, 1), &Value::Int64((e * 10).cast_signed()))
                 .unwrap();
         }
     }
     for e in 1_001..=2_000u64 {
-        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e.cast_signed()))
             .unwrap();
     }
     tree.flush().unwrap();
@@ -1486,7 +1487,7 @@ fn test_cow_mvcc_snapshot_isolation_and_deferred_page_reclamation() {
         tree.delete_key(EavtKey::one(e, 1)).unwrap();
     }
     for e in 2_001..=3_000u64 {
-        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e.cast_signed()))
             .unwrap();
     }
     tree.flush().unwrap();
@@ -1516,7 +1517,7 @@ fn test_cow_mvcc_snapshot_isolation_and_deferred_page_reclamation() {
 
     // Generation 4: trigger page reuse from reclaimed generations while snap3 remains pinned
     for e in 3_001..=4_500u64 {
-        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e.cast_signed()))
             .unwrap();
     }
     tree.flush().unwrap();
@@ -1692,7 +1693,7 @@ fn test_cow_zero_right_sibling_invariant_under_pseudo_random_churn() {
                 tree.delete_key(EavtKey::one(e, 1)).unwrap();
                 reference.remove(&e);
             } else {
-                let val = (next_rand() % 1_000_000) as i64;
+                let val = (next_rand() % 1_000_000).cast_signed();
                 tree.put_value(EavtKey::one(e, 1), &Value::Int64(val))
                     .unwrap();
                 reference.insert(e, val);
@@ -1741,7 +1742,7 @@ fn test_cow_range_scan_multi_page_overflow_values_reopen_and_compaction() {
     let make_blob = |seed: u64, len: usize| -> String {
         let ch = char::from(b'a' + ((seed % 26) as u8));
         let mut s = String::with_capacity(len);
-        s.push_str(&format!("[hdr:{seed:06}]"));
+        let _ = write!(s, "[hdr:{seed:06}]");
         while s.len() < len {
             s.push(ch);
         }
@@ -1849,7 +1850,7 @@ fn test_cow_range_scan_exact_separator_off_by_one_matrix() {
     let count = (NODE_CELLS * 4 + 10) as u64;
     for i in 1..=count {
         let e = i * 10;
-        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e as i64))
+        tree.put_value(EavtKey::one(e, 1), &Value::Int64(e.cast_signed()))
             .unwrap();
     }
     tree.flush().unwrap();
@@ -1920,7 +1921,7 @@ fn test_cow_eavt_cardinality_many_spanning_multiple_leaves() {
     idx.put_many(41, 7, &Value::Int64(-1)).unwrap();
     idx.put_many(43, 7, &Value::Int64(999_999)).unwrap();
 
-    let total_tags = (NODE_CELLS * 3 + 9) as i64;
+    let total_tags = i64::try_from(NODE_CELLS * 3 + 9).unwrap();
     for v in 0..total_tags {
         idx.put_many(42, 7, &Value::Int64(v)).unwrap();
         if v % 70 == 0 {
@@ -1968,7 +1969,7 @@ fn test_cow_avet_negative_to_positive_sort_and_hash_collisions_across_splits() {
 
     // 1. Signed range values (-150..=150) across flushes
     for n in -150..=150i64 {
-        let e = (n + 1_000) as u64;
+        let e = (n + 1_000).cast_unsigned();
         idx.put(3, &Value::Int64(n), e, true).unwrap();
     }
     idx.flush().unwrap();
@@ -2064,7 +2065,7 @@ fn test_last_live_key_single_leaf_multi_level_and_tombstoned_rightmost() {
 
     // 2. Single leaf with live keys & trailing tombstones
     for e in 1..=10u64 {
-        idx.put_one(e, 1, &Value::Int64(e as i64)).unwrap();
+        idx.put_one(e, 1, &Value::Int64(e.cast_signed())).unwrap();
     }
     idx.flush().unwrap();
     assert_eq!(
@@ -2086,7 +2087,7 @@ fn test_last_live_key_single_leaf_multi_level_and_tombstoned_rightmost() {
     // 3. Multi-level tree (forces >= 3 levels / multiple internal splits)
     let total = (NODE_CELLS * NODE_CELLS + 25) as u64;
     for e in 1..=total {
-        idx.put_one(e, 1, &Value::Int64(e as i64)).unwrap();
+        idx.put_one(e, 1, &Value::Int64(e.cast_signed())).unwrap();
     }
     idx.flush().unwrap();
     assert_eq!(
@@ -2165,7 +2166,7 @@ fn test_for_each_range_early_stop_and_typed_visitors() {
     // Populate across multiple leaves with two attributes per entity
     let count = (NODE_CELLS * 3) as u64;
     for e in 1..=count {
-        let v1 = Value::Int64(e as i64);
+        let v1 = Value::Int64(e.cast_signed());
         let v2 = Value::String(format!("name_{e}"));
         eavt.put_one(e, 1, &v1).unwrap();
         eavt.put_one(e, 2, &v2).unwrap();

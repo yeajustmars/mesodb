@@ -30,12 +30,20 @@ mod tests;
 pub const DENSE_NODE_ID_CAP: u64 = 262_144;
 
 #[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "max_id is guarded by <= DENSE_NODE_ID_CAP (262_144)"
+)]
 fn is_dense_eligible(max_id: u64, count: usize) -> bool {
     count > 0
         && max_id <= DENSE_NODE_ID_CAP
         && (max_id as usize) <= count.saturating_mul(16).max(4096)
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "is_dense_eligible bounds max_id and dense table indices by DENSE_NODE_ID_CAP (262_144)"
+)]
 fn build_dense_index(sorted_ids: &[u64]) -> Vec<u32> {
     let Some(&max_id) = sorted_ids.last() else {
         return Vec::new();
@@ -60,6 +68,10 @@ pub struct RankCsr {
 }
 
 impl RankCsr {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "dense IDs are bounded by DENSE_NODE_ID_CAP and CSR vertex/edge counts fit in u32"
+    )]
     fn build(csr: &CsrGraph) -> Self {
         let mut all_nodes = Vec::with_capacity(csr.nodes.len().max(csr.rev_nodes.len()));
         let (mut i, mut j) = (0usize, 0usize);
@@ -163,6 +175,10 @@ impl RankCsr {
     }
 
     #[inline]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "RankCsr vertex ranks fit in u32"
+    )]
     pub fn rank_of(&self, id: u64) -> Option<u32> {
         self.all_nodes.binary_search(&id).ok().map(|r| r as u32)
     }
@@ -477,6 +493,10 @@ pub(crate) fn build_csr_from_view(
     let dense_fwd = build_dense_index(&nodes);
     let max_target = targets.iter().copied().max().unwrap_or(0);
 
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "dense target IDs are bounded by DENSE_NODE_ID_CAP and CSR edge counts are validated <= u32::MAX"
+    )]
     let (rev_nodes, rev_offsets, rev_sources, dense_rev) =
         if is_dense_eligible(max_target, targets.len()) {
             // Linear counting-sort fast path: ascending `nodes` guarantees sorted unique buckets.
@@ -1016,7 +1036,10 @@ fn find_rank_of(query_find: &[FindSpec], var_name: &str) -> usize {
             FindSpec::Variable(name)
             | FindSpec::Pull(name, _)
             | FindSpec::Aggregate { arg: name, .. } => name == var_name,
-            #[allow(unreachable_patterns)]
+            #[allow(
+                unreachable_patterns,
+                reason = "defensive catch-all for future FindSpec variants"
+            )]
             _ => false,
         })
         .unwrap_or(usize::MAX)
@@ -1526,7 +1549,10 @@ pub(crate) fn try_execute_pure_wcoj(
 }
 
 /// Mode B — Residual-Clause WCOJ Component Step.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "WCOJ step requires find specs, clauses, schedule state, relation, interner, resolver, and deadline"
+)]
 pub(crate) fn try_extract_and_run_wcoj_step<'a, F>(
     query_find: &[FindSpec],
     clauses: &[WhereClause],

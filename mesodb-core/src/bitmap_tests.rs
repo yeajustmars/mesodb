@@ -340,7 +340,7 @@ fn test_bitmap_verified_bitset_caches_first_read_and_detects_unverified_corrupti
         // Write > 64 distinct keys to exercise multi-word verified_bitmaps indexing
         for i in 0..70i64 {
             store
-                .put(1, &Value::Int64(i), (i + 1) as u64, true)
+                .put(1, &Value::Int64(i), (i + 1).cast_unsigned(), true)
                 .unwrap();
         }
         store.put(2, &v_ok, 100, true).unwrap();
@@ -389,7 +389,7 @@ fn test_bitmap_verified_bitset_caches_first_read_and_detects_unverified_corrupti
     // Verify all 70 multi-word entries read cleanly
     for i in 0..70i64 {
         let tm = snap.get(1, &Value::Int64(i)).unwrap().unwrap();
-        assert!(tm.contains((i + 1) as u64));
+        assert!(tm.contains((i + 1).cast_unsigned()));
         assert!(snap.is_bitmap_verified(1, &Value::Int64(i)));
     }
 }

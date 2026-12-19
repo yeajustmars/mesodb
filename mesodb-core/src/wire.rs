@@ -208,7 +208,10 @@ impl WireBatchBuilder {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "dispatches Value into all 10 typed Arrow column builders"
+    )]
     fn append_value_variant(
         v: &Value,
         b_bool: &mut BooleanBuilder,
@@ -307,7 +310,7 @@ impl WireBatchBuilder {
 
     pub fn finish(&mut self) -> Result<RecordBatch> {
         RecordBatch::try_new(
-            self.schema.clone(),
+            Arc::clone(&self.schema),
             vec![
                 Arc::new(self.e.finish()),
                 Arc::new(self.ident.finish()),
@@ -340,9 +343,10 @@ impl WireBatchBuilder {
 }
 
 fn downcast_col<'a, T: 'static>(batch: &'a RecordBatch, idx: usize, name: &str) -> Result<&'a T> {
-    let col = batch.columns().get(idx).ok_or_else(|| {
-        MesoError::InvalidWirePayload(format!("Missing column {idx} ('{name}')"))
-    })?;
+    let col = batch
+        .columns()
+        .get(idx)
+        .ok_or_else(|| MesoError::InvalidWirePayload(format!("Missing column {idx} ('{name}')")))?;
     col.as_any().downcast_ref::<T>().ok_or_else(|| {
         MesoError::InvalidWirePayload(format!(
             "Column {} ('{}') has unexpected Arrow DataType {:?}",
@@ -443,7 +447,10 @@ pub fn parse_wire_batch(batch: &RecordBatch) -> Result<Vec<Fact>> {
     Ok(facts)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "reads the active non-null column across all 10 typed Arrow arrays"
+)]
 fn extract_value(
     row: usize,
     b_bool: &BooleanArray,

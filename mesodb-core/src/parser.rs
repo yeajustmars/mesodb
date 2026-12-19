@@ -14,7 +14,7 @@ mod tests;
 #[grammar = "datalog.pest"]
 pub struct DatalogParser;
 
-fn format_pest_error(err: pest::error::Error<Rule>) -> MesoError {
+fn format_pest_error(err: &pest::error::Error<Rule>) -> MesoError {
     let (line, col) = match err.line_col {
         pest::error::LineColLocation::Pos((l, c))
         | pest::error::LineColLocation::Span((l, c), _) => (l, c),
@@ -44,7 +44,8 @@ fn next_pair<'i>(
 }
 
 pub fn parse_query(query_str: &str) -> Result<Query, MesoError> {
-    let mut parsed = DatalogParser::parse(Rule::query, query_str).map_err(format_pest_error)?;
+    let mut parsed =
+        DatalogParser::parse(Rule::query, query_str).map_err(|e| format_pest_error(&e))?;
     let query_pair = parsed
         .next()
         .ok_or_else(|| MesoError::ParseError("Empty query input".into()))?;
@@ -215,7 +216,7 @@ fn parse_query_body(body_pair: pest::iterators::Pair<'_, Rule>) -> Result<Query,
                 seen_limit = true;
                 let mut inner = pair.into_inner();
                 let int_pair = next_pair(&mut inner, span, ":limit clause")?;
-                let val = parse_nonneg_usize(int_pair, ":limit")?;
+                let val = parse_nonneg_usize(&int_pair, ":limit")?;
                 query.limit = Some(val);
             }
             Rule::offset_clause => {
@@ -225,7 +226,7 @@ fn parse_query_body(body_pair: pest::iterators::Pair<'_, Rule>) -> Result<Query,
                 seen_offset = true;
                 let mut inner = pair.into_inner();
                 let int_pair = next_pair(&mut inner, span, ":offset clause")?;
-                let val = parse_nonneg_usize(int_pair, ":offset")?;
+                let val = parse_nonneg_usize(&int_pair, ":offset")?;
                 query.offset = Some(val);
             }
             Rule::timeout_clause => {
@@ -244,7 +245,7 @@ fn parse_query_body(body_pair: pest::iterators::Pair<'_, Rule>) -> Result<Query,
                         ":timeout must be a non-negative integer",
                     ));
                 }
-                query.timeout_ms = Some(raw as u64);
+                query.timeout_ms = Some(raw.cast_unsigned());
             }
             _ => {}
         }
@@ -261,7 +262,7 @@ fn parse_query_body(body_pair: pest::iterators::Pair<'_, Rule>) -> Result<Query,
 }
 
 fn parse_nonneg_usize(
-    pair: pest::iterators::Pair<'_, Rule>,
+    pair: &pest::iterators::Pair<'_, Rule>,
     clause_name: &str,
 ) -> Result<usize, MesoError> {
     let span = pair.as_span();
@@ -327,7 +328,7 @@ fn parse_find_elem(pair: pest::iterators::Pair<'_, Rule>) -> Result<FindSpec, Me
     }
 }
 
-fn parse_pull_keyword(pair: pest::iterators::Pair<'_, Rule>) -> Result<PullAttrSpec, MesoError> {
+fn parse_pull_keyword(pair: &pest::iterators::Pair<'_, Rule>) -> Result<PullAttrSpec, MesoError> {
     let span = pair.as_span();
     let ident = pair.as_str().to_string();
     if let Some((_, local)) = ident.split_once('/')
@@ -345,7 +346,7 @@ fn parse_pull_attr_vec(pair: pest::iterators::Pair<'_, Rule>) -> Result<PullAttr
     let span = pair.as_span();
     let mut inner = pair.into_inner();
     let kw_pair = next_pair(&mut inner, span, "pull attribute vector")?;
-    let mut spec = parse_pull_keyword(kw_pair)?;
+    let mut spec = parse_pull_keyword(&kw_pair)?;
 
     for opt_pair in inner {
         let opt_span = opt_pair.as_span();
@@ -391,7 +392,7 @@ fn parse_pull_attr_vec(pair: pest::iterators::Pair<'_, Rule>) -> Result<PullAttr
                 let mut lim_inner = kind_pair.into_inner();
                 let _kw = next_pair(&mut lim_inner, kind_span, ":limit option")?;
                 let int_pair = next_pair(&mut lim_inner, kind_span, ":limit value")?;
-                spec.limit = Some(parse_nonneg_usize(int_pair, ":limit")?);
+                spec.limit = Some(parse_nonneg_usize(&int_pair, ":limit")?);
             }
             other => {
                 return Err(span_parse_error(
@@ -411,7 +412,7 @@ fn parse_pull_attr_spec(pair: pest::iterators::Pair<'_, Rule>) -> Result<PullAtt
     let inner = next_pair(&mut iter, span, "pull attribute spec")?;
     let inner_span = inner.as_span();
     match inner.as_rule() {
-        Rule::pull_keyword => parse_pull_keyword(inner),
+        Rule::pull_keyword => parse_pull_keyword(&inner),
         Rule::pull_attr_vec => parse_pull_attr_vec(inner),
         other => Err(span_parse_error(
             inner_span,
@@ -429,7 +430,7 @@ fn parse_pull_recursion(pair: pest::iterators::Pair<'_, Rule>) -> Result<PullRec
         Rule::pull_pattern => Ok(PullRecursion::SubPattern(parse_pull_pattern(inner)?)),
         Rule::pull_ellipsis => Ok(PullRecursion::Unbounded),
         Rule::integer => {
-            let depth = parse_nonneg_usize(inner, "pull recursion depth")?;
+            let depth = parse_nonneg_usize(&inner, "pull recursion depth")?;
             Ok(PullRecursion::Bounded(depth))
         }
         other => Err(span_parse_error(
@@ -454,7 +455,7 @@ fn parse_pull_pattern(pair: pest::iterators::Pair<'_, Rule>) -> Result<PullPatte
                 match inner.as_rule() {
                     Rule::wildcard => attrs.push(PullAttribute::Wildcard),
                     Rule::pull_keyword => {
-                        attrs.push(PullAttribute::Simple(parse_pull_keyword(inner)?));
+                        attrs.push(PullAttribute::Simple(parse_pull_keyword(&inner)?));
                     }
                     Rule::pull_attr_vec => {
                         attrs.push(PullAttribute::Simple(parse_pull_attr_vec(inner)?));
@@ -661,7 +662,8 @@ fn parse_binding(pair: pest::iterators::Pair<'_, Rule>) -> Result<Binding, MesoE
 }
 
 pub fn parse_ruleset(rules_str: &str) -> Result<RuleSet, MesoError> {
-    let mut parsed = DatalogParser::parse(Rule::ruleset, rules_str).map_err(format_pest_error)?;
+    let mut parsed =
+        DatalogParser::parse(Rule::ruleset, rules_str).map_err(|e| format_pest_error(&e))?;
 
     let ruleset_pair = parsed
         .next()

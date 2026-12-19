@@ -392,8 +392,8 @@ fn u64_stats_may_contain(
 ) -> bool {
     match (stats.min_opt(), stats.max_opt()) {
         (Some(&min_i), Some(&max_i)) => {
-            let min_u = min_i as u64;
-            let max_u = max_i as u64;
+            let min_u = min_i.cast_unsigned();
+            let max_u = max_i.cast_unsigned();
             if min_u <= max_u {
                 target >= min_u && target <= max_u
             } else {
@@ -813,6 +813,10 @@ impl BackgroundCompactor {
         Self { data_dir }
     }
 
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "owned RecordBatch signature preserved for public BackgroundCompactor::flush_to_parquet API"
+    )]
     pub fn flush_to_parquet(&self, batch: RecordBatch, tx_id: u64) -> Result<PathBuf> {
         let pq_dir = self.data_dir.join("parquet");
         fs::create_dir_all(&pq_dir)?;
@@ -947,7 +951,9 @@ impl BackgroundCompactor {
 
             if !group_retractions.is_empty() {
                 group_retractions.sort_unstable_by(flush_cmp);
-                let rsink = if let Some(s) = retract_sink.as_mut() { s } else {
+                let rsink = if let Some(s) = retract_sink.as_mut() {
+                    s
+                } else {
                     retract_sink = Some(ChunkedParquetSink::create(&retract_tmp_path)?);
                     retract_sink.as_mut().unwrap()
                 };
@@ -969,6 +975,11 @@ impl BackgroundCompactor {
         Ok(output_path)
     }
 
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "async signature preserved for public BackgroundCompactor::compact_retaining_sources API"
+    )]
     pub async fn compact_retaining_sources(
         &self,
         file_paths: &[PathBuf],

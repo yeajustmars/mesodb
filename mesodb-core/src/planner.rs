@@ -244,11 +244,17 @@ impl<'a> QueryPlanner<'a> {
         }
     }
 
+    #[must_use]
     pub fn with_as_of_tx_time(mut self, as_of_tx_time: Option<i64>) -> Self {
         self.as_of_tx_time = as_of_tx_time;
         self
     }
 
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "async signature preserved for public QueryPlanner::execute API"
+    )]
     pub async fn execute(&self, query: &Query) -> Result<Vec<RecordBatch>, MesoError> {
         self.execute_sync(query)
     }
@@ -292,7 +298,7 @@ impl<'a> QueryPlanner<'a> {
             if let Some((columns, default_fields)) =
                 crate::wcoj::try_execute_pure_wcoj(self.view, query, &active_schema, deadline)?
             {
-                return self.finalize_output_batch(query, columns, default_fields);
+                return Self::finalize_output_batch(query, columns, default_fields);
             }
         }
 
@@ -464,7 +470,7 @@ impl<'a> QueryPlanner<'a> {
 
         let mut bound_set = init_bound;
         let mut step_num = 1usize;
-        self.explain_clauses(
+        Self::explain_clauses(
             &query.where_clauses,
             &mut bound_set,
             &mut interner,
@@ -619,9 +625,11 @@ impl<'a> QueryPlanner<'a> {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "recursive plan explanation threads bound variables, interner, context, rules, and output buffer"
+    )]
     fn explain_clauses(
-        &self,
         clauses: &[WhereClause],
         bound_set: &mut AHashSet<VarId>,
         interner: &mut VarInterner,
@@ -662,7 +670,7 @@ impl<'a> QueryPlanner<'a> {
                 if scheduled[idx] {
                     continue;
                 }
-                if let Some(cost) = self.score_clause(
+                if let Some(cost) = Self::score_clause(
                     clause,
                     bound_set,
                     &future_positive_vars,
@@ -680,7 +688,9 @@ impl<'a> QueryPlanner<'a> {
                 }
             }
 
-            let chosen_idx = if let Some(i) = best_idx { i } else {
+            let chosen_idx = if let Some(i) = best_idx {
+                i
+            } else {
                 let Some(fallback) = scheduled.iter().position(|&s| !s) else {
                     break;
                 };
@@ -829,7 +839,7 @@ impl<'a> QueryPlanner<'a> {
                 WhereClause::And(sub) => {
                     let _ = writeln!(out, "{pad}{cur_step}. And (est_cost={best_cost}):");
                     let mut sub_bound = bound_set.clone();
-                    self.explain_clauses(
+                    Self::explain_clauses(
                         sub,
                         &mut sub_bound,
                         interner,
@@ -851,7 +861,7 @@ impl<'a> QueryPlanner<'a> {
                     for (b_idx, branch) in branches.iter().enumerate() {
                         let _ = writeln!(out, "{pad}  Branch {b_idx}:");
                         let mut b_bound = bound_set.clone();
-                        self.explain_clauses(
+                        Self::explain_clauses(
                             std::slice::from_ref(branch),
                             &mut b_bound,
                             interner,
@@ -872,7 +882,7 @@ impl<'a> QueryPlanner<'a> {
                         "{pad}{cur_step}. Not (join_vars={join_vars:?}) -> join=AntiJoin, est_cost={best_cost}:"
                     );
                     let mut n_bound = bound_set.clone();
-                    self.explain_clauses(
+                    Self::explain_clauses(
                         sub,
                         &mut n_bound,
                         interner,
@@ -1014,7 +1024,6 @@ impl<'a> QueryPlanner<'a> {
     // =========================================================================
 
     fn finalize_output_batch(
-        &self,
         query: &Query,
         mut columns: Vec<ArrayRef>,
         default_fields: Vec<Field>,
@@ -1115,7 +1124,6 @@ impl<'a> QueryPlanner<'a> {
     // =========================================================================
 
     fn prepare_single_pattern_unboxed_agg(
-        &self,
         query: &Query,
         active_schema: &SchemaMap,
     ) -> Result<Option<PreparedSinglePatternAgg>, MesoError> {
@@ -1252,7 +1260,6 @@ impl<'a> QueryPlanner<'a> {
     }
 
     fn finalize_unboxed_agg_output(
-        &self,
         query: &Query,
         col_names: &[String],
         agg: &UnboxedUngroupedAgg,
@@ -1270,7 +1277,7 @@ impl<'a> QueryPlanner<'a> {
             fields.push(field);
             arrays.push(arr);
         }
-        self.finalize_output_batch(query, arrays, fields)
+        Self::finalize_output_batch(query, arrays, fields)
     }
 
     fn try_aggregate_scan_fast_path(
@@ -1280,7 +1287,7 @@ impl<'a> QueryPlanner<'a> {
         deadline: Option<Instant>,
     ) -> Result<Option<Vec<RecordBatch>>, MesoError> {
         let Some((attr, col_names, mut agg)) =
-            self.prepare_single_pattern_unboxed_agg(query, active_schema)?
+            Self::prepare_single_pattern_unboxed_agg(query, active_schema)?
         else {
             return Ok(None);
         };
@@ -1373,7 +1380,7 @@ impl<'a> QueryPlanner<'a> {
             }
         }
 
-        let batches = self.finalize_unboxed_agg_output(query, &col_names, &agg)?;
+        let batches = Self::finalize_unboxed_agg_output(query, &col_names, &agg)?;
         Ok(Some(batches))
     }
 
@@ -1396,7 +1403,7 @@ impl<'a> QueryPlanner<'a> {
         }
 
         let Some((attr, col_names, mut agg)) =
-            self.prepare_single_pattern_unboxed_agg(query, active_schema)?
+            Self::prepare_single_pattern_unboxed_agg(query, active_schema)?
         else {
             return Ok(None);
         };
@@ -1417,7 +1424,7 @@ impl<'a> QueryPlanner<'a> {
             deadline,
         )?;
 
-        let batches = self.finalize_unboxed_agg_output(query, &col_names, &agg)?;
+        let batches = Self::finalize_unboxed_agg_output(query, &col_names, &agg)?;
         Ok(Some(batches))
     }
 
@@ -1431,6 +1438,29 @@ impl<'a> QueryPlanner<'a> {
         active_schema: &SchemaMap,
         deadline: Option<Instant>,
     ) -> Result<Option<Vec<RecordBatch>>, MesoError> {
+        #[derive(Clone, Copy)]
+        enum FindSlot {
+            Group,
+            Agg(usize),
+        }
+
+        enum GroupJoinPlan<'p> {
+            SameEntity {
+                e_var: &'p str,
+                attr_g: Arc<Attribute>,
+                attr_v: Arc<Attribute>,
+                v_var: &'p str,
+            },
+            FkJoin {
+                u_var: &'p str,
+                o_var: &'p str,
+                attr_g: Arc<Attribute>,
+                attr_fk: Arc<Attribute>,
+                attr_v: Arc<Attribute>,
+                v_var: &'p str,
+            },
+        }
+
         let clause_len = query.where_clauses.len();
         if query.find.len() < 2
             || (clause_len != 2 && clause_len != 3)
@@ -1496,12 +1526,6 @@ impl<'a> QueryPlanner<'a> {
         }
 
         // Identify the single grouping variable and all aggregate specs in `:find`.
-        #[derive(Clone, Copy)]
-        enum FindSlot {
-            Group,
-            Agg(usize),
-        }
-
         let mut group_var: Option<&str> = None;
         let mut find_slots: Vec<FindSlot> = Vec::with_capacity(query.find.len());
         let mut raw_aggs: Vec<(&str, &str, FastAggKind)> = Vec::new();
@@ -1546,23 +1570,6 @@ impl<'a> QueryPlanner<'a> {
         // Match either:
         //  (A) 2-Attribute Same-Entity Merge-Join: `[?e :attr_g ?g] [?e :attr_v ?v]`
         //  (B) 3-Attribute FK Join Merge-Join: `[?u :attr_g ?g] [?o :attr_fk ?u] [?o :attr_v ?v]`
-        enum GroupJoinPlan<'p> {
-            SameEntity {
-                e_var: &'p str,
-                attr_g: Arc<Attribute>,
-                attr_v: Arc<Attribute>,
-                v_var: &'p str,
-            },
-            FkJoin {
-                u_var: &'p str,
-                o_var: &'p str,
-                attr_g: Arc<Attribute>,
-                attr_fk: Arc<Attribute>,
-                attr_v: Arc<Attribute>,
-                v_var: &'p str,
-            },
-        }
-
         let plan = if patterns.len() == 2 {
             let (p0, p1) = (&patterns[0], &patterns[1]);
             if p0.0 != p1.0 {
@@ -1753,6 +1760,10 @@ impl<'a> QueryPlanner<'a> {
                         .checked_add(1)
                         .ok_or_else(|| MesoError::PlanError("Group ID overflow".into()))?;
                     if u_id < DENSE_U_LIMIT {
+                        #[allow(
+                            clippy::cast_possible_truncation,
+                            reason = "u_id is bounded by DENSE_U_LIMIT (2_097_152)"
+                        )]
                         let idx = u_id as usize;
                         if idx >= u_to_gid_dense.len() {
                             u_to_gid_dense.resize(idx + 1, 0);
@@ -1784,10 +1795,15 @@ impl<'a> QueryPlanner<'a> {
                                 v_next = cur_v.next_live()?;
                             }
                             Ordering::Equal => {
-                                if let Some(u_ref) = decode_ref_from_now_cell(c_fk)? {
+                                if let Some(u_ref) = decode_ref_from_now_cell(c_fk) {
                                     let gid_opt = if u_ref < DENSE_U_LIMIT {
+                                        #[allow(
+                                            clippy::cast_possible_truncation,
+                                            reason = "u_ref is bounded by DENSE_U_LIMIT (2_097_152)"
+                                        )]
+                                        let u_idx = u_ref as usize;
                                         u_to_gid_dense
-                                            .get(u_ref as usize)
+                                            .get(u_idx)
                                             .copied()
                                             .filter(|&x| x != 0)
                                             .map(|x| x - 1)
@@ -1845,7 +1861,7 @@ impl<'a> QueryPlanner<'a> {
                     for (_, aggs) in &valid_groups {
                         vals.push(aggs[agg_idx].clone());
                     }
-                    // Coerce mixed Int64/Float64 across groups in `sum` to Float64.
+                    // Coerce mixed Int64/Float64 across groups in `sum` to Float64
                     if raw_aggs[agg_idx].2 == FastAggKind::Sum
                         && vals.iter().any(|v| matches!(v, Value::Float64(_)))
                         && vals
@@ -1854,7 +1870,13 @@ impl<'a> QueryPlanner<'a> {
                     {
                         for v in &mut vals {
                             if let Value::Int64(i) = *v {
-                                *v = Value::Float64(canonicalize_f64(i as f64));
+                                #[allow(
+                                    clippy::cast_precision_loss,
+                                    reason = "Datalog Int64-to-Float64 numeric coercion"
+                                )]
+                                {
+                                    *v = Value::Float64(canonicalize_f64(i as f64));
+                                }
                             }
                         }
                     }
@@ -1865,7 +1887,7 @@ impl<'a> QueryPlanner<'a> {
             arrays.push(arr);
         }
 
-        let batches = self.finalize_output_batch(query, arrays, fields)?;
+        let batches = Self::finalize_output_batch(query, arrays, fields)?;
         Ok(Some(batches))
     }
 
@@ -1937,7 +1959,7 @@ impl<'a> QueryPlanner<'a> {
                     impossible_predicate = true;
                     (None, None)
                 } else {
-                    (Some(*id as u64), None)
+                    (Some((*id).cast_unsigned()), None)
                 }
             }
             Term::Variable(v) => (None, Some(v.as_str())),
@@ -1967,7 +1989,7 @@ impl<'a> QueryPlanner<'a> {
                     impossible_predicate = true;
                     (None, None)
                 } else {
-                    (Some(*id as u64), None)
+                    (Some((*id).cast_unsigned()), None)
                 }
             }
             _ => return Ok(None),
@@ -2066,7 +2088,7 @@ impl<'a> QueryPlanner<'a> {
 
             if offset > 0 || query.limit == Some(0) {
                 let empty_col: ArrayRef = Arc::new(Int64Array::from(Vec::<i64>::new()));
-                return Ok(Some(self.finalize_output_batch(
+                return Ok(Some(Self::finalize_output_batch(
                     query,
                     vec![empty_col],
                     default_fields,
@@ -2085,8 +2107,8 @@ impl<'a> QueryPlanner<'a> {
                 )?
             };
 
-            let col: ArrayRef = Arc::new(Int64Array::from(vec![count as i64]));
-            return Ok(Some(self.finalize_output_batch(
+            let col: ArrayRef = Arc::new(Int64Array::from(vec![count.cast_signed()]));
+            return Ok(Some(Self::finalize_output_batch(
                 query,
                 vec![col],
                 default_fields,
@@ -2182,7 +2204,7 @@ impl<'a> QueryPlanner<'a> {
             )?
         };
 
-        Ok(Some(self.finalize_output_batch(
+        Ok(Some(Self::finalize_output_batch(
             query,
             columns,
             default_fields,
@@ -2191,14 +2213,18 @@ impl<'a> QueryPlanner<'a> {
 
     // =========================================================================
     // MVCC-Exact RoaringTreemap Conjunction & Direct Arrow Fast Paths (Phase 6A)
-    // =========================================================================
-
     fn try_bitmap_fast_path(
         &self,
         query: &Query,
         active_schema: &SchemaMap,
         deadline: Option<Instant>,
     ) -> Result<Option<Vec<RecordBatch>>, MesoError> {
+        #[derive(Clone, Copy)]
+        enum FindSource {
+            Entity,
+            Fetch(usize),
+        }
+
         if query.find.is_empty() || query.where_clauses.is_empty() || !query.order_by.is_empty() {
             return Ok(None);
         }
@@ -2325,7 +2351,7 @@ impl<'a> QueryPlanner<'a> {
             let offset = query.offset.unwrap_or(0);
             if offset > 0 || query.limit == Some(0) {
                 let empty_col: ArrayRef = Arc::new(Int64Array::from(Vec::<i64>::new()));
-                return Ok(Some(self.finalize_output_batch(
+                return Ok(Some(Self::finalize_output_batch(
                     query,
                     vec![empty_col],
                     default_fields,
@@ -2351,8 +2377,8 @@ impl<'a> QueryPlanner<'a> {
                 intersect_predicates(&mut eq_preds)?.len()
             };
 
-            let col: ArrayRef = Arc::new(Int64Array::from(vec![count as i64]));
-            return Ok(Some(self.finalize_output_batch(
+            let col: ArrayRef = Arc::new(Int64Array::from(vec![count.cast_signed()]));
+            return Ok(Some(Self::finalize_output_batch(
                 query,
                 vec![col],
                 default_fields,
@@ -2400,7 +2426,7 @@ impl<'a> QueryPlanner<'a> {
                 let empty_cols: Vec<ArrayRef> = (0..query.find.len())
                     .map(|_| Arc::new(UInt64Array::from(Vec::<u64>::new())) as ArrayRef)
                     .collect();
-                return Ok(Some(self.finalize_output_batch(
+                return Ok(Some(Self::finalize_output_batch(
                     query,
                     empty_cols,
                     default_fields,
@@ -2412,7 +2438,7 @@ impl<'a> QueryPlanner<'a> {
                 let empty_cols: Vec<ArrayRef> = (0..query.find.len())
                     .map(|_| Arc::new(UInt64Array::from(Vec::<u64>::new())) as ArrayRef)
                     .collect();
-                return Ok(Some(self.finalize_output_batch(
+                return Ok(Some(Self::finalize_output_batch(
                     query,
                     empty_cols,
                     default_fields,
@@ -2425,7 +2451,7 @@ impl<'a> QueryPlanner<'a> {
             let columns: Vec<ArrayRef> = (0..query.find.len())
                 .map(|_| Arc::clone(&primary))
                 .collect();
-            return Ok(Some(self.finalize_output_batch(
+            return Ok(Some(Self::finalize_output_batch(
                 query,
                 columns,
                 default_fields,
@@ -2433,12 +2459,6 @@ impl<'a> QueryPlanner<'a> {
         }
 
         // --- Case C: Bitmap-Seeded Attribute Join (m >= 1) ---
-        #[derive(Clone, Copy)]
-        enum FindSource {
-            Entity,
-            Fetch(usize),
-        }
-
         let mut find_sources = Vec::with_capacity(query.find.len());
         let mut default_fields = Vec::with_capacity(query.find.len());
         for fs in &query.find {
@@ -2472,7 +2492,7 @@ impl<'a> QueryPlanner<'a> {
                     }
                 })
                 .collect();
-            return Ok(Some(self.finalize_output_batch(
+            return Ok(Some(Self::finalize_output_batch(
                 query,
                 empty_cols,
                 default_fields,
@@ -2490,7 +2510,7 @@ impl<'a> QueryPlanner<'a> {
                     }
                 })
                 .collect();
-            return Ok(Some(self.finalize_output_batch(
+            return Ok(Some(Self::finalize_output_batch(
                 query,
                 empty_cols,
                 default_fields,
@@ -2508,7 +2528,10 @@ impl<'a> QueryPlanner<'a> {
         });
         let needs_dedup = !e_in_find_or_with && !unique_in_find_or_with;
 
-        let cap = (treemap.len() as usize).min(eff_limit).min(65_536);
+        let cap = usize::try_from(treemap.len())
+            .unwrap_or(65_536)
+            .min(eff_limit)
+            .min(65_536);
         let ram_eavt_empty = self.view.ram_overlay.eavt.is_empty();
 
         // Ultra-fast specialized path for single-String dedup projection (e.g. Bench #5):
@@ -2603,7 +2626,7 @@ impl<'a> QueryPlanner<'a> {
             }
 
             let col: ArrayRef = Arc::new(str_builder.finish());
-            return Ok(Some(self.finalize_output_batch(
+            return Ok(Some(Self::finalize_output_batch(
                 query,
                 vec![col],
                 default_fields,
@@ -2711,7 +2734,7 @@ impl<'a> QueryPlanner<'a> {
         }
 
         let columns: Vec<ArrayRef> = builders.into_iter().map(TypedColBuilder::finish).collect();
-        Ok(Some(self.finalize_output_batch(
+        Ok(Some(Self::finalize_output_batch(
             query,
             columns,
             default_fields,
@@ -2741,6 +2764,20 @@ impl<'a> QueryPlanner<'a> {
         active_schema: &SchemaMap,
         deadline: Option<Instant>,
     ) -> Result<Option<Vec<RecordBatch>>, MesoError> {
+        enum RefJoinDedup {
+            None,
+            StrAndPrim64 {
+                str_src: RefJoinFindSrc,
+                prim_src: RefJoinFindSrc,
+                seen: AHashMap<u64, Vec<Box<str>>>,
+            },
+            General {
+                keys: Vec<RefJoinFindSrc>,
+                seen: AHashSet<Vec<Value>>,
+                scratch: Vec<Value>,
+            },
+        }
+
         if !query.order_by.is_empty()
             || query.find.is_empty()
             || query.where_clauses.len() < 2
@@ -3014,7 +3051,7 @@ impl<'a> QueryPlanner<'a> {
         };
 
         if impossible_a || impossible_b || eff_limit == 0 {
-            return Ok(Some(self.finalize_output_batch(
+            return Ok(Some(Self::finalize_output_batch(
                 query,
                 make_empty_cols(),
                 default_fields,
@@ -3049,7 +3086,7 @@ impl<'a> QueryPlanner<'a> {
 
         let seed_bm = intersect_preds(&mut seed_preds)?;
         if seed_bm.is_empty() {
-            return Ok(Some(self.finalize_output_batch(
+            return Ok(Some(Self::finalize_output_batch(
                 query,
                 make_empty_cols(),
                 default_fields,
@@ -3061,7 +3098,7 @@ impl<'a> QueryPlanner<'a> {
         } else {
             let bm = intersect_preds(&mut other_preds)?;
             if bm.is_empty() {
-                return Ok(Some(self.finalize_output_batch(
+                return Ok(Some(Self::finalize_output_batch(
                     query,
                     make_empty_cols(),
                     default_fields,
@@ -3074,7 +3111,7 @@ impl<'a> QueryPlanner<'a> {
             .view
             .get_or_build_csr(ref_attr.id, ref_attr.cardinality == Cardinality::Many)?;
         if csr.num_edges() == 0 {
-            return Ok(Some(self.finalize_output_batch(
+            return Ok(Some(Self::finalize_output_batch(
                 query,
                 make_empty_cols(),
                 default_fields,
@@ -3126,7 +3163,10 @@ impl<'a> QueryPlanner<'a> {
         }
         let needs_dedup = !(det.contains(e_seed) && det.contains(e_other));
 
-        let cap = (seed_bm.len() as usize).min(eff_limit).min(65_536);
+        let cap = usize::try_from(seed_bm.len())
+            .unwrap_or(65_536)
+            .min(eff_limit)
+            .min(65_536);
         let mut builders: Vec<TypedColBuilder> = find_sources
             .iter()
             .map(|src| match *src {
@@ -3141,20 +3181,6 @@ impl<'a> QueryPlanner<'a> {
                 }
             })
             .collect();
-
-        enum RefJoinDedup {
-            None,
-            StrAndPrim64 {
-                str_src: RefJoinFindSrc,
-                prim_src: RefJoinFindSrc,
-                seen: AHashMap<u64, Vec<Box<str>>>,
-            },
-            General {
-                keys: Vec<RefJoinFindSrc>,
-                seen: AHashSet<Vec<Value>>,
-                scratch: Vec<Value>,
-            },
-        }
 
         let src_vtype = |src: RefJoinFindSrc| -> &ValueType {
             match src {
@@ -3350,7 +3376,7 @@ impl<'a> QueryPlanner<'a> {
         }
 
         let columns: Vec<ArrayRef> = builders.into_iter().map(TypedColBuilder::finish).collect();
-        Ok(Some(self.finalize_output_batch(
+        Ok(Some(Self::finalize_output_batch(
             query,
             columns,
             default_fields,
@@ -3366,6 +3392,44 @@ impl<'a> QueryPlanner<'a> {
         query: &Query,
         deadline: Option<Instant>,
     ) -> Result<Option<Vec<RecordBatch>>, MesoError> {
+        #[derive(Clone, Copy)]
+        enum TcArg<'t> {
+            Var(&'t str),
+            Blank,
+            Const(u64),
+        }
+
+        #[derive(Clone, Copy)]
+        enum TcFindSlot {
+            Arg0,
+            Arg1,
+        }
+
+        fn parse_arg<'t>(term: &'t Term, impossible: &mut bool) -> Option<TcArg<'t>> {
+            match term {
+                Term::Variable(v) => Some(TcArg::Var(v.as_str())),
+                Term::Blank => Some(TcArg::Blank),
+                Term::Integer(i) => {
+                    if *i >= 0 {
+                        Some(TcArg::Const((*i).cast_unsigned()))
+                    } else {
+                        *impossible = true;
+                        Some(TcArg::Blank)
+                    }
+                }
+                Term::String(_)
+                | Term::Float(_)
+                | Term::Boolean(_)
+                | Term::Keyword(_)
+                | Term::Timestamp(_)
+                | Term::Uuid(_) => {
+                    *impossible = true;
+                    Some(TcArg::Blank)
+                }
+                Term::Vector(_) | Term::LookupRef(_, _) | Term::DataSource(_) => None,
+            }
+        }
+
         if query.where_clauses.len() != 1 || !query.order_by.is_empty() || query.find.is_empty() {
             return Ok(None);
         }
@@ -3441,39 +3505,7 @@ impl<'a> QueryPlanner<'a> {
             return Ok(None);
         };
 
-        #[derive(Clone, Copy)]
-        enum TcArg<'t> {
-            Var(&'t str),
-            Blank,
-            Const(u64),
-        }
-
         let mut impossible_arg = false;
-        fn parse_arg<'t>(term: &'t Term, impossible: &mut bool) -> Option<TcArg<'t>> {
-            match term {
-                Term::Variable(v) => Some(TcArg::Var(v.as_str())),
-                Term::Blank => Some(TcArg::Blank),
-                Term::Integer(i) => {
-                    if *i >= 0 {
-                        Some(TcArg::Const(*i as u64))
-                    } else {
-                        *impossible = true;
-                        Some(TcArg::Blank)
-                    }
-                }
-                Term::String(_)
-                | Term::Float(_)
-                | Term::Boolean(_)
-                | Term::Keyword(_)
-                | Term::Timestamp(_)
-                | Term::Uuid(_) => {
-                    *impossible = true;
-                    Some(TcArg::Blank)
-                }
-                Term::Vector(_) | Term::LookupRef(_, _) | Term::DataSource(_) => None,
-            }
-        }
-
         let Some(arg0) = parse_arg(&args[0], &mut impossible_arg) else {
             return Ok(None);
         };
@@ -3576,7 +3608,7 @@ impl<'a> QueryPlanner<'a> {
 
             if offset > 0 || query.limit == Some(0) {
                 let empty_col: ArrayRef = Arc::new(Int64Array::from(Vec::<i64>::new()));
-                return Ok(Some(self.finalize_output_batch(
+                return Ok(Some(Self::finalize_output_batch(
                     query,
                     vec![empty_col],
                     default_fields,
@@ -3627,8 +3659,8 @@ impl<'a> QueryPlanner<'a> {
                 }
             };
 
-            let col: ArrayRef = Arc::new(Int64Array::from(vec![count as i64]));
-            return Ok(Some(self.finalize_output_batch(
+            let col: ArrayRef = Arc::new(Int64Array::from(vec![count.cast_signed()]));
+            return Ok(Some(Self::finalize_output_batch(
                 query,
                 vec![col],
                 default_fields,
@@ -3636,12 +3668,6 @@ impl<'a> QueryPlanner<'a> {
         }
 
         // --- Sub-Case B: Direct `FindSpec::Variable(_)` Streaming ---
-        #[derive(Clone, Copy)]
-        enum TcFindSlot {
-            Arg0,
-            Arg1,
-        }
-
         let mut find_slots = Vec::with_capacity(query.find.len());
         let mut default_fields = Vec::with_capacity(query.find.len());
         let mut find_uses_0 = false;
@@ -3670,7 +3696,7 @@ impl<'a> QueryPlanner<'a> {
             let empty_cols: Vec<ArrayRef> = (0..find_slots.len())
                 .map(|_| Arc::new(UInt64Array::from(Vec::<u64>::new())) as ArrayRef)
                 .collect();
-            return Ok(Some(self.finalize_output_batch(
+            return Ok(Some(Self::finalize_output_batch(
                 query,
                 empty_cols,
                 default_fields,
@@ -3749,14 +3775,17 @@ impl<'a> QueryPlanner<'a> {
             .into_iter()
             .map(|mut b| Arc::new(b.finish()) as ArrayRef)
             .collect();
-        Ok(Some(self.finalize_output_batch(
+        Ok(Some(Self::finalize_output_batch(
             query,
             columns,
             default_fields,
         )?))
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "returns initial relation, resolved DB views, default DB name, and optional ruleset"
+    )]
     fn bind_in_clause(
         &self,
         query: &Query,
@@ -4020,7 +4049,7 @@ impl<'a> QueryPlanner<'a> {
                     continue;
                 }
 
-                if let Some(cost) = self.score_clause(
+                if let Some(cost) = Self::score_clause(
                     clause,
                     &bound_set,
                     &future_positive_vars,
@@ -4149,9 +4178,11 @@ impl<'a> QueryPlanner<'a> {
         Ok(current_rel)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "clause cost scoring requires bound sets, range bounds, interner, execution context, and rules"
+    )]
     fn score_clause(
-        &self,
         clause: &WhereClause,
         bound_vars: &AHashSet<VarId>,
         future_positive_vars: &AHashSet<VarId>,
@@ -4728,7 +4759,10 @@ impl<'a> QueryPlanner<'a> {
     // DataPattern Execution (Index Nested-Loop Probe, Range Scan & Hash Join)
     // =========================================================================
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "data pattern execution receives all 5 datom terms plus relation, ranges, interner, and context"
+    )]
     fn execute_data_pattern(
         &self,
         src: Option<&str>,
@@ -4773,7 +4807,7 @@ impl<'a> QueryPlanner<'a> {
                 if *id < 0 {
                     Some(None) // Negative entity ID matches 0 rows cleanly
                 } else {
-                    Some(Some(*id as u64))
+                    Some(Some((*id).cast_unsigned()))
                 }
             }
             Term::Variable(_) | Term::Blank => None,
@@ -4784,34 +4818,37 @@ impl<'a> QueryPlanner<'a> {
             }
         };
 
-        let a_const: Option<Arc<Attribute>> = match a_term {
-            Term::Keyword(kw) => {
-                let a_id = active_schema
-                    .get_id(kw)
-                    .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {kw}")))?;
-                Some(active_schema.get_by_id(a_id).ok_or_else(|| {
-                    MesoError::PlanError(format!("Unknown attribute id: {a_id}"))
-                })?)
-            }
-            Term::Integer(id) => {
-                if *id < 0 {
-                    return extend_empty_relation(
-                        &current_rel,
-                        &[e_term, a_term, v_term],
-                        tx_term,
-                        op_term,
-                        interner,
-                    );
+        let a_const: Option<Arc<Attribute>> =
+            match a_term {
+                Term::Keyword(kw) => {
+                    let a_id = active_schema
+                        .get_id(kw)
+                        .ok_or_else(|| MesoError::PlanError(format!("Unknown attribute: {kw}")))?;
+                    Some(active_schema.get_by_id(a_id).ok_or_else(|| {
+                        MesoError::PlanError(format!("Unknown attribute id: {a_id}"))
+                    })?)
                 }
-                active_schema.get_by_id(*id as u32)
-            }
-            Term::Variable(_) | Term::Blank => None,
-            other => {
-                return Err(MesoError::InvalidQuery(format!(
-                    "Invalid attribute term in DataPattern: {other:?}"
-                )));
-            }
-        };
+                Term::Integer(id) => {
+                    if *id < 0 {
+                        return extend_empty_relation(
+                            &current_rel,
+                            &[e_term, a_term, v_term],
+                            tx_term,
+                            op_term,
+                            interner,
+                        );
+                    }
+                    u32::try_from(*id)
+                        .ok()
+                        .and_then(|id| active_schema.get_by_id(id))
+                }
+                Term::Variable(_) | Term::Blank => None,
+                other => {
+                    return Err(MesoError::InvalidQuery(format!(
+                        "Invalid attribute term in DataPattern: {other:?}"
+                    )));
+                }
+            };
         if matches!(a_term, Term::Integer(_)) && a_const.is_none() {
             return extend_empty_relation(
                 &current_rel,
@@ -4827,7 +4864,7 @@ impl<'a> QueryPlanner<'a> {
                 if *id < 0 {
                     Some(None)
                 } else {
-                    Some(Some(*id as u64))
+                    Some(Some((*id).cast_unsigned()))
                 }
             }
             Some(Term::Variable(_) | Term::Blank) | None => None,
@@ -4914,7 +4951,7 @@ impl<'a> QueryPlanner<'a> {
                     || matches!(e_const, Some(Some(_)))
                     || (a_const.is_some() && (v_col_in_curr.is_some() || typed_v_lit.is_some())))
             {
-                return self.probe_now_index(
+                return Self::probe_now_index(
                     target_view,
                     &current_rel,
                     e_const.flatten(),
@@ -4973,7 +5010,10 @@ impl<'a> QueryPlanner<'a> {
         hash_join_with_deadline(&current_rel, &pat_rel, deadline)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "entity-attribute lookup requires view, schema, entity/attr IDs, mode flag, and cardinality set"
+    )]
     fn lookup_entity_attr_values(
         &self,
         view: &WorldView,
@@ -5021,7 +5061,10 @@ impl<'a> QueryPlanner<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "lookup ref resolution requires view, schema, attribute/value, mode flag, and cardinality set"
+    )]
     fn resolve_lookup_ref_entities(
         &self,
         view: &WorldView,
@@ -5077,7 +5120,10 @@ impl<'a> QueryPlanner<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "lookup ref pattern execution receives datom terms plus relation, ranges, interner, and context"
+    )]
     fn execute_lookup_ref_data_pattern(
         &self,
         src: Option<&str>,
@@ -5276,7 +5322,10 @@ impl<'a> QueryPlanner<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "entity resolution for DB builtins requires view, row, relation, interner, schema, and mode flags"
+    )]
     fn resolve_db_builtin_entity(
         &self,
         view: &WorldView,
@@ -5289,7 +5338,7 @@ impl<'a> QueryPlanner<'a> {
         many_attrs: &AHashSet<AttributeId>,
     ) -> Result<Option<EntityId>, MesoError> {
         match e_term {
-            Term::Integer(id) => Ok((*id >= 0).then_some(*id as u64)),
+            Term::Integer(id) => Ok((*id >= 0).then_some((*id).cast_unsigned())),
             Term::Variable(v) => {
                 let vid = interner.lookup(v).ok_or_else(|| {
                     MesoError::PlanError(format!("Unbound variable {v} in DB function"))
@@ -5320,7 +5369,10 @@ impl<'a> QueryPlanner<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "DB builtin evaluation requires function metadata, relation, interner, and execution context"
+    )]
     fn execute_db_builtin(
         &self,
         fn_name: &str,
@@ -6094,9 +6146,11 @@ impl<'a> QueryPlanner<'a> {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "index nested-loop probe receives bound/unbound term specs, schema, and deadline"
+    )]
     fn probe_now_index(
-        &self,
         target_view: &WorldView,
         current_rel: &Relation,
         e_const: Option<EntityId>,
@@ -6311,7 +6365,10 @@ impl<'a> QueryPlanner<'a> {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Now-mode pattern scan receives datom term specs, range bounds, schema, and deadline"
+    )]
     fn scan_now_pattern(
         &self,
         target_view: &WorldView,
@@ -6473,7 +6530,10 @@ impl<'a> QueryPlanner<'a> {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "temporal pattern scan receives all 5 datom term specs, ranges, schema, cardinality set, and deadline"
+    )]
     fn scan_temporal_pattern(
         &self,
         target_view: &WorldView,
@@ -6680,7 +6740,6 @@ impl<'a> QueryPlanner<'a> {
     // =========================================================================
 
     fn eval_tc_stratum(
-        &self,
         rname: &str,
         spec: &TransitiveClosureSpec,
         rules_by_name: &AHashMap<String, Vec<&RuleDef>>,
@@ -6721,7 +6780,7 @@ impl<'a> QueryPlanner<'a> {
                     let mut pairs: BTreeSet<(u64, u64)> = BTreeSet::new();
                     for args in &sites {
                         if let (Term::Integer(a), Term::Integer(b)) = (&args[0], &args[1]) {
-                            pairs.insert((*a as u64, *b as u64));
+                            pairs.insert(((*a).cast_unsigned(), (*b).cast_unsigned()));
                         }
                     }
                     let mut rows = Vec::with_capacity(pairs.len());
@@ -6740,7 +6799,7 @@ impl<'a> QueryPlanner<'a> {
                     let mut consts: BTreeSet<u64> = BTreeSet::new();
                     for args in &sites {
                         if let Term::Integer(a) = &args[0] {
-                            consts.insert(*a as u64);
+                            consts.insert((*a).cast_unsigned());
                         }
                     }
                     if consts.len() <= 16 {
@@ -6767,7 +6826,7 @@ impl<'a> QueryPlanner<'a> {
                     let mut consts: BTreeSet<u64> = BTreeSet::new();
                     for args in &sites {
                         if let Term::Integer(b) = &args[1] {
-                            consts.insert(*b as u64);
+                            consts.insert((*b).cast_unsigned());
                         }
                     }
                     if consts.len() <= 16 {
@@ -6853,7 +6912,7 @@ impl<'a> QueryPlanner<'a> {
                         .map(|db| db.active_schema.as_ref())
                 })
             {
-                let rows = self.eval_tc_stratum(rname, &spec, &rules_by_name, outer_where, ctx)?;
+                let rows = Self::eval_tc_stratum(rname, &spec, &rules_by_name, outer_where, ctx)?;
                 completed_store.insert(rname.clone(), CompiledRuleTable { arity: 2, rows });
                 continue;
             }
@@ -7344,7 +7403,7 @@ fn resolve_attr_term_for_row(
         Term::Keyword(kw) => Ok((Value::Keyword(kw.clone()), active_schema.get_id(kw))),
         Term::Integer(id) => {
             let aid = if *id >= 0 {
-                AttributeId::try_from(*id as u64).ok()
+                AttributeId::try_from((*id).cast_unsigned()).ok()
             } else {
                 None
             };
@@ -7370,6 +7429,10 @@ fn resolve_attr_term_for_row(
     }
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Datalog Int64-to-Float64 numeric coercion"
+)]
 fn coerce_value_for_attr(val: &Value, vt: &ValueType) -> Option<Value> {
     match (vt, val) {
         (ValueType::Boolean, Value::Boolean(b)) => Some(Value::Boolean(*b)),
@@ -7379,7 +7442,7 @@ fn coerce_value_for_attr(val: &Value, vt: &ValueType) -> Option<Value> {
         (ValueType::Float64, Value::Int64(i)) => Some(Value::Float64(canonicalize_f64(*i as f64))),
         (ValueType::String, Value::String(s)) => Some(Value::String(s.clone())),
         (ValueType::Ref, Value::Ref(u)) => Some(Value::Ref(*u)),
-        (ValueType::Ref, Value::Int64(i)) if *i >= 0 => Some(Value::Ref(*i as u64)),
+        (ValueType::Ref, Value::Int64(i)) if *i >= 0 => Some(Value::Ref((*i).cast_unsigned())),
         (ValueType::Timestamp, Value::Timestamp(t)) => Some(Value::Timestamp(*t)),
         (ValueType::Timestamp, Value::Int64(i)) => Some(Value::Timestamp(*i)),
         (ValueType::Uuid, Value::Uuid(u)) => Some(Value::Uuid(*u)),
@@ -7421,6 +7484,10 @@ fn literal_term_to_value(term: &Term) -> Option<Value> {
     }
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Datalog Int64-to-Float64 numeric coercion"
+)]
 fn coerce_literal_for_attr(term: &Term, vt: &ValueType) -> Option<Value> {
     match (vt, term) {
         (ValueType::Boolean, Term::Boolean(b)) => Some(Value::Boolean(*b)),
@@ -7428,7 +7495,7 @@ fn coerce_literal_for_attr(term: &Term, vt: &ValueType) -> Option<Value> {
         (ValueType::Float64, Term::Float(f)) => Some(Value::Float64(canonicalize_f64(*f))),
         (ValueType::Float64, Term::Integer(i)) => Some(Value::Float64(canonicalize_f64(*i as f64))),
         (ValueType::String, Term::String(s)) => Some(Value::String(s.clone())),
-        (ValueType::Ref, Term::Integer(i)) if *i >= 0 => Some(Value::Ref(*i as u64)),
+        (ValueType::Ref, Term::Integer(i)) if *i >= 0 => Some(Value::Ref((*i).cast_unsigned())),
         (ValueType::Timestamp, Term::Timestamp(t)) => Some(Value::Timestamp(*t)),
         (ValueType::Timestamp, Term::Integer(i)) => Some(Value::Timestamp(*i)),
         (ValueType::Uuid, Term::Uuid(u)) => Some(Value::Uuid(*u)),
@@ -7450,7 +7517,7 @@ fn untyped_literal_matches(term: &Term, val: &Value) -> bool {
         },
         Term::Integer(i) => match val {
             Value::Int64(vi) => vi == i,
-            Value::Ref(vr) => *i >= 0 && *vr == (*i as u64),
+            Value::Ref(vr) => *i >= 0 && *vr == (*i).cast_unsigned(),
             Value::Timestamp(vt) => vt == i,
             _ => false,
         },
@@ -8027,6 +8094,11 @@ fn extract_static_range_bounds(
     map
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "lim_i128 is range-checked within 0..=u64::MAX before casting to u64"
+)]
 fn compute_entity_id_bounds(bounds: &[RangeBound]) -> Option<(EntityId, EntityId)> {
     let mut lo = 0u64;
     let mut hi = u64::MAX;
@@ -8079,6 +8151,10 @@ fn compute_entity_id_bounds(bounds: &[RangeBound]) -> Option<(EntityId, EntityId
     if applied { Some((lo, hi)) } else { None }
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Datalog Int64-to-Float64 numeric coercion"
+)]
 fn compute_avet_sort_bounds(bounds: &[RangeBound], vt: &ValueType) -> Option<(u64, u64)> {
     let mut v_min = 0u64;
     let mut v_max = u64::MAX;
@@ -8094,7 +8170,7 @@ fn compute_avet_sort_bounds(bounds: &[RangeBound], vt: &ValueType) -> Option<(u6
             (ValueType::Timestamp, Value::Int64(i)) => Some(Value::Timestamp(*i)),
             (ValueType::Timestamp, Value::Timestamp(t)) => Some(Value::Timestamp(*t)),
             (ValueType::Uuid, Value::Uuid(u)) => Some(Value::Uuid(*u)),
-            (ValueType::Ref, Value::Int64(i)) if *i >= 0 => Some(Value::Ref(*i as u64)),
+            (ValueType::Ref, Value::Int64(i)) if *i >= 0 => Some(Value::Ref((*i).cast_unsigned())),
             (ValueType::Ref, Value::Ref(u)) => Some(Value::Ref(*u)),
             (ValueType::Decimal, Value::Int64(i)) => Some(Value::decimal(i128::from(*i), 0)),
             (ValueType::Decimal, Value::Decimal { mantissa, scale }) => {
@@ -8302,6 +8378,23 @@ fn can_skip_projection_dedup(
     interner: &VarInterner,
     active_schema: &SchemaMap,
 ) -> bool {
+    fn term_vars_determined(
+        term: &Term,
+        interner: &VarInterner,
+        determined: &AHashSet<VarId>,
+    ) -> bool {
+        match term {
+            Term::Variable(v) => interner
+                .lookup(v)
+                .is_some_and(|vid| determined.contains(&vid)),
+            Term::Vector(elems) => elems
+                .iter()
+                .all(|e| term_vars_determined(e, interner, determined)),
+            Term::LookupRef(_, inner) => term_vars_determined(inner, interner, determined),
+            _ => true,
+        }
+    }
+
     // 1. Ensure no clause can introduce duplicate bindings over `final_rel.vars`.
     for clause in &query.where_clauses {
         match clause {
@@ -8324,8 +8417,10 @@ fn can_skip_projection_dedup(
                 }
             }
             WhereClause::Function {
-binding: None | Some(Binding::Scalar(_) | Binding::Tuple(_)), .. } => {}
-            WhereClause::Not { .. } => {}
+                binding: None | Some(Binding::Scalar(_) | Binding::Tuple(_)),
+                ..
+            }
+            | WhereClause::Not { .. } => {}
             WhereClause::RuleExpr { args, .. } => {
                 if args.iter().any(|t| matches!(t, Term::Blank)) {
                     return false;
@@ -8359,23 +8454,6 @@ binding: None | Some(Binding::Scalar(_) | Binding::Tuple(_)), .. } => {}
     }
     if determined.is_empty() {
         return false;
-    }
-
-    fn term_vars_determined(
-        term: &Term,
-        interner: &VarInterner,
-        determined: &AHashSet<VarId>,
-    ) -> bool {
-        match term {
-            Term::Variable(v) => interner
-                .lookup(v)
-                .is_some_and(|vid| determined.contains(&vid)),
-            Term::Vector(elems) => elems
-                .iter()
-                .all(|e| term_vars_determined(e, interner, determined)),
-            Term::LookupRef(_, inner) => term_vars_determined(inner, interner, determined),
-            _ => true,
-        }
     }
 
     // 3. Close `determined` to a fixed point under schema and function FDs.
@@ -8494,7 +8572,7 @@ fn extract_ref_join_prim64(
     };
     match cell_ref {
         ProbedCell::Ram(Value::Float64(f)) => Ok(canonicalize_f64(*f).to_bits()),
-        ProbedCell::Ram(Value::Int64(i)) => Ok(*i as u64),
+        ProbedCell::Ram(Value::Int64(i)) => Ok((*i).cast_unsigned()),
         ProbedCell::Ram(Value::Ref(r)) => Ok(*r),
         ProbedCell::Disk(cell) if cell.inline_len == 8 => {
             let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
@@ -8793,8 +8871,7 @@ impl TypedColBuilder {
             TypedColBuilder::Utf8(mut b) => Arc::new(b.finish()),
             TypedColBuilder::UInt64(mut b) => Arc::new(b.finish()),
             TypedColBuilder::Timestamp(mut b) => Arc::new(b.finish()),
-            TypedColBuilder::Uuid(mut b) => Arc::new(b.finish()),
-            TypedColBuilder::Decimal(mut b) => Arc::new(b.finish()),
+            TypedColBuilder::Uuid(mut b) | TypedColBuilder::Decimal(mut b) => Arc::new(b.finish()),
             TypedColBuilder::Bytes(mut b) => Arc::new(b.finish()),
         }
     }
@@ -8816,7 +8893,9 @@ fn push_disk_cell_unboxed(
             agg.push_bool(e, cell.payload[0] != 0);
             Ok(())
         }
-        (ValueType::Int64, TAG_INT64) if cell.inline_len == 8 => {
+        (ValueType::Int64, TAG_INT64) | (ValueType::Timestamp, TAG_TIMESTAMP)
+            if cell.inline_len == 8 =>
+        {
             let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
             agg.push_i64(e, i64::from_le_bytes(bytes));
             Ok(())
@@ -8829,11 +8908,6 @@ fn push_disk_cell_unboxed(
         (ValueType::Ref, TAG_REF) if cell.inline_len == 8 => {
             let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
             agg.push_u64(e, u64::from_le_bytes(bytes));
-            Ok(())
-        }
-        (ValueType::Timestamp, TAG_TIMESTAMP) if cell.inline_len == 8 => {
-            let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
-            agg.push_i64(e, i64::from_le_bytes(bytes));
             Ok(())
         }
         _ => Err(MesoError::CorruptedData(format!(
@@ -8917,18 +8991,18 @@ impl<'a> MergedAevtOneCursor<'a> {
 }
 
 #[inline]
-fn decode_ref_from_now_cell(cell_ref: NowCellRef<'_>) -> Result<Option<EntityId>, MesoError> {
+fn decode_ref_from_now_cell(cell_ref: NowCellRef<'_>) -> Option<EntityId> {
     match cell_ref {
         NowCellRef::Disk(cell) => {
             if cell.type_tag == TAG_REF && cell.inline_len == 8 {
                 let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
-                Ok(Some(u64::from_le_bytes(bytes)))
+                Some(u64::from_le_bytes(bytes))
             } else {
-                Ok(None)
+                None
             }
         }
-        NowCellRef::Ram(Value::Ref(u)) => Ok(Some(*u)),
-        NowCellRef::Ram(_) => Ok(None),
+        NowCellRef::Ram(Value::Ref(u)) => Some(*u),
+        NowCellRef::Ram(_) => None,
     }
 }
 
@@ -8951,6 +9025,10 @@ fn encode_inline_disk_key(cell: &CellValue) -> Result<Option<[u8; 24]>, MesoErro
 }
 
 #[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "inline SSO payload length is guarded by <= INLINE_SSO_CAP (22)"
+)]
 fn encode_inline_ram_key(val: &Value) -> Option<[u8; 24]> {
     let mut key = [0u8; 24];
     match val {
@@ -9184,12 +9262,9 @@ impl GroupedUnboxedAgg {
 
         match val_ref {
             NowCellRef::Disk(cell) => match (vt, cell.type_tag) {
-                (ValueType::Int64, TAG_INT64) if cell.inline_len == 8 => {
-                    let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
-                    self.push_i64(gid, e, i64::from_le_bytes(bytes));
-                    Ok(())
-                }
-                (ValueType::Timestamp, TAG_TIMESTAMP) if cell.inline_len == 8 => {
+                (ValueType::Int64, TAG_INT64) | (ValueType::Timestamp, TAG_TIMESTAMP)
+                    if cell.inline_len == 8 =>
+                {
                     let bytes: [u8; 8] = cell.payload[0..8].try_into().unwrap();
                     self.push_i64(gid, e, i64::from_le_bytes(bytes));
                     Ok(())
@@ -9630,6 +9705,10 @@ fn collect_rule_call_sites<'a>(
 }
 
 #[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "RankCsr vertex ranks fit in u32"
+)]
 fn entity_bounds_to_rank_range(all_nodes: &[u64], bounds: (EntityId, EntityId)) -> (u32, u32) {
     let (lo, hi) = bounds;
     if lo > hi || all_nodes.is_empty() {
@@ -9676,6 +9755,10 @@ fn test_and_set_bit(words: &mut [u64], r: u32) -> bool {
 }
 
 #[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "RankCsr bitset word index shifted by 6 fits in u32"
+)]
 fn for_each_set_bit(words: &[u64], mut f: impl FnMut(u32) -> std::ops::ControlFlow<()>) {
     for (w_idx, &word) in words.iter().enumerate() {
         let mut w = word;
@@ -9699,7 +9782,10 @@ fn count_set_bits(words: &[u64]) -> u64 {
     total
 }
 
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline 4096-bit stack fast path avoids heap allocation for small graphs"
+)]
 enum VisitBitset {
     Stack([u64; 64], usize),
     Heap(Vec<u64>),

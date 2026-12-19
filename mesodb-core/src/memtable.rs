@@ -215,7 +215,7 @@ impl MemTable {
 
     pub fn finish(&mut self) -> Result<RecordBatch> {
         let batch = RecordBatch::try_new(
-            self.schema.clone(),
+            Arc::clone(&self.schema),
             vec![
                 Arc::new(self.e.finish()),
                 Arc::new(self.a.finish()),
@@ -241,6 +241,6 @@ impl MemTable {
     }
 
     pub fn schema(&self) -> arrow::datatypes::SchemaRef {
-        self.schema.clone()
+        Arc::clone(&self.schema)
     }
 }

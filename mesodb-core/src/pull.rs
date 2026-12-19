@@ -65,6 +65,11 @@ impl<'a> PullEngine<'a> {
         }
     }
 
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "async signature preserved for public PullEngine::execute_pull API"
+    )]
     pub async fn execute_pull(
         &self,
         entity_ids: &[u64],
@@ -932,6 +937,8 @@ impl<'a> PullEngine<'a> {
 
     /// Formats microsecond Unix timestamps into exact UTC RFC3339 (`YYYY-MM-DDTHH:MM:SS.ffffffZ`).
     fn write_rfc3339_micros(us: i64, out: &mut String) {
+        use std::fmt::Write;
+
         let secs = us.div_euclid(1_000_000);
         let micros = us.rem_euclid(1_000_000);
 
@@ -945,16 +952,15 @@ impl<'a> PullEngine<'a> {
         // Howard Hinnant's civil-from-days algorithm
         let z = days + 719_468;
         let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-        let doe = (z - era * 146_097) as u64;
+        let doe = (z - era * 146_097).cast_unsigned();
         let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-        let y = (yoe as i64) + era * 400;
+        let y = yoe.cast_signed() + era * 400;
         let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
         let mp = (5 * doy + 2) / 153;
         let day = doy - (153 * mp + 2) / 5 + 1;
         let month = if mp < 10 { mp + 3 } else { mp - 9 };
         let year = if month <= 2 { y + 1 } else { y };
 
-        use std::fmt::Write;
         if (0..=9999).contains(&year) {
             let _ = write!(
                 out,

@@ -41,13 +41,15 @@ fn test_overlay_cardinality_one_overwrite_tombstones_and_retract() {
         Some(&Some(Value::String("Alicia".into())))
     );
     let old_name = Value::String("Alice".into());
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "intentional low 64-bit tie-breaker from 128-bit value hash"
+    )]
+    let old_tie = hash_value(&old_name) as u64;
     assert_eq!(
-        overlay.avet.get(&(
-            a_name,
-            encode_value_sort_key(&old_name),
-            hash_value(&old_name) as u64,
-            1
-        )),
+        overlay
+            .avet
+            .get(&(a_name, encode_value_sort_key(&old_name), old_tie, 1)),
         Some(&None)
     );
     assert_eq!(overlay.vaet.get(&(10, a_org, 1)), Some(&false));

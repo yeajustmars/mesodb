@@ -223,7 +223,11 @@ fn read_verified_payload(mmap: &Mmap, ptr: BitmapPtr) -> Result<&[u8], MesoError
     Ok(payload)
 }
 
-#[allow(clippy::type_complexity)]
+// TODO: clean up complex return types.
+#[allow(
+    clippy::type_complexity,
+    reason = "returns shared pointer map and atomic verification bitset"
+)]
 fn finalize_pointers(
     mut pointers: AHashMap<(AttributeId, u128), BitmapPtr>,
 ) -> Result<
@@ -346,6 +350,7 @@ impl BitmapStore {
         let (current_offset, mmap) = if file_len == 0 {
             write_file_header(&mut file)?;
             file.sync_data().map_err(MesoError::Io)?;
+            // SAFETY: File is exclusively owned by this BitmapStore writer and fsynced; readers only access immutable committed ranges via RCU snapshots.
             let mmap = unsafe { MmapOptions::new().map(&file).map_err(MesoError::Io)? };
             (FILE_HEADER_LEN as u64, mmap)
         } else if file_len < FILE_HEADER_LEN as u64 {
@@ -353,6 +358,7 @@ impl BitmapStore {
                 "BitmapStore file truncated inside header: {file_len} bytes (< {FILE_HEADER_LEN})"
             )));
         } else {
+            // SAFETY: File is exclusively managed by this BitmapStore writer; mapping is read-only over committed bytes.
             let mmap = unsafe { MmapOptions::new().map(&file).map_err(MesoError::Io)? };
             if mmap.len() < FILE_HEADER_LEN {
                 return Err(MesoError::CorruptedData(format!(
@@ -445,6 +451,7 @@ impl BitmapStore {
                 drop(mmap);
                 file.set_len(valid_offset).map_err(MesoError::Io)?;
                 file.sync_data().map_err(MesoError::Io)?;
+                // SAFETY: Previous mapping was dropped before truncating and fsyncing; no other writers mutate this file.
                 unsafe { MmapOptions::new().map(&file).map_err(MesoError::Io)? }
             } else {
                 mmap
@@ -469,9 +476,9 @@ impl BitmapStore {
 
     pub fn snapshot(&self) -> BitmapSnapshot {
         BitmapSnapshot {
-            mmap: self.read_mmap.clone(),
-            pointers: self.pointers.clone(),
-            verified_bitmaps: self.verified_bitmaps.clone(),
+            mmap: Arc::clone(&self.read_mmap),
+            pointers: Arc::clone(&self.pointers),
+            verified_bitmaps: Arc::clone(&self.verified_bitmaps),
         }
     }
 
@@ -576,8 +583,9 @@ impl BitmapStore {
         self.dirty_bitmaps.clear();
 
         // RCU Swap for active mmap readers
-        self.read_mmap =
-            Arc::new(unsafe { MmapOptions::new().map(&self.file).map_err(MesoError::Io)? });
+        // SAFETY: Newly appended records are fsynced and append-only; existing snapshot mmaps remain valid over prior bytes.
+        let new_mmap = unsafe { MmapOptions::new().map(&self.file).map_err(MesoError::Io)? };
+        self.read_mmap = Arc::new(new_mmap);
 
         Ok(())
     }
@@ -653,6 +661,7 @@ impl BitmapStore {
             .write(true)
             .open(&self.path)
             .map_err(MesoError::Io)?;
+        // SAFETY: Compacted replacement file was fully written, fsynced, and atomically renamed before mapping.
         let new_mmap = unsafe { MmapOptions::new().map(&reopened).map_err(MesoError::Io)? };
         let (pointers, verified_bitmaps) = finalize_pointers(new_pointers)?;
 

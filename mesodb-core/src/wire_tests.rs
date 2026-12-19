@@ -21,7 +21,7 @@ fn test_wire_batch_round_trip() {
         v: Value::Int64(30),
         op: false,
         cas_old_v: None,
-        valid_time: Some(1500000000),
+        valid_time: Some(1_500_000_000),
     };
 
     builder.append(&fact_1).unwrap();
@@ -49,7 +49,7 @@ fn test_wire_batch_round_trip() {
     assert_eq!(decoded_facts[1].v, Value::Int64(30));
     assert!(!decoded_facts[1].op);
     assert_eq!(decoded_facts[1].cas_old_v, None);
-    assert_eq!(decoded_facts[1].valid_time, Some(1500000000));
+    assert_eq!(decoded_facts[1].valid_time, Some(1_500_000_000));
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn test_wire_batch_all_value_variants() {
         Fact {
             e: 6,
             ident: ":type/inst".into(),
-            v: Value::Timestamp(1700000000),
+            v: Value::Timestamp(1_700_000_000),
             op: true,
             cas_old_v: None,
             valid_time: None,
@@ -226,12 +226,12 @@ fn test_wire_batch_mixed_cas_alignment() {
 #[test]
 fn test_wire_batch_auto_expansion() {
     let initial_capacity = 2;
-    let target_rows = 100;
+    let target_rows: u16 = 100;
     let mut builder = WireBatchBuilder::new(initial_capacity);
 
     for i in 0..target_rows {
         let fact = Fact {
-            e: i as u64,
+            e: u64::from(i),
             ident: ":sys/scale".into(),
             v: Value::Int64(i64::from(i)),
             op: true,
@@ -242,10 +242,10 @@ fn test_wire_batch_auto_expansion() {
     }
 
     let batch = builder.finish().unwrap();
-    assert_eq!(batch.num_rows(), target_rows as usize);
+    assert_eq!(batch.num_rows(), usize::from(target_rows));
 
     let decoded = parse_wire_batch(&batch).unwrap();
-    assert_eq!(decoded.len(), target_rows as usize);
+    assert_eq!(decoded.len(), usize::from(target_rows));
     assert_eq!(decoded[0].e, 0);
     assert_eq!(decoded[99].e, 99);
     assert_eq!(decoded[99].v, Value::Int64(99));
