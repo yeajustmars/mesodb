@@ -1,5 +1,7 @@
 // mesodb-core/src/formatter.rs
 
+//! Direct Arrow `RecordBatch` serializers for JSON, EDN, and native Rust [`Value`] maps.
+
 use arrow::{array::*, datatypes::DataType, record_batch::RecordBatch};
 use chrono::{DateTime, SecondsFormat};
 use std::collections::HashMap;
@@ -14,12 +16,12 @@ use crate::{
 #[path = "formatter_tests.rs"]
 mod tests;
 
-/// Formats a series of `RecordBatches` directly into a JSON string with zero intermediate structs.
+/// Formats a slice of Arrow `RecordBatch`es into a JSON array of objects without intermediate structs.
 pub fn to_json_string(batches: &[RecordBatch], finds: &[FindSpec]) -> String {
     format_relation_json(batches, finds)
 }
 
-/// Formats `RecordBatches` into JSON respecting `:find` return shape and `:keys`/`:strs`/`:syms`.
+/// Formats Arrow `RecordBatch`es into JSON honoring the query's `:find` return shape (`Relation`, `Scalar`, `Collection`, or `Tuple`).
 pub fn to_json_string_for_query(batches: &[RecordBatch], query: &Query) -> String {
     let pull_cols: Vec<bool> = query
         .find
@@ -42,7 +44,10 @@ pub fn to_json_string_for_query(batches: &[RecordBatch], query: &Query) -> Strin
             out
         }
         FindReturnShape::Collection => {
-            let est_rows: usize = batches.iter().map(arrow::array::RecordBatch::num_rows).sum();
+            let est_rows: usize = batches
+                .iter()
+                .map(arrow::array::RecordBatch::num_rows)
+                .sum();
             let mut out = String::with_capacity(est_rows * 24 + 2);
             let is_pull = pull_cols.first().copied().unwrap_or(false);
             out.push('[');
@@ -88,7 +93,10 @@ fn format_relation_json(batches: &[RecordBatch], finds: &[FindSpec]) -> String {
         .map(|f| matches!(f, FindSpec::Pull(_, _)))
         .collect();
 
-    let est_rows: usize = batches.iter().map(arrow::array::RecordBatch::num_rows).sum();
+    let est_rows: usize = batches
+        .iter()
+        .map(arrow::array::RecordBatch::num_rows)
+        .sum();
     let mut out = String::with_capacity(est_rows * 128 + 2);
 
     out.push('[');
@@ -346,12 +354,12 @@ fn push_escaped_quoted(out: &mut String, s: &str, json_mode: bool) {
     out.push('"');
 }
 
-/// Formats a series of `RecordBatches` directly into an EDN string.
+/// Formats a slice of Arrow `RecordBatch`es into an EDN vector of keyword-keyed maps.
 pub fn to_edn_string(batches: &[RecordBatch], finds: &[FindSpec]) -> String {
     format_relation_edn(batches, finds, None)
 }
 
-/// Formats `RecordBatches` into EDN respecting `:find` return shape and `:keys`/`:strs`/`:syms`.
+/// Formats Arrow `RecordBatch`es into EDN honoring the query's `:find` return shape and `:keys` / `:strs` / `:syms` bindings.
 pub fn to_edn_string_for_query(batches: &[RecordBatch], query: &Query) -> String {
     let pull_cols: Vec<bool> = query
         .find
@@ -376,7 +384,10 @@ pub fn to_edn_string_for_query(batches: &[RecordBatch], query: &Query) -> String
             out
         }
         FindReturnShape::Collection => {
-            let est_rows: usize = batches.iter().map(arrow::array::RecordBatch::num_rows).sum();
+            let est_rows: usize = batches
+                .iter()
+                .map(arrow::array::RecordBatch::num_rows)
+                .sum();
             let mut out = String::with_capacity(est_rows * 24 + 2);
             let is_pull = pull_cols.first().copied().unwrap_or(false);
             out.push('[');
@@ -426,7 +437,10 @@ fn format_relation_edn(
         .map(|f| matches!(f, FindSpec::Pull(_, _)))
         .collect();
 
-    let est_rows: usize = batches.iter().map(arrow::array::RecordBatch::num_rows).sum();
+    let est_rows: usize = batches
+        .iter()
+        .map(arrow::array::RecordBatch::num_rows)
+        .sum();
     let mut out = String::with_capacity(est_rows * 128 + 2);
 
     out.push('[');
@@ -740,7 +754,13 @@ fn arrow_cell_to_value(column: &dyn Array, row: usize) -> Option<Value> {
     }
 }
 
-/// Formats directly into standard Rust types for embedded applications.
+/// Converts Arrow `RecordBatch`es into native Rust `Vec<HashMap<String, Value>>` rows.
+///
+/// Null cells are omitted from each row map.
+///
+/// # Errors
+///
+/// Currently infallible; returns `Ok` for all supported Arrow column types.
 pub fn to_native(batches: &[RecordBatch]) -> Result<Vec<HashMap<String, Value>>> {
     let mut results = Vec::new();
 

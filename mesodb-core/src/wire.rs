@@ -1,5 +1,7 @@
 // mesodb-core/src/wire.rs
 
+//! Columnar Arrow IPC wire format for serializing and deserializing [`Fact`] transaction batches.
+
 use arrow::{
     array::*,
     datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit},
@@ -17,36 +19,86 @@ use crate::{
 #[path = "wire_tests.rs"]
 mod tests;
 
+/// Column index for the entity ID (`UInt64`).
 pub const WIRE_COL_E: usize = 0;
+/// Column index for the attribute keyword ident (`Utf8`).
 pub const WIRE_COL_IDENT: usize = 1;
+/// Column index for the operation flag (`Boolean`: `true` = add, `false` = retract).
 pub const WIRE_COL_OP: usize = 2;
+/// Column index for the optional valid-time timestamp (`Timestamp(Microsecond)`).
 pub const WIRE_COL_VALID_TIME: usize = 3;
 
+/// Column index for primary [`Value::Boolean`] payloads.
 pub const WIRE_COL_V_BOOL: usize = 4;
+/// Column index for primary [`Value::Int64`] payloads.
 pub const WIRE_COL_V_INT: usize = 5;
+/// Column index for primary [`Value::Float64`] payloads.
 pub const WIRE_COL_V_FLOAT: usize = 6;
+/// Column index for primary [`Value::String`] payloads.
 pub const WIRE_COL_V_STR: usize = 7;
+/// Column index for primary [`Value::Ref`] payloads.
 pub const WIRE_COL_V_REF: usize = 8;
+/// Column index for primary [`Value::Timestamp`] payloads.
 pub const WIRE_COL_V_TIME: usize = 9;
+/// Column index for primary [`Value::Uuid`] payloads (`FixedSizeBinary(16)`).
 pub const WIRE_COL_V_UUID: usize = 10;
+/// Column index for primary [`Value::Keyword`] payloads.
 pub const WIRE_COL_V_KW: usize = 11;
+/// Column index for primary [`Value::Decimal`] payloads (`FixedSizeBinary(17)`).
 pub const WIRE_COL_V_DEC: usize = 12;
+/// Column index for primary [`Value::Bytes`] payloads.
 pub const WIRE_COL_V_BYTES: usize = 13;
 
+/// Column index for optional CAS expected [`Value::Boolean`] payloads.
 pub const WIRE_COL_CAS_BOOL: usize = 14;
+/// Column index for optional CAS expected [`Value::Int64`] payloads.
 pub const WIRE_COL_CAS_INT: usize = 15;
+/// Column index for optional CAS expected [`Value::Float64`] payloads.
 pub const WIRE_COL_CAS_FLOAT: usize = 16;
+/// Column index for optional CAS expected [`Value::String`] payloads.
 pub const WIRE_COL_CAS_STR: usize = 17;
+/// Column index for optional CAS expected [`Value::Ref`] payloads.
 pub const WIRE_COL_CAS_REF: usize = 18;
+/// Column index for optional CAS expected [`Value::Timestamp`] payloads.
 pub const WIRE_COL_CAS_TIME: usize = 19;
+/// Column index for optional CAS expected [`Value::Uuid`] payloads (`FixedSizeBinary(16)`).
 pub const WIRE_COL_CAS_UUID: usize = 20;
+/// Column index for optional CAS expected [`Value::Keyword`] payloads.
 pub const WIRE_COL_CAS_KW: usize = 21;
+/// Column index for optional CAS expected [`Value::Decimal`] payloads (`FixedSizeBinary(17)`).
 pub const WIRE_COL_CAS_DEC: usize = 22;
+/// Column index for optional CAS expected [`Value::Bytes`] payloads.
 pub const WIRE_COL_CAS_BYTES: usize = 23;
 
+/// Total number of columns in the `MesoDB` Arrow wire batch schema.
 pub const WIRE_COL_COUNT: usize = 24;
 
-/// The `WireBatchBuilder` acts as the columnar packer for outbound network payloads.
+/// Columnar builder that packs [`Fact`] structs into a 24-column Arrow `RecordBatch` for network transport.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use mesodb_core::wire::{WireBatchBuilder, parse_wire_batch};
+/// use mesodb_core::{Fact, Value};
+///
+/// let fact = Fact {
+///     e: 1,
+///     ident: ":user/name".to_string(),
+///     v: Value::String("Alice".to_string()),
+///     op: true,
+///     cas_old_v: None,
+///     valid_time: None,
+/// };
+///
+/// let mut builder = WireBatchBuilder::new(1);
+/// builder.append(&fact)?;
+/// let batch = builder.finish()?;
+/// let decoded = parse_wire_batch(&batch)?;
+/// assert_eq!(decoded, vec![fact]);
+/// # Ok(())
+/// # }
+/// ```
 pub struct WireBatchBuilder {
     schema: SchemaRef,
     e: UInt64Builder,
@@ -82,6 +134,7 @@ pub struct WireBatchBuilder {
 }
 
 impl WireBatchBuilder {
+    /// Allocates a new [`WireBatchBuilder`] with pre-sized Arrow column builders for `capacity` rows.
     pub fn new(capacity: usize) -> Self {
         let schema = Arc::new(Schema::new(vec![
             Field::new("e", DataType::UInt64, false),
@@ -152,6 +205,12 @@ impl WireBatchBuilder {
         }
     }
 
+    /// Appends a single [`Fact`] row to the wire batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::InvalidWirePayload`] if `fact.v` or `fact.cas_old_v` is a [`Value::List`],
+    /// or [`MesoError::Arrow`] if fixed-size binary encoding fails.
     pub fn append(&mut self, fact: &Fact) -> Result<()> {
         self.e.append_value(fact.e);
         self.ident.append_value(&fact.ident);
@@ -308,6 +367,11 @@ impl WireBatchBuilder {
         Ok(())
     }
 
+    /// Finalizes all internal Arrow builders and returns the completed `RecordBatch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Arrow`] if Arrow fails to construct the `RecordBatch`.
     pub fn finish(&mut self) -> Result<RecordBatch> {
         RecordBatch::try_new(
             Arc::clone(&self.schema),
@@ -357,7 +421,37 @@ fn downcast_col<'a, T: 'static>(batch: &'a RecordBatch, idx: usize, name: &str) 
     })
 }
 
-/// Decodes an inbound Arrow `RecordBatch` from the wire back into discrete Fact structs for the Transactor.
+/// Decodes an inbound 24-column Arrow `RecordBatch` from the wire back into discrete [`Fact`] structs.
+///
+/// # Errors
+///
+/// Returns [`MesoError::InvalidWirePayload`] if the batch does not have [`WIRE_COL_COUNT`] columns,
+/// has mismatched Arrow column data types, contains nulls in required columns (`e`, `ident`, `op`),
+/// lacks a primary value, or has more than one non-null value column in a row.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use mesodb_core::wire::{WireBatchBuilder, parse_wire_batch};
+/// use mesodb_core::{Fact, Value};
+///
+/// let mut builder = WireBatchBuilder::new(1);
+/// builder.append(&Fact {
+///     e: 42,
+///     ident: ":item/price".to_string(),
+///     v: Value::Int64(1999),
+///     op: true,
+///     cas_old_v: None,
+///     valid_time: None,
+/// })?;
+/// let batch = builder.finish()?;
+/// let facts = parse_wire_batch(&batch)?;
+/// assert_eq!(facts.len(), 1);
+/// assert_eq!(facts[0].e, 42);
+/// # Ok(())
+/// # }
+/// ```
 pub fn parse_wire_batch(batch: &RecordBatch) -> Result<Vec<Fact>> {
     if batch.num_columns() != WIRE_COL_COUNT {
         return Err(MesoError::InvalidWirePayload(format!(

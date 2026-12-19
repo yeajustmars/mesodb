@@ -1,5 +1,7 @@
 // mesodb-core/src/db.rs
 
+//! Primary [`MesoDb`] database handle, lock-free [`WorldView`] snapshots, and zero-IO [`SpeculativeDb`] forks.
+
 use ahash::{AHashMap, AHashSet};
 use arrow::{array::Array, record_batch::RecordBatch};
 use parking_lot::RwLock;
@@ -495,6 +497,31 @@ impl TxStateReader for WorldViewTxReader<'_> {
     }
 }
 
+/// Embedded bitemporal Datalog database handle supporting concurrent lock-free reads and serialized ACID writes.
+///
+/// Writes are serialized through an internal [`Transactor`] and published via an atomic
+/// [`WorldView`] pointer swap. Background flushing and bitemporal Parquet compaction run on a
+/// dedicated Tokio worker task.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let rt = tokio::runtime::Runtime::new()?;
+/// # rt.block_on(async {
+/// use mesodb_core::{Config, MesoDb, SchemaMap};
+///
+/// let dir = tempfile::tempdir()?;
+/// let db = MesoDb::open(dir.path().join("demo.db"), SchemaMap::new(), Config::embedded())?;
+/// db.transact_edn(r#"[[:db/add 1 :user/name "Alice"]]"#).await?;
+///
+/// let edn = db.query_edn("[:find ?n :where [1 :user/name ?n]]").await?;
+/// assert!(edn.contains("Alice"));
+/// db.shutdown().await?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// # })
+/// # }
+/// ```
 pub struct MesoDb {
     /// Exclusive advisory lock on the database directory; released on drop.
     _dir_lock: DirLock,
@@ -857,6 +884,31 @@ impl MesoDb {
         dirty_map
     }
 
+    /// Opens or creates a [`MesoDb`] instance at `path`, acquiring an exclusive directory lock and spawning the background worker.
+    ///
+    /// Must be called from within an active Tokio runtime context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::DatabaseLocked`] if another process holds the directory lock,
+    /// [`MesoError::Serialization`] if `path` has no parent directory, or [`MesoError::Io`] /
+    /// [`MesoError::Parquet`] / [`MesoError::CorruptedData`] if index or WAL recovery fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let rt = tokio::runtime::Runtime::new()?;
+    /// # rt.block_on(async {
+    /// use mesodb_core::{Config, MesoDb, SchemaMap};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let db = MesoDb::open(dir.path().join("open.db"), SchemaMap::new(), Config::embedded())?;
+    /// db.shutdown().await?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # })
+    /// # }
+    /// ```
     pub fn open<P: AsRef<Path>>(path: P, schema: SchemaMap, config: Config) -> Result<Self> {
         let data_dir = path
             .as_ref()
@@ -1034,7 +1086,7 @@ impl MesoDb {
         })
     }
 
-    /// Returns a lock-free snapshot of the current `WorldView`.
+    /// Returns a lock-free immutable snapshot of the current [`WorldView`].
     pub fn world_view(&self) -> Arc<WorldView> {
         Arc::clone(&self.world_view.read())
     }
@@ -1910,61 +1962,181 @@ impl MesoDb {
 
     /// Takes an IMMUTABLE reference (&self).
     /// Standard transaction using the current system time.
+    /// Executes an atomic transaction of concrete [`Fact`]s using the current system wall-clock time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::TypeMismatch`], [`MesoError::UniqueConstraintViolation`],
+    /// [`MesoError::Serialization`], [`MesoError::Io`], or [`MesoError::Arrow`] if validation or
+    /// persistence fails.
     pub async fn transact(&self, facts: Vec<Fact>) -> Result<TxReport> {
         self.execute(facts, None).await
     }
 
-    /// Transaction that overrides the system time with a custom timestamp.
-    /// Crucial for historical migrations, bitemporal testing, and syncing.
+    /// Executes an atomic transaction of concrete [`Fact`]s at an explicit transaction timestamp `custom_now` (Unix microseconds).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::TypeMismatch`], [`MesoError::UniqueConstraintViolation`],
+    /// [`MesoError::Serialization`], [`MesoError::Io`], or [`MesoError::Arrow`] if validation or
+    /// persistence fails.
     pub async fn transact_at(&self, facts: Vec<Fact>, custom_now: i64) -> Result<TxReport> {
         self.execute(facts, Some(custom_now)).await
     }
 
-    /// Expressive Datomic/XTDB transaction supporting `TempIDs`, Lookup Refs,
-    /// `:db.unique/identity` upserts, CAS (including `nil`), cascading `RetractEntity`,
-    /// and `RetractRange`.
+    /// Executes an atomic transaction of expressive [`TxOp`]s supporting `TempId`s, lookup refs,
+    /// `:db.unique/identity` upserts, CAS (including `None`), cascading `RetractEntity`, and `RetractRange`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::InvalidQuery`], [`MesoError::TypeMismatch`],
+    /// [`MesoError::UniqueConstraintViolation`], [`MesoError::UndefinedAttribute`],
+    /// [`MesoError::Serialization`], [`MesoError::Io`], or [`MesoError::Arrow`] on failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let rt = tokio::runtime::Runtime::new()?;
+    /// # rt.block_on(async {
+    /// use mesodb_core::{Config, EntityRef, MesoDb, SchemaMap, TxOp, TxValue, Value};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let db = MesoDb::open(dir.path().join("ops.db"), SchemaMap::new(), Config::embedded())?;
+    /// let report = db.transact_ops(vec![TxOp::Add {
+    ///     e: EntityRef::TempId("alice".into()),
+    ///     ident: ":user/name".into(),
+    ///     v: TxValue::Literal(Value::String("Alice".into())),
+    ///     valid_time: None,
+    /// }]).await?;
+    /// assert!(report.tempids.contains_key("alice"));
+    /// db.shutdown().await?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # })
+    /// # }
+    /// ```
     pub async fn transact_ops(&self, ops: Vec<TxOp>) -> Result<TxReport> {
         self.execute_ops(ops, None).await
     }
 
-    /// Expressive transaction with a custom transaction timestamp.
+    /// Executes an atomic transaction of expressive [`TxOp`]s at an explicit transaction timestamp `custom_now` (Unix microseconds).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::InvalidQuery`], [`MesoError::TypeMismatch`],
+    /// [`MesoError::UniqueConstraintViolation`], [`MesoError::UndefinedAttribute`],
+    /// [`MesoError::Serialization`], [`MesoError::Io`], or [`MesoError::Arrow`] on failure.
     pub async fn transact_ops_at(&self, ops: Vec<TxOp>, custom_now: i64) -> Result<TxReport> {
         self.execute_ops(ops, Some(custom_now)).await
     }
 
-    /// Parses and executes an EDN transaction string (supporting tempids, lookup refs,
-    /// nested entity maps, `[:db/cas]`, `[:db/retractEntity]`, and `[:db/retractRange]`).
+    /// Parses and executes an atomic EDN transaction string.
+    ///
+    /// Supports tempids, lookup refs, nested entity maps, `[:db/cas]`, `[:db/retractEntity]`,
+    /// and `[:db/retractRange]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Serialization`] if `edn` is malformed, or any validation/persistence
+    /// error returned by [`MesoDb::transact_ops`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let rt = tokio::runtime::Runtime::new()?;
+    /// # rt.block_on(async {
+    /// use mesodb_core::{Config, MesoDb, SchemaMap};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let db = MesoDb::open(dir.path().join("edn.db"), SchemaMap::new(), Config::embedded())?;
+    /// let report = db.transact_edn(r#"[{:db/id "bob" :user/name "Bob"}]"#).await?;
+    /// assert_eq!(report.datoms_written, 1);
+    /// db.shutdown().await?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # })
+    /// # }
+    /// ```
     pub async fn transact_edn(&self, edn: &str) -> Result<TxReport> {
         let ops = parse_transaction_ops(edn)?;
         self.transact_ops(ops).await
     }
 
-    /// Parses and executes an EDN transaction string at a custom transaction timestamp.
+    /// Parses and executes an atomic EDN transaction string at an explicit transaction timestamp `custom_now` (Unix microseconds).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Serialization`] if `edn` is malformed, or any validation/persistence
+    /// error returned by [`MesoDb::transact_ops_at`].
     pub async fn transact_edn_at(&self, edn: &str, custom_now: i64) -> Result<TxReport> {
         let ops = parse_transaction_ops(edn)?;
         self.transact_ops_at(ops, custom_now).await
     }
 
-    /// Zero-IO speculative "what-if" fork against the current immutable `WorldView` snapshot.
-    /// Does not write to WAL, does not lock the transactor, and does not mutate live state.
+    /// Creates a zero-IO speculative "what-if" fork against the current immutable [`WorldView`] snapshot.
+    ///
+    /// Does not write to the WAL, does not lock the transactor, and leaves live database state untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns any planning, type, uniqueness, or CAS validation error that would occur in a live transaction.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let rt = tokio::runtime::Runtime::new()?;
+    /// # rt.block_on(async {
+    /// use mesodb_core::{Config, EntityRef, MesoDb, SchemaMap, TxOp, TxValue, Value};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let db = MesoDb::open(dir.path().join("spec.db"), SchemaMap::new(), Config::embedded())?;
+    /// db.transact_edn(r#"[[:db/add 1 :user/name "Alice"]]"#).await?;
+    ///
+    /// let spec = db.with(vec![TxOp::Add {
+    ///     e: EntityRef::Id(1),
+    ///     ident: ":user/name".into(),
+    ///     v: TxValue::Literal(Value::String("Alicia".into())),
+    ///     valid_time: None,
+    /// }])?;
+    /// assert!(spec.query_edn("[:find ?n :where [1 :user/name ?n]]").await?.contains("Alicia"));
+    /// assert!(db.query_edn("[:find ?n :where [1 :user/name ?n]]").await?.contains("Alice"));
+    /// db.shutdown().await?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # })
+    /// # }
+    /// ```
     pub fn with(&self, ops: Vec<TxOp>) -> Result<SpeculativeDb> {
         let base_view = Arc::clone(&self.world_view.read());
         let now = base_view.next_speculative_timestamp();
         base_view.with_ops(ops, now)
     }
 
+    /// Creates a zero-IO speculative fork against the current [`WorldView`] at an explicit transaction timestamp `custom_now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any planning, type, uniqueness, or CAS validation error that would occur in a live transaction.
     pub fn with_at(&self, ops: Vec<TxOp>, custom_now: i64) -> Result<SpeculativeDb> {
         let base_view = Arc::clone(&self.world_view.read());
         base_view.with_ops(ops, custom_now)
     }
 
-    /// Zero-IO speculative fork from an EDN transaction string.
+    /// Parses an EDN transaction string and evaluates it as a zero-IO speculative fork.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Serialization`] if `edn` is malformed, or any validation error from [`MesoDb::with`].
     pub fn with_edn(&self, edn: &str) -> Result<SpeculativeDb> {
         let ops = parse_transaction_ops(edn)?;
         self.with(ops)
     }
 
-    /// Exposes explicit schema definition to the outside world (backwards-compatible).
+    /// Persists one or more schema attributes using the simplified [`AttributeDefinition`] format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::Serialization`] if WAL persistence fails.
     pub async fn transact_schema(
         &self,
         attributes: Vec<AttributeDefinition>,
@@ -1973,7 +2145,11 @@ impl MesoDb {
         self.transact_schema_full(specs).await
     }
 
-    /// Exposes full schema definition including `UniqueMode::Identity`, `is_component`, and `no_history`.
+    /// Persists one or more fully configured [`AttributeSpec`] definitions (including `UniqueMode::Identity`, `is_component`, and `no_history`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::Serialization`] if WAL persistence fails.
     pub async fn transact_schema_full(
         &self,
         attributes: Vec<AttributeSpec>,
@@ -2143,11 +2319,23 @@ impl MesoDb {
     // STANDARD QUERY API PIPELINE
     // =====================================================================
 
+    /// Executes a Datalog query against the latest [`WorldView`] and returns raw Arrow `RecordBatch`es.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::ParseError`], [`MesoError::InvalidQuery`], [`MesoError::PlanError`],
+    /// [`MesoError::Arrow`], [`MesoError::Parquet`], or [`MesoError::Io`] on failure.
     pub async fn query(&self, query_str: &str) -> Result<Vec<RecordBatch>> {
         self.query_with_options(query_str, QueryOptions::default())
             .await
     }
 
+    /// Executes a Datalog query with explicit [`QueryOptions`] (bitemporal coordinates, rules, inputs, and history mode).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::ParseError`], [`MesoError::InvalidQuery`], [`MesoError::PlanError`],
+    /// [`MesoError::Arrow`], [`MesoError::Parquet`], or [`MesoError::Io`] on failure.
     pub async fn query_with_options(
         &self,
         query_str: &str,
@@ -2157,12 +2345,22 @@ impl MesoDb {
         execute_query_on_view(&view, query_str, options).await
     }
 
-    /// Builds and formats the chosen logical/physical execution plan without executing scans.
+    /// Builds and formats the chosen logical and physical execution plan without executing scans.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::ParseError`], [`MesoError::InvalidQuery`], or [`MesoError::PlanError`]
+    /// if the query or ruleset cannot be parsed or planned.
     pub fn explain(&self, query_str: &str, options: QueryOptions) -> Result<String> {
         let view = Arc::clone(&self.world_view.read());
         explain_query_on_view(&view, query_str, options)
     }
 
+    /// Executes a Datalog query and materializes results as native Rust `HashMap<String, Value>` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query`].
     pub async fn query_native(
         &self,
         query_str: &str,
@@ -2171,6 +2369,11 @@ impl MesoDb {
         formatter::to_native(&batches)
     }
 
+    /// Executes a Datalog query with [`QueryOptions`] and materializes results as native Rust `HashMap<String, Value>` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query_with_options`].
     pub async fn query_native_with_options(
         &self,
         query_str: &str,
@@ -2180,6 +2383,11 @@ impl MesoDb {
         formatter::to_native(&batches)
     }
 
+    /// Executes a Datalog query and serializes results directly to a JSON string.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query_with_options`].
     pub async fn query_json(&self, query_str: &str) -> Result<String> {
         let ast = parser::parse_query(query_str)?;
         let opts = QueryOptions {
@@ -2190,6 +2398,11 @@ impl MesoDb {
         Ok(formatter::to_json_string_for_query(&batches, &ast))
     }
 
+    /// Executes a Datalog query with [`QueryOptions`] and serializes results directly to a JSON string.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query_with_options`].
     pub async fn query_json_with_options(
         &self,
         query_str: &str,
@@ -2201,6 +2414,31 @@ impl MesoDb {
         Ok(formatter::to_json_string_for_query(&batches, &ast))
     }
 
+    /// Executes a Datalog query and serializes results directly to an EDN string.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query_with_options`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let rt = tokio::runtime::Runtime::new()?;
+    /// # rt.block_on(async {
+    /// use mesodb_core::{Config, MesoDb, SchemaMap};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let db = MesoDb::open(dir.path().join("q.db"), SchemaMap::new(), Config::embedded())?;
+    /// db.transact_edn(r#"[[:db/add 1 :user/name "Alice"]]"#).await?;
+    ///
+    /// let edn = db.query_edn("[:find ?n . :where [1 :user/name ?n]]").await?;
+    /// assert_eq!(edn, r#""Alice""#);
+    /// db.shutdown().await?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # })
+    /// # }
+    /// ```
     pub async fn query_edn(&self, query_str: &str) -> Result<String> {
         let ast = parser::parse_query(query_str)?;
         let opts = QueryOptions {
@@ -2211,6 +2449,11 @@ impl MesoDb {
         Ok(formatter::to_edn_string_for_query(&batches, &ast))
     }
 
+    /// Executes a Datalog query with [`QueryOptions`] and serializes results directly to an EDN string.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query_with_options`].
     pub async fn query_edn_with_options(
         &self,
         query_str: &str,
@@ -2226,6 +2469,11 @@ impl MesoDb {
     // HISTORY API PIPELINE
     // =====================================================================
 
+    /// Executes a full-history Datalog query (returning both assertions and retractions) as Arrow `RecordBatch`es.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query_with_options`].
     pub async fn history(&self, query_str: &str) -> Result<Vec<RecordBatch>> {
         self.query_with_options(
             query_str,
@@ -2237,6 +2485,11 @@ impl MesoDb {
         .await
     }
 
+    /// Executes a full-history Datalog query and materializes results as native Rust `HashMap<String, Value>` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::history`].
     pub async fn history_native(
         &self,
         query_str: &str,
@@ -2245,6 +2498,11 @@ impl MesoDb {
         formatter::to_native(&batches)
     }
 
+    /// Executes a full-history Datalog query and serializes results directly to a JSON string.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query_with_options`].
     pub async fn history_json(&self, query_str: &str) -> Result<String> {
         let ast = parser::parse_query(query_str)?;
         let opts = QueryOptions {
@@ -2256,6 +2514,11 @@ impl MesoDb {
         Ok(formatter::to_json_string_for_query(&batches, &ast))
     }
 
+    /// Executes a full-history Datalog query and serializes results directly to an EDN string.
+    ///
+    /// # Errors
+    ///
+    /// Returns any query parsing, planning, or execution error from [`MesoDb::query_with_options`].
     pub async fn history_edn(&self, query_str: &str) -> Result<String> {
         let ast = parser::parse_query(query_str)?;
         let opts = QueryOptions {
@@ -2267,7 +2530,12 @@ impl MesoDb {
         Ok(formatter::to_edn_string_for_query(&batches, &ast))
     }
 
-    /// Forces all pending RAM batches to flush to disk and updates all Tier-1 quartet indexes + `BitmapStore`.
+    /// Flushes all pending RAM batches to Parquet and updates all Tier-1 quartet `B+Tree` indexes and [`BitmapStore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Serialization`] if the background worker has disconnected, or any
+    /// [`MesoError::Io`] / [`MesoError::Parquet`] / [`MesoError::Arrow`] error encountered during flush.
     pub async fn flush(&self) -> Result<()> {
         let payload = self.seal_pending_flush()?;
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -2284,7 +2552,12 @@ impl MesoDb {
             .map_err(|_| MesoError::Serialization("Background flush aborted".into()))?
     }
 
-    /// Flushes any pending RAM batches and runs Option A bitemporal compaction on Parquet files.
+    /// Flushes pending RAM batches and runs bitemporal compaction across volatile and compacted Parquet files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Serialization`] if the background worker has disconnected, or any
+    /// [`MesoError::Io`] / [`MesoError::Parquet`] / [`MesoError::Arrow`] error encountered during compaction.
     pub async fn compact(&self) -> Result<()> {
         self.flush().await?;
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -2299,6 +2572,10 @@ impl MesoDb {
     }
 
     /// Flushes all pending data and cleanly terminates the background worker and WAL flusher.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error encountered while flushing pending RAM batches prior to shutdown.
     pub async fn shutdown(&self) -> Result<()> {
         self.flush().await?;
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -2361,9 +2638,36 @@ impl MesoDb {
         memtable.finish()
     }
 
-    /// Physically erases all traces of `entity_id` (and incoming references pointing to it)
-    /// across every storage tier: WAL, Transactor indices, Quartet B+Trees, `BitmapStore`,
-    /// `now_vt.idx`, and Parquet files (including retraction sidecars).
+    /// Physically erases all traces of `entity_id` (and incoming references pointing to it) across every storage tier.
+    ///
+    /// Scrubs the WAL, in-memory [`Transactor`] validation indexes, Tier-1 quartet `B+Tree`s,
+    /// [`BitmapStore`], `now_vt.idx`, and all Parquet files (including retraction sidecars).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Serialization`] if the background worker has disconnected, or any
+    /// [`MesoError::Io`] / [`MesoError::Parquet`] / [`MesoError::Arrow`] error encountered during scrubbing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let rt = tokio::runtime::Runtime::new()?;
+    /// # rt.block_on(async {
+    /// use mesodb_core::{Config, MesoDb, SchemaMap};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let db = MesoDb::open(dir.path().join("evict.db"), SchemaMap::new(), Config::embedded())?;
+    /// db.transact_edn(r#"[[:db/add 1 :user/name "Alice"]]"#).await?;
+    /// db.evict(1).await?;
+    ///
+    /// let edn = db.query_edn("[:find ?n :where [1 :user/name ?n]]").await?;
+    /// assert_eq!(edn, "[]");
+    /// db.shutdown().await?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # })
+    /// # }
+    /// ```
     pub async fn evict(&self, entity_id: EntityId) -> Result<()> {
         self.flush().await?;
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -2403,36 +2707,85 @@ impl MesoDb {
     }
 }
 
-/// Zero-IO speculative database fork produced by `MesoDb::with()` or `SpeculativeDb::with()`.
+/// Zero-IO speculative database fork produced by [`MesoDb::with`] or [`SpeculativeDb::with`].
+///
+/// Queries executed against a [`SpeculativeDb`] observe the speculative transaction layered over
+/// the parent [`WorldView`] without affecting the live database or writing to disk.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let rt = tokio::runtime::Runtime::new()?;
+/// # rt.block_on(async {
+/// use mesodb_core::{Config, MesoDb, SchemaMap};
+///
+/// let dir = tempfile::tempdir()?;
+/// let db = MesoDb::open(dir.path().join("fork.db"), SchemaMap::new(), Config::embedded())?;
+/// let spec = db.with_edn(r#"[[:db/add 1 :user/name "Speculative"]]"#)?;
+///
+/// let edn = spec.query_edn("[:find ?n . :where [1 :user/name ?n]]").await?;
+/// assert_eq!(edn, r#""Speculative""#);
+/// db.shutdown().await?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// # })
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct SpeculativeDb {
+    /// Immutable speculative [`WorldView`] containing the forked `RamOverlay` and `ram_batches`.
     pub view: Arc<WorldView>,
+    /// Transaction report generated for the speculative transaction.
     pub tx_report: TxReport,
 }
 
 impl SpeculativeDb {
     /// Chains another zero-IO speculative transaction on top of this speculative snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns any planning, type, uniqueness, or CAS validation error that would occur in a live transaction.
     pub fn with(&self, ops: Vec<TxOp>) -> Result<SpeculativeDb> {
         let now = self.view.next_speculative_timestamp();
         self.view.with_ops(ops, now)
     }
 
-    /// Chains a zero-IO speculative transaction at an explicit transaction timestamp.
+    /// Chains a zero-IO speculative transaction at an explicit transaction timestamp `custom_now` (Unix microseconds).
+    ///
+    /// # Errors
+    ///
+    /// Returns any planning, type, uniqueness, or CAS validation error that would occur in a live transaction.
     pub fn with_at(&self, ops: Vec<TxOp>, custom_now: i64) -> Result<SpeculativeDb> {
         self.view.with_ops(ops, custom_now)
     }
 
     /// Chains a zero-IO speculative EDN transaction on top of this speculative snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Serialization`] if `edn` is malformed, or any validation error from [`SpeculativeDb::with`].
     pub fn with_edn(&self, edn: &str) -> Result<SpeculativeDb> {
         let ops = parse_transaction_ops(edn)?;
         self.with(ops)
     }
 
+    /// Executes a Datalog query against this speculative snapshot and returns Arrow `RecordBatch`es.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::ParseError`], [`MesoError::InvalidQuery`], [`MesoError::PlanError`],
+    /// [`MesoError::Arrow`], [`MesoError::Parquet`], or [`MesoError::Io`] on failure.
     pub async fn query(&self, query_str: &str) -> Result<Vec<RecordBatch>> {
         self.query_with_options(query_str, QueryOptions::default())
             .await
     }
 
+    /// Executes a Datalog query against this speculative snapshot with explicit [`QueryOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::ParseError`], [`MesoError::InvalidQuery`], [`MesoError::PlanError`],
+    /// [`MesoError::Arrow`], [`MesoError::Parquet`], or [`MesoError::Io`] on failure.
     pub async fn query_with_options(
         &self,
         query_str: &str,
@@ -2441,11 +2794,21 @@ impl SpeculativeDb {
         execute_query_on_view(&self.view, query_str, options).await
     }
 
-    /// Builds and formats the chosen logical/physical execution plan without executing scans.
+    /// Builds and formats the logical and physical execution plan against this speculative snapshot without executing scans.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::ParseError`], [`MesoError::InvalidQuery`], or [`MesoError::PlanError`]
+    /// if the query or ruleset cannot be parsed or planned.
     pub fn explain(&self, query_str: &str, options: QueryOptions) -> Result<String> {
         explain_query_on_view(&self.view, query_str, options)
     }
 
+    /// Executes a Datalog query against this speculative snapshot and returns native Rust `HashMap<String, Value>` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query`].
     pub async fn query_native(
         &self,
         query_str: &str,
@@ -2454,6 +2817,11 @@ impl SpeculativeDb {
         formatter::to_native(&batches)
     }
 
+    /// Executes a Datalog query with [`QueryOptions`] against this speculative snapshot and returns native Rust rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query_with_options`].
     pub async fn query_native_with_options(
         &self,
         query_str: &str,
@@ -2463,6 +2831,11 @@ impl SpeculativeDb {
         formatter::to_native(&batches)
     }
 
+    /// Executes a Datalog query against this speculative snapshot and serializes results to JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query_with_options`].
     pub async fn query_json(&self, query_str: &str) -> Result<String> {
         let ast = parser::parse_query(query_str)?;
         let opts = QueryOptions {
@@ -2473,6 +2846,11 @@ impl SpeculativeDb {
         Ok(formatter::to_json_string_for_query(&batches, &ast))
     }
 
+    /// Executes a Datalog query with [`QueryOptions`] against this speculative snapshot and serializes results to JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query_with_options`].
     pub async fn query_json_with_options(
         &self,
         query_str: &str,
@@ -2484,6 +2862,11 @@ impl SpeculativeDb {
         Ok(formatter::to_json_string_for_query(&batches, &ast))
     }
 
+    /// Executes a Datalog query against this speculative snapshot and serializes results to EDN.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query_with_options`].
     pub async fn query_edn(&self, query_str: &str) -> Result<String> {
         let ast = parser::parse_query(query_str)?;
         let opts = QueryOptions {
@@ -2494,6 +2877,11 @@ impl SpeculativeDb {
         Ok(formatter::to_edn_string_for_query(&batches, &ast))
     }
 
+    /// Executes a Datalog query with [`QueryOptions`] against this speculative snapshot and serializes results to EDN.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query_with_options`].
     pub async fn query_edn_with_options(
         &self,
         query_str: &str,
@@ -2505,6 +2893,11 @@ impl SpeculativeDb {
         Ok(formatter::to_edn_string_for_query(&batches, &ast))
     }
 
+    /// Executes a full-history Datalog query against this speculative snapshot and returns Arrow `RecordBatch`es.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query_with_options`].
     pub async fn history(&self, query_str: &str) -> Result<Vec<RecordBatch>> {
         self.query_with_options(
             query_str,
@@ -2516,6 +2909,11 @@ impl SpeculativeDb {
         .await
     }
 
+    /// Executes a full-history Datalog query against this speculative snapshot and returns native Rust rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::history`].
     pub async fn history_native(
         &self,
         query_str: &str,
@@ -2524,6 +2922,11 @@ impl SpeculativeDb {
         formatter::to_native(&batches)
     }
 
+    /// Executes a full-history Datalog query against this speculative snapshot and serializes results to JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query_with_options`].
     pub async fn history_json(&self, query_str: &str) -> Result<String> {
         let ast = parser::parse_query(query_str)?;
         let opts = QueryOptions {
@@ -2535,6 +2938,11 @@ impl SpeculativeDb {
         Ok(formatter::to_json_string_for_query(&batches, &ast))
     }
 
+    /// Executes a full-history Datalog query against this speculative snapshot and serializes results to EDN.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`SpeculativeDb::query_with_options`].
     pub async fn history_edn(&self, query_str: &str) -> Result<String> {
         let ast = parser::parse_query(query_str)?;
         let opts = QueryOptions {
@@ -2547,27 +2955,50 @@ impl SpeculativeDb {
     }
 }
 
+/// Immutable, point-in-time MVCC snapshot of all live RAM batches, persisted Parquet manifests,
+/// Tier-1 covering `B+Tree` snapshots, bitmaps, and schema metadata.
 pub struct WorldView {
+    /// Unflushed in-memory transaction batches paired with their transaction IDs.
     pub ram_batches: Arc<Vec<(u64, RecordBatch)>>,
+    /// Paths to compacted bitemporal Parquet files visible in this snapshot.
     pub compacted_files: Arc<Vec<PathBuf>>,
+    /// Paths to uncompacted volatile Parquet part files visible in this snapshot.
     pub volatile_files: Arc<Vec<PathBuf>>,
+    /// Pre-opened Parquet footer metadata cache for `compacted_files`.
     pub compacted_meta: Arc<Vec<CachedParquetFile>>,
+    /// Pre-opened Parquet footer metadata cache for `volatile_files`.
     pub volatile_meta: Arc<Vec<CachedParquetFile>>,
+    /// Root filesystem directory containing the database files.
     pub data_dir: PathBuf,
+    /// Schema active at this snapshot.
     pub schema: Arc<SchemaMap>,
+    /// Versioned schema timeline active at this snapshot.
     pub timeline: Arc<SchemaTimeline>,
+    /// Immutable Tier-1 `EAVT` `B+Tree` snapshot.
     pub eavt_index: Arc<EavtSnapshot>,
+    /// Immutable Tier-1 `AEVT` `B+Tree` snapshot.
     pub aevt_index: Arc<AevtSnapshot>,
+    /// Immutable Tier-1 `AVET` `B+Tree` snapshot.
     pub avet_index: Arc<AvetSnapshot>,
+    /// Immutable Tier-1 `VAET` `B+Tree` snapshot.
     pub vaet_index: Arc<VaetSnapshot>,
+    /// Immutable Tier-1 [`BitmapSnapshot`] for value-to-entity bitmap lookups.
     pub bitmap_index: Arc<BitmapSnapshot>,
+    /// In-memory `Now` index overlay merging uncommitted `ram_batches` over persisted snapshots.
     pub ram_overlay: Arc<RamOverlay>,
+    /// Map of attribute IDs to entity IDs modified in `ram_batches`.
     pub dirty_entities: Arc<AHashMap<AttributeId, AHashSet<EntityId>>>,
+    /// Persisted valid-time watermarks for `Now` index entries on disk.
     pub persisted_now_vt: Arc<NowVtTracker>,
+    /// Next transaction ID that would be assigned after this snapshot.
     pub next_tx_id: u64,
+    /// Next auto-allocated entity ID after this snapshot.
     pub next_entity_id: u64,
+    /// Highest transaction timestamp observed in this snapshot (Unix microseconds).
     pub last_tx_time: i64,
+    /// Whether JIT schema creation is enabled for speculative transactions forked from this view.
     pub allow_jit_schema: bool,
+    /// Lazily populated cache of compressed sparse row ([`CsrGraph`]) adjacency indexes per attribute.
     pub csr_cache: RwLock<AHashMap<AttributeId, Arc<CsrGraph>>>,
 }
 
@@ -2600,11 +3031,17 @@ impl Clone for WorldView {
 }
 
 impl WorldView {
+    /// Returns a cached [`CsrGraph`] for attribute `a` if already built on this snapshot.
     #[inline]
     pub fn get_cached_csr(&self, a: AttributeId) -> Option<Arc<CsrGraph>> {
         self.csr_cache.read().get(&a).cloned()
     }
 
+    /// Returns the cached [`CsrGraph`] for attribute `a`, building and caching it on first access.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if scanning the underlying indexes fails.
     pub fn get_or_build_csr(&self, a: AttributeId, is_many: bool) -> Result<Arc<CsrGraph>> {
         if let Some(cached) = self.csr_cache.read().get(&a) {
             return Ok(Arc::clone(cached));
@@ -2626,7 +3063,11 @@ impl WorldView {
         current_unix_micros().max(self.last_tx_time.saturating_add(1))
     }
 
-    /// Applies `ops` purely in memory against `self` with zero WAL/disk I/O and returns a `SpeculativeDb`.
+    /// Applies `ops` purely in memory against `self` with zero WAL or disk I/O and returns a [`SpeculativeDb`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any planning, type, uniqueness, CAS, or Arrow batch construction error.
     pub fn with_ops(&self, ops: Vec<TxOp>, now: i64) -> Result<SpeculativeDb> {
         let reader = WorldViewTxReader::from_view(self)?;
         let ctx = TxPlanContext {
@@ -2688,6 +3129,11 @@ impl WorldView {
         })
     }
 
+    /// Returns the live `Now` [`RoaringTreemap`] of entities holding `(a, v)`, merging persisted bitmaps with `ram_overlay`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `bitmap_index` fails.
     pub fn now_bitmap_for(
         &self,
         a: AttributeId,
@@ -2767,6 +3213,11 @@ impl WorldView {
         Ok(treemap)
     }
 
+    /// Looks up the current `Now` value for a [`Cardinality::One`] `(e, a)` pair across `ram_overlay` and `eavt_index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `eavt_index` fails.
     pub fn now_get_one(&self, e: EntityId, a: AttributeId) -> Result<Option<Value>> {
         if self.ram_overlay.eavt.is_empty() {
             return self.eavt_index.get_one(e, a);
@@ -2778,6 +3229,11 @@ impl WorldView {
         }
     }
 
+    /// Looks up all current `Now` values for a [`Cardinality::Many`] `(e, a)` pair across `ram_overlay` and `eavt_index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `eavt_index` fails.
     pub fn now_get_many(&self, e: EntityId, a: AttributeId) -> Result<Vec<Value>> {
         if self.ram_overlay.eavt.is_empty() {
             return self.eavt_index.get_many(e, a);
@@ -2796,6 +3252,11 @@ impl WorldView {
         Ok(set.into_iter().collect())
     }
 
+    /// Scans all current `Now` `(attribute, value)` pairs for entity `e` across `ram_overlay` and `eavt_index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `eavt_index` fails.
     pub fn now_scan_entity(&self, e: EntityId) -> Result<Vec<(AttributeId, Value)>> {
         if self.ram_overlay.eavt.is_empty() {
             return self.eavt_index.scan_entity(e);
@@ -2828,6 +3289,11 @@ impl WorldView {
         Ok(merged.into_iter().map(|((a, _), v)| (a, v)).collect())
     }
 
+    /// Scans all current `Now` `(entity, value)` pairs for attribute `a` over the inclusive entity range `start_e..=end_e`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `eavt_index` fails.
     pub fn now_range_scan_entities(
         &self,
         start_e: EntityId,
@@ -2866,6 +3332,11 @@ impl WorldView {
         Ok(merged.into_iter().map(|((e, _), v)| (e, v)).collect())
     }
 
+    /// Returns all sorted entity IDs currently holding exact `(a, v)` across `avet_index` and `ram_overlay`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `avet_index` fails.
     pub fn now_get_avet_exact(&self, a: AttributeId, v: &Value) -> Result<Vec<EntityId>> {
         let mut disk_vec = self.avet_index.get_exact(a, v)?;
         if self.ram_overlay.avet.is_empty() && self.ram_overlay.eavt.is_empty() {
@@ -2931,6 +3402,11 @@ impl WorldView {
         Ok(out)
     }
 
+    /// Scans all current `Now` `(entity, value)` pairs for attribute `a` whose encoded sort keys fall in `v_min..=v_max`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `avet_index` fails.
     pub fn now_range_scan_avet(
         &self,
         a: AttributeId,
@@ -2979,6 +3455,11 @@ impl WorldView {
         Ok(merged.into_iter().map(|((_, _, e), v)| (e, v)).collect())
     }
 
+    /// Populates `out` with sorted source entity IDs referencing `target_e` via attribute `a`, merging `vaet_index` and `ram_overlay`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `vaet_index` fails.
     pub fn now_fill_reverse_refs(
         &self,
         target_e: EntityId,
@@ -3058,6 +3539,11 @@ impl WorldView {
         Ok(())
     }
 
+    /// Returns sorted source entity IDs referencing `target_e` via attribute `a`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `vaet_index` fails.
     pub fn now_get_reverse_refs(
         &self,
         target_e: EntityId,
@@ -3068,8 +3554,12 @@ impl WorldView {
         Ok(out)
     }
 
-    /// Returns all `(source_e, attr_id)` incoming references pointing to `target_e`
+    /// Returns all `(source_e, attr_id)` incoming references pointing to `target_e`,
     /// merged across persisted `vaet_index` and live `ram_overlay`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading `vaet_index` fails.
     pub fn now_get_all_reverse_refs(
         &self,
         target_e: EntityId,
@@ -3111,22 +3601,34 @@ impl WorldView {
     }
 }
 
+/// Output serialization format requested for query execution and Pull rendering.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum OutputFormat {
+    /// Raw Apache Arrow `RecordBatch`es.
     #[default]
     Arrow,
+    /// Extensible Data Notation (EDN) string output.
     Edn,
+    /// Tabular text output.
     Tabular,
+    /// JSON string output.
     Json,
 }
 
+/// External `:in` parameter binding supplied to a Datalog query via [`QueryOptions::inputs`].
 #[derive(Clone)]
 pub enum QueryInput {
+    /// Single scalar value bound to `?var`.
     Scalar(Value),
+    /// Collection of values bound to `[?var ...]`.
     Collection(Vec<Value>),
+    /// Fixed-arity tuple bound to `[?a ?b]`.
     Tuple(Vec<Value>),
+    /// Relation (table of rows) bound to `[[?a ?b] ...]`.
     Relation(Vec<Vec<Value>>),
+    /// Datalog ruleset source string bound to `%`.
     Rules(String),
+    /// Additional [`WorldView`] database source bound to `$db` for multi-database queries.
     Database(Arc<WorldView>),
 }
 
@@ -3160,36 +3662,57 @@ impl PartialEq for QueryInput {
     }
 }
 
+/// Execution options controlling bitemporal time-travel coordinates, rules, external inputs, and output formatting.
 #[derive(Debug, Default, Clone)]
 pub struct QueryOptions {
-    pub as_of: Option<i64>,         // Valid-time coordinate
-    pub as_of_tx: Option<u64>,      // Transaction-ID coordinate (2D bitemporal)
-    pub as_of_tx_time: Option<i64>, // Transaction-timestamp coordinate (2D bitemporal)
+    /// Valid-time coordinate in Unix microseconds (`None` queries the current `Now` state).
+    pub as_of: Option<i64>,
+    /// Transaction-ID coordinate for 2D bitemporal time travel.
+    pub as_of_tx: Option<u64>,
+    /// Transaction-timestamp coordinate (Unix microseconds) for 2D bitemporal time travel.
+    pub as_of_tx_time: Option<i64>,
+    /// Target output representation for Pull and formatted query pipelines.
     pub format: OutputFormat,
+    /// Optional Datalog ruleset string made available to rule invocations.
     pub rules: Option<String>,
+    /// When `true`, scans complete bitemporal history (both assertions and retractions).
     pub history: bool,
+    /// Positional `:in` parameter bindings matching the query's `:in` clause.
     pub inputs: Vec<QueryInput>,
 }
 
+/// Simplified attribute schema definition accepted by [`MesoDb::transact_schema`].
 #[derive(Debug, Clone)]
 pub struct AttributeDefinition {
+    /// Namespaced keyword identifier (e.g., `":user/name"`).
     pub ident: String,
+    /// Declared [`ValueType`].
     pub value_type: ValueType,
+    /// When `true`, maps to [`UniqueMode::Value`].
     pub is_unique: bool,
+    /// Single-valued (`One`) or multi-valued (`Many`) cardinality.
     pub cardinality: Cardinality,
 }
 
+/// Full builder-friendly attribute schema specification accepted by [`MesoDb::transact_schema_full`].
 #[derive(Debug, Clone)]
 pub struct AttributeSpec {
+    /// Namespaced keyword identifier (e.g., `":user/email"`).
     pub ident: String,
+    /// Declared [`ValueType`].
     pub value_type: ValueType,
+    /// Uniqueness mode (`None`, `Value`, or `Identity`).
     pub unique: UniqueMode,
+    /// Single-valued (`One`) or multi-valued (`Many`) cardinality.
     pub cardinality: Cardinality,
+    /// Whether this `Ref` attribute owns child component entities.
     pub is_component: bool,
+    /// Whether historical versions of this attribute may be omitted during compaction.
     pub no_history: bool,
 }
 
 impl AttributeSpec {
+    /// Creates a new [`AttributeSpec`] with [`Cardinality::One`], [`UniqueMode::None`], `is_component = false`, and `no_history = false`.
     pub fn new(ident: impl Into<String>, value_type: ValueType) -> Self {
         Self {
             ident: ident.into(),
@@ -3201,24 +3724,28 @@ impl AttributeSpec {
         }
     }
 
+    /// Sets the [`UniqueMode`] constraint for this attribute specification.
     #[must_use]
     pub fn unique(mut self, unique: UniqueMode) -> Self {
         self.unique = unique;
         self
     }
 
+    /// Sets the [`Cardinality`] for this attribute specification.
     #[must_use]
     pub fn cardinality(mut self, cardinality: Cardinality) -> Self {
         self.cardinality = cardinality;
         self
     }
 
+    /// Marks whether this [`ValueType::Ref`] attribute owns child component entities.
     #[must_use]
     pub fn is_component(mut self, is_component: bool) -> Self {
         self.is_component = is_component;
         self
     }
 
+    /// Marks whether historical versions of this attribute may be omitted during compaction.
     #[must_use]
     pub fn no_history(mut self, no_history: bool) -> Self {
         self.no_history = no_history;

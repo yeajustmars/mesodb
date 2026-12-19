@@ -1,5 +1,7 @@
 // mesodb-core/src/config.rs
 
+//! Configuration presets and TOML loaders for `MesoDB` storage and background compaction.
+
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
@@ -11,61 +13,89 @@ mod tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
+/// Operational resource profile selecting default memory, WAL sync, and compaction limits.
 pub enum Profile {
-    /// Strict low-memory profile (<50MB heap target) for embedded, `IoT`, or resource-constrained sidecars.
+    /// Strict low-memory profile (under 50 MB heap target) for embedded, `IoT`, or resource-constrained sidecars.
     Embedded,
-    /// Balanced default profile suitable for standard cloud services (64MB `MemTable` buffer).
+    /// Balanced default profile suitable for standard cloud services (64 MB `MemTable` buffer).
     #[default]
     Balanced,
-    /// High-throughput profile for dedicated database servers with abundant RAM (512MB `MemTable`, multi-threaded workers).
+    /// High-throughput profile for dedicated database servers with abundant RAM (512 MB `MemTable`, multi-threaded workers).
     Server,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
+/// Top-level database configuration combining storage and background compaction settings.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use mesodb_core::Config;
+///
+/// let cfg = Config::from_toml(r#"
+/// [storage]
+/// memtable_max_rows = 25000
+/// wal_sync_mode = "background"
+///
+/// [compactor]
+/// worker_threads = 4
+/// "#)?;
+/// assert_eq!(cfg.storage.memtable_max_rows, 25_000);
+/// assert_eq!(cfg.compactor.worker_threads, 4);
+/// # Ok(())
+/// # }
+/// ```
 pub struct Config {
+    /// Storage, `MemTable` sealing, WAL durability, and JIT schema settings.
     pub storage: StorageConfig,
+    /// Background Parquet compaction and write backpressure settings.
     pub compactor: CompactorConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
+/// Write-ahead log durability mode controlling when writes are synced to physical disk.
 pub enum WalSyncMode {
-    /// Forces an OS-level fsync after every single transaction.
-    /// Maximum ACID compliance (zero data loss on power failure), but limits write throughput.
+    /// Forces an OS-level `fsync` after every single transaction.
+    ///
+    /// Maximizes ACID durability (zero data loss on power failure) at the cost of lower write throughput.
     #[default]
     Strict,
-    /// Writes to the WAL but lets the OS determine when to actually sync to disk.
-    /// Massive write throughput gains, at the risk of losing milliseconds of data on hard kernel panic.
+    /// Appends to the WAL and lets the OS flush dirty pages asynchronously.
+    ///
+    /// Substantially increases write throughput while risking loss of recent milliseconds of writes on a hard kernel panic.
     Background,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+/// Storage engine parameters governing `MemTable` flush thresholds, WAL sync, and JIT schema.
 pub struct StorageConfig {
-    /// How many datoms the active `MemTable` can hold before it is sealed
-    /// and a new `WorldView` is published.
+    /// Maximum number of datoms held in pending RAM batches before sealing and flushing to disk.
     pub memtable_max_rows: usize,
 
-    /// The maximum size in bytes the `MemTable` can reach before being sealed.
-    /// This prevents out-of-memory errors on very wide schemas or large string insertions.
+    /// Maximum size in bytes of pending RAM batches before sealing and flushing to disk.
+    ///
+    /// Prevents out-of-memory conditions on wide schemas or large string/binary payloads.
     pub memtable_max_bytes: usize,
 
-    /// How aggressively the Write-Ahead Log syncs to physical disk.
+    /// Durability mode controlling how aggressively the Write-Ahead Log syncs to disk.
     pub wal_sync_mode: WalSyncMode,
 
-    /// Allow JIT schema creation during transactions.
+    /// Enables automatic just-in-time (JIT) attribute creation when a transaction references an undefined attribute.
     pub allow_jit_schema: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+/// Background Parquet compactor concurrency and backpressure configuration.
 pub struct CompactorConfig {
-    /// Number of background threads dedicated to Parquet merging and interval closing.
+    /// Number of background worker threads dedicated to Parquet merging and interval closing.
     pub worker_threads: usize,
 
-    /// If this many sealed `MemTables` are waiting in RAM to be written to disk,
-    /// the Transactor will experience backpressure and block new writes to prevent OOM errors.
+    /// Maximum number of uncompacted volatile files or queued flush batches before applying write backpressure.
     pub backpressure_threshold: usize,
 }
 
@@ -82,6 +112,7 @@ impl Default for CompactorConfig {
 }
 
 impl StorageConfig {
+    /// Builds a [`StorageConfig`] preset tailored to `profile`.
     pub fn for_profile(profile: Profile) -> Self {
         match profile {
             Profile::Embedded => Self {
@@ -107,6 +138,7 @@ impl StorageConfig {
 }
 
 impl CompactorConfig {
+    /// Builds a [`CompactorConfig`] preset tailored to `profile`.
     pub fn for_profile(profile: Profile) -> Self {
         match profile {
             Profile::Embedded => Self {
@@ -126,7 +158,7 @@ impl CompactorConfig {
 }
 
 impl Config {
-    /// Generates a configuration preset for a specific operational target profile.
+    /// Generates a [`Config`] preset for the given operational [`Profile`].
     pub fn for_profile(profile: Profile) -> Self {
         Self {
             storage: StorageConfig::for_profile(profile),
@@ -134,23 +166,27 @@ impl Config {
         }
     }
 
-    /// Convenience shortcut for embedded/low-memory environments (<50MB heap target).
+    /// Returns the low-memory [`Profile::Embedded`] preset (under 50 MB heap target).
     pub fn embedded() -> Self {
         Self::for_profile(Profile::Embedded)
     }
 
-    /// Convenience shortcut for balanced default cloud deployments.
+    /// Returns the default [`Profile::Balanced`] preset for general-purpose cloud workloads.
     pub fn balanced() -> Self {
         Self::for_profile(Profile::Balanced)
     }
 
-    /// Convenience shortcut for high-throughput server deployments with abundant RAM.
+    /// Returns the high-throughput [`Profile::Server`] preset for dedicated database hosts.
     pub fn server() -> Self {
         Self::for_profile(Profile::Server)
     }
 
-    /// Loads a configuration from a TOML file path.
-    /// If the file does not exist, it falls back to the Default configuration.
+    /// Loads a [`Config`] from a TOML file at `path`, falling back to [`Config::default`] if the file does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] if the file exists but cannot be read, or [`MesoError::Serialization`]
+    /// if its contents are not valid TOML.
     pub fn load_or_default<P: AsRef<Path>>(path: P) -> Result<Self, MesoError> {
         let p = path.as_ref();
         if !p.exists() {
@@ -161,7 +197,11 @@ impl Config {
         Self::from_toml(&contents)
     }
 
-    /// Loads configuration directly from a TOML string (useful for tests and benchmarks).
+    /// Parses a [`Config`] directly from a TOML string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Serialization`] if `s` cannot be deserialized into a [`Config`].
     pub fn from_toml(s: &str) -> Result<Self, MesoError> {
         toml::from_str(s).map_err(|e| MesoError::Serialization(format!("TOML Parse Error: {e}")))
     }

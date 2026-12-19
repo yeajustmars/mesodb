@@ -1,5 +1,7 @@
 // mesodb-core/src/transactor.rs
 
+//! Single-writer [`crate::transactor::Transactor`], transaction operation types, and atomic two-pass transaction planner.
+
 use ahash::{AHashMap, AHashSet};
 use arrow::record_batch::RecordBatch;
 use std::{
@@ -31,12 +33,17 @@ use crate::{
 #[path = "transactor_tests.rs"]
 mod tests;
 
+/// Lowest entity ID automatically allocated for unbound `TempId` references.
 pub const MIN_AUTO_ENTITY_ID: u64 = 1_000_000;
 
+/// Reference to an entity in a [`TxOp`], resolved during transaction planning.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EntityRef {
-    Id(EntityId),                  // Concrete u64 entity ID (0 = current reified tx entity)
-    TempId(String),                // String tempid ("alice") or negative int ("-1")
+    /// Concrete [`EntityId`] (`0` resolves to the current reified transaction entity ID).
+    Id(EntityId), // Concrete u64 entity ID (0 = current reified tx entity)
+    /// Symbolic temporary ID (e.g., `"alice"` or `"-1"`) allocated or upserted during planning.
+    TempId(String), // String tempid ("alice") or negative int ("-1")
+    /// Unique attribute lookup ref (`[:attr value]`) resolved against live database state.
     LookupRef(String, Box<Value>), // [:user/email "alice@example.com"]
 }
 
@@ -46,9 +53,12 @@ impl From<EntityId> for EntityRef {
     }
 }
 
+/// Value operand in [`TxOp::Add`] or [`TxOp::Retract`], supporting either literals or entity references.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TxValue {
+    /// Concrete typed [`Value`].
     Literal(Value),
+    /// [`EntityRef`] (including `TempId` or `LookupRef`) resolved to a [`Value::Ref`] for reference attributes.
     Ref(EntityRef), // Allows TempIds or LookupRefs in Value position for ValueType::Ref attributes
 }
 
@@ -64,46 +74,78 @@ impl From<EntityRef> for TxValue {
     }
 }
 
+/// Expressive atomic transaction operation supported by [`crate::MesoDb::transact_ops`] and [`Transactor::transact_ops`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum TxOp {
+    /// Asserts `(e, ident, v)` at `valid_time` (or transaction time if `None`).
     Add {
+        /// Target entity reference.
         e: EntityRef,
+        /// Attribute keyword identifier.
         ident: String,
+        /// Value or entity reference to assert.
         v: TxValue,
+        /// Optional valid-time timestamp in Unix microseconds; defaults to transaction time.
         valid_time: Option<i64>,
     },
+    /// Retracts `(e, ident, v)` at `valid_time` (or transaction time if `None`).
     Retract {
+        /// Target entity reference.
         e: EntityRef,
+        /// Attribute keyword identifier.
         ident: String,
+        /// Value or entity reference to retract.
         v: TxValue,
+        /// Optional valid-time timestamp in Unix microseconds; defaults to transaction time.
         valid_time: Option<i64>,
     },
+    /// Compare-and-swap: asserts `new_v` only if the current value at `valid_time` equals `old_v` (`None` requires absence).
     Cas {
+        /// Target entity reference.
         e: EntityRef,
+        /// Attribute keyword identifier.
         ident: String,
+        /// Expected existing value, or `None` to require that the attribute is currently unset.
         old_v: Option<Value>,
+        /// Replacement value to assert if the check succeeds.
         new_v: Value,
+        /// Optional valid-time timestamp in Unix microseconds; defaults to transaction time.
         valid_time: Option<i64>,
     },
+    /// Retracts all forward attributes, incoming `Ref` edges, and recursive `is_component` child entities of `e`.
     RetractEntity {
+        /// Root entity reference to retract.
         e: EntityRef,
+        /// Optional valid-time timestamp in Unix microseconds; defaults to transaction time.
         valid_time: Option<i64>,
     },
+    /// Retracts all values of `(e, ident)` over the half-open valid-time interval `[valid_from, valid_to)`.
     RetractRange {
+        /// Target entity reference.
         e: EntityRef,
+        /// Attribute keyword identifier.
         ident: String,
+        /// Inclusive start of the valid-time retraction window (Unix microseconds).
         valid_from: i64,
+        /// Exclusive end of the valid-time retraction window (Unix microseconds).
         valid_to: i64,
     },
 }
 
+/// Concrete low-level transaction fact targeting a numeric [`EntityId`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fact {
+    /// Target entity ID (`0` resolves to the current reified transaction entity ID).
     pub e: EntityId,
+    /// Attribute keyword identifier.
     pub ident: String,
+    /// Value to assert or retract.
     pub v: Value,
+    /// Operation flag (`true` = assert, `false` = retract).
     pub op: bool,
+    /// Optional expected current value for compare-and-swap validation.
     pub cas_old_v: Option<Value>,
+    /// Optional valid-time timestamp in Unix microseconds; defaults to transaction time.
     pub valid_time: Option<i64>,
 }
 
@@ -135,12 +177,18 @@ impl From<Fact> for TxOp {
     }
 }
 
+/// Summary returned after committing a transaction or evaluating a speculative fork.
 #[derive(Debug, Clone)]
 pub struct TxReport {
+    /// Assigned monotonically increasing transaction ID.
     pub tx_id: u64,
+    /// Commit timestamp in Unix microseconds.
     pub timestamp: i64,
+    /// Number of concrete datoms materialized and written.
     pub datoms_written: usize,
+    /// Arrow `RecordBatch` containing the committed datoms.
     pub batch: RecordBatch,
+    /// Mapping from symbolic `TempId` strings to their allocated or upserted concrete [`EntityId`]s.
     pub tempids: AHashMap<String, EntityId>,
 }
 
@@ -1346,17 +1394,29 @@ pub(crate) fn plan_ops<R: TxStateReader>(
     })
 }
 
+/// Single-writer transaction coordinator owning the WAL, schema timeline, and validation indexes.
 pub struct Transactor {
+    /// Active database configuration.
     pub config: Config,
+    /// Write-ahead log handle for durable transaction persistence.
     pub wal: Wal,
+    /// Latest committed [`SchemaMap`].
     pub schema: SchemaMap,
+    /// Versioned [`SchemaTimeline`] recording all schema mutations.
     pub timeline: SchemaTimeline,
+    /// In-memory bitemporal validation index for uniqueness, CAS, and cardinality checks.
     pub indices: IndexManager,
+    /// Next transaction ID to assign.
     pub current_tx_id: u64,
+    /// Next auto-allocated [`EntityId`] for unbound `TempId`s.
     pub next_entity_id: u64,
+    /// Latest persisted Tier-1 `EAVT` snapshot used as fallback during validation.
     pub persisted_eavt: Option<Arc<EavtSnapshot>>,
+    /// Latest persisted Tier-1 `AVET` snapshot used for unique constraint lookups.
     pub persisted_avet: Option<Arc<AvetSnapshot>>,
+    /// Latest persisted Tier-1 `VAET` snapshot used for reverse-reference cascading retractions.
     pub persisted_vaet: Option<Arc<VaetSnapshot>>,
+    /// Latest persisted valid-time watermark tracker guarding retroactive writes.
     pub persisted_now_vt: Option<Arc<NowVtTracker>>,
     /// Earliest `valid_from` recorded in `self.indices` for each `(e, a)` since startup.
     /// Allows distinguishing an in-memory retraction (`None`) from an untouched disk key.
@@ -1578,6 +1638,14 @@ impl TxStateReader for Transactor {
 }
 
 impl Transactor {
+    /// Opens a [`Transactor`] backed by the WAL at `wal_path` with no pre-existing persisted snapshots.
+    ///
+    /// Returns the initialized [`Transactor`] and a `RecordBatch` of recovered WAL datoms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`], [`MesoError::CorruptedData`], or [`MesoError::Arrow`] if WAL
+    /// opening, recovery, or `MemTable` construction fails.
     pub fn new<P: AsRef<Path>>(
         wal_path: P,
         schema: SchemaMap,
@@ -1586,6 +1654,12 @@ impl Transactor {
         Self::new_with_persisted_tx(wal_path, schema, config, 0, None, None)
     }
 
+    /// Opens a [`Transactor`] resuming after `max_persisted_tx_id` with optional persisted `EAVT`/`AVET` snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`], [`MesoError::CorruptedData`], or [`MesoError::Arrow`] if WAL
+    /// recovery or snapshot hydration fails.
     pub fn new_with_persisted_tx<P: AsRef<Path>>(
         wal_path: P,
         schema: SchemaMap,
@@ -1606,6 +1680,12 @@ impl Transactor {
         )
     }
 
+    /// Opens a [`Transactor`] and hydrates validation indexes from compacted/volatile Parquet files plus unpersisted WAL entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`], [`MesoError::Parquet`], [`MesoError::CorruptedData`], or
+    /// [`MesoError::Arrow`] if WAL or Parquet recovery fails.
     #[allow(
         clippy::too_many_arguments,
         reason = "startup hydration accepts persisted snapshots and Parquet manifests"
@@ -1874,6 +1954,7 @@ impl Transactor {
         ))
     }
 
+    /// Takes the pending WAL disk-sync notification receiver from the most recent write, if any.
     pub fn take_sync_rx(&mut self) -> Option<oneshot::Receiver<()>> {
         self.wal.take_last_sync_rx()
     }
@@ -1896,9 +1977,14 @@ impl Transactor {
         });
     }
 
-    /// Resolves the active `Cardinality::One` value for `(e, a)` at `valid_time`,
-    /// checking in-memory `indices` first (unless superseded by a newer persisted
-    /// `disk_vt <= valid_time`) and falling back to `EavtSnapshot` on disk.
+    /// Resolves the active [`Cardinality::One`] value for `(e, a)` at `valid_time`.
+    ///
+    /// Checks in-memory `indices` first (unless superseded by a newer persisted `disk_vt <= valid_time`)
+    /// and falls back to the persisted [`EavtSnapshot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if the persisted `EAVT` read fails.
     pub fn resolve_current_value(
         &self,
         e: EntityId,
@@ -1908,8 +1994,13 @@ impl Transactor {
         Ok(self.resolve_current_value_with_vt(e, a, valid_time)?.value)
     }
 
-    /// Resolves the current owner of a unique `(a, v)` at `valid_time`, checking
-    /// in-memory `indices` first and falling back to the persisted `AvetSnapshot`.
+    /// Resolves the current owner of a unique `(a, v)` at `valid_time`.
+    ///
+    /// Checks in-memory `indices` first and falls back to the persisted [`AvetSnapshot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if persisted index reads fail.
     pub fn resolve_unique_owner(
         &self,
         a: AttributeId,
@@ -1950,9 +2041,14 @@ impl Transactor {
         Ok(None)
     }
 
-    /// Resolves whether `(e, a, v)` is currently asserted for a `Cardinality::Many`
-    /// attribute at `valid_time`, checking in-memory `indices` first (unless superseded
-    /// by a newer persisted `disk_vt <= valid_time`) and falling back to `EavtSnapshot`.
+    /// Resolves whether `(e, a, v)` is currently asserted for a [`Cardinality::Many`] attribute at `valid_time`.
+    ///
+    /// Checks in-memory `indices` first (unless superseded by a newer persisted `disk_vt <= valid_time`)
+    /// and falls back to the persisted [`EavtSnapshot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if the persisted `EAVT` read fails.
     pub fn resolve_has_many(
         &self,
         e: EntityId,
@@ -1969,22 +2065,55 @@ impl Transactor {
             .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
     }
 
+    /// Executes a batch of concrete [`Fact`]s using the current system wall-clock timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::TypeMismatch`], [`MesoError::UniqueConstraintViolation`],
+    /// [`MesoError::Serialization`] (e.g., CAS conflict or unknown attribute), [`MesoError::Io`],
+    /// or [`MesoError::Arrow`] if validation or persistence fails.
     pub fn transact(&mut self, facts: Vec<Fact>) -> Result<TxReport> {
         self.execute(facts, Self::current_unix_micros())
     }
 
+    /// Executes a batch of concrete [`Fact`]s at an explicit transaction timestamp `tx_time` (Unix microseconds).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::TypeMismatch`], [`MesoError::UniqueConstraintViolation`],
+    /// [`MesoError::Serialization`], [`MesoError::Io`], or [`MesoError::Arrow`] if validation or
+    /// persistence fails.
     pub fn transact_at(&mut self, facts: Vec<Fact>, tx_time: i64) -> Result<TxReport> {
         self.execute(facts, tx_time)
     }
 
+    /// Executes a batch of expressive [`TxOp`]s using the current system wall-clock timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::InvalidQuery`], [`MesoError::TypeMismatch`],
+    /// [`MesoError::UniqueConstraintViolation`], [`MesoError::UndefinedAttribute`],
+    /// [`MesoError::Serialization`], [`MesoError::Io`], or [`MesoError::Arrow`] on failure.
     pub fn transact_ops(&mut self, ops: Vec<TxOp>) -> Result<TxReport> {
         self.execute_ops(ops, Self::current_unix_micros())
     }
 
+    /// Executes a batch of expressive [`TxOp`]s at an explicit transaction timestamp `tx_time` (Unix microseconds).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::InvalidQuery`], [`MesoError::TypeMismatch`],
+    /// [`MesoError::UniqueConstraintViolation`], [`MesoError::UndefinedAttribute`],
+    /// [`MesoError::Serialization`], [`MesoError::Io`], or [`MesoError::Arrow`] on failure.
     pub fn transact_ops_at(&mut self, ops: Vec<TxOp>, tx_time: i64) -> Result<TxReport> {
         self.execute_ops(ops, tx_time)
     }
 
+    /// Persists a new [`Cardinality::One`] schema attribute to the WAL and updates the schema timeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::Serialization`] if the WAL append fails.
     pub fn transact_schema(
         &mut self,
         ident: &str,
@@ -1994,6 +2123,11 @@ impl Transactor {
         self.transact_schema_with_cardinality(ident, value_type, is_unique, Cardinality::One)
     }
 
+    /// Persists a new schema attribute with explicit [`Cardinality`] to the WAL and updates the schema timeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::Serialization`] if the WAL append fails.
     pub fn transact_schema_with_cardinality(
         &mut self,
         ident: &str,
@@ -2009,6 +2143,11 @@ impl Transactor {
         self.transact_schema_full(ident, value_type, unique, cardinality, false, false)
     }
 
+    /// Persists a fully configured schema attribute to the WAL and updates the schema timeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`] or [`MesoError::Serialization`] if the WAL append fails.
     pub fn transact_schema_full(
         &mut self,
         ident: &str,
@@ -2129,6 +2268,14 @@ impl Transactor {
         tx_memtable.finish()
     }
 
+    /// Plans, validates, WAL-persists, and commits `ops` atomically at transaction timestamp `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::InvalidQuery`], [`MesoError::TypeMismatch`],
+    /// [`MesoError::UniqueConstraintViolation`], [`MesoError::UndefinedAttribute`],
+    /// [`MesoError::Serialization`], [`MesoError::Io`], or [`MesoError::Arrow`] if planning,
+    /// WAL persistence, or Arrow batch construction fails.
     pub fn execute_ops(&mut self, ops: Vec<TxOp>, now: i64) -> Result<TxReport> {
         if ops.is_empty() {
             let empty_batch = MemTable::new(0).finish()?;

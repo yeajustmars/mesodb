@@ -1,3 +1,7 @@
+// mesodb-core/src/types.rs
+
+//! Core primitive aliases, [`Value`] representation, and canonical numeric encoding utilities.
+
 use rkyv::{Archive, Deserialize, Serialize};
 use std::{cmp::Ordering, fmt};
 
@@ -7,17 +11,25 @@ use crate::error::MesoError;
 #[path = "types_tests.rs"]
 mod tests;
 
+/// Crate-wide convenience `Result` alias parameterized with [`MesoError`].
 pub type Result<T> = std::result::Result<T, MesoError>;
 
+/// Unique 64-bit unsigned identifier for an entity.
 pub type EntityId = u64;
+/// Compact 32-bit unsigned internal identifier for a schema attribute.
 pub type AttributeId = u32;
+/// Monotonically increasing 64-bit transaction identifier.
 pub type TxId = u64;
+/// Signed 64-bit timestamp in microseconds since the Unix epoch.
 pub type TimestampMicros = i64;
 
+/// Canonical quiet `NaN` bit pattern used for deterministic `f64` equality, ordering, and hashing.
 pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+/// Maximum supported base-10 fractional scale for [`Value::Decimal`].
 pub const MAX_DECIMAL_SCALE: u8 = 38;
 
 #[inline(always)]
+/// Canonicalizes an `f64` by collapsing `-0.0` to `+0.0` and normalizing all `NaN` bit patterns to [`CANONICAL_NAN_BITS`].
 pub fn canonicalize_f64(v: f64) -> f64 {
     if v == 0.0 {
         0.0 // Collapses -0.0 -> +0.0
@@ -29,6 +41,8 @@ pub fn canonicalize_f64(v: f64) -> f64 {
 }
 
 #[inline]
+/// Normalizes a decimal `(mantissa, scale)` pair by clamping `scale` to [`MAX_DECIMAL_SCALE`],
+/// collapsing zero to `(0, 0)`, and stripping trailing base-10 zeros.
 pub fn normalize_decimal(mut mantissa: i128, mut scale: u8) -> (i128, u8) {
     if scale > MAX_DECIMAL_SCALE {
         scale = MAX_DECIMAL_SCALE;
@@ -43,6 +57,8 @@ pub fn normalize_decimal(mut mantissa: i128, mut scale: u8) -> (i128, u8) {
     (mantissa, scale)
 }
 
+/// Encodes a normalized decimal `(mantissa, scale)` pair into a 17-byte little-endian array
+/// (`16` bytes mantissa + `1` byte scale).
 pub fn encode_decimal_bytes(mantissa: i128, scale: u8) -> [u8; 17] {
     let (m, s) = normalize_decimal(mantissa, scale);
     let mut out = [0u8; 17];
@@ -51,6 +67,12 @@ pub fn encode_decimal_bytes(mantissa: i128, scale: u8) -> [u8; 17] {
     out
 }
 
+/// Decodes a 17-byte little-endian decimal buffer back into a normalized `(mantissa, scale)` pair.
+///
+/// # Errors
+///
+/// Returns [`MesoError::CorruptedData`] if `bytes.len() != 17` or if the encoded scale exceeds
+/// [`MAX_DECIMAL_SCALE`].
 pub fn decode_decimal_bytes(bytes: &[u8]) -> Result<(i128, u8)> {
     if bytes.len() != 17 {
         return Err(MesoError::CorruptedData(format!(
@@ -70,6 +92,7 @@ pub fn decode_decimal_bytes(bytes: &[u8]) -> Result<(i128, u8)> {
     Ok(normalize_decimal(mantissa, scale))
 }
 
+/// Formats a decimal `(mantissa, scale)` pair as a canonical base-10 string without trailing fractional zeros.
 pub fn format_decimal(mantissa: i128, scale: u8) -> String {
     let (m, s) = normalize_decimal(mantissa, scale);
     if s == 0 {
@@ -132,6 +155,10 @@ fn cmp_decimal(m1: i128, s1: u8, m2: i128, s2: u8) -> Ordering {
     }
 }
 
+/// Dynamically typed datom and query value with total ordering, deterministic hashing, and zero-copy `rkyv` support.
+///
+/// Floating-point values are canonicalized via [`canonicalize_f64`] and decimals are normalized
+/// via [`normalize_decimal`] so `Eq`, `Ord`, and `Hash` remain consistent across storage tiers.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[rkyv(
     serialize_bounds(
@@ -149,20 +176,37 @@ fn cmp_decimal(m1: i128, s1: u8, m2: i128, s2: u8) -> Ordering {
     )
 )]
 pub enum Value {
+    /// Boolean truth value.
     Boolean(bool),
+    /// Signed 64-bit integer.
     Int64(i64),
+    /// IEEE 754 64-bit floating-point number (canonicalized on comparison and hashing).
     Float64(f64),
+    /// UTF-8 string.
     String(String),
+    /// Reference pointing to another entity by [`EntityId`].
     Ref(EntityId),
+    /// EDN keyword string (e.g., `":user/role"`).
     Timestamp(TimestampMicros),
+    /// Timestamp in microseconds since the Unix epoch.
     Uuid([u8; 16]),
+    /// 128-bit universally unique identifier stored as 16 raw bytes.
     Keyword(String),
-    Decimal { mantissa: i128, scale: u8 },
+    /// Arbitrary-scale exact base-10 decimal up to [`MAX_DECIMAL_SCALE`] fractional digits.
+    Decimal {
+        /// Signed 128-bit unscaled significand.
+        mantissa: i128,
+        /// Number of base-10 digits to the right of the decimal point.
+        scale: u8,
+    },
+    /// Arbitrary binary byte sequence.
     Bytes(Vec<u8>),
+    /// Ordered list of nested [`Value`] items (used for query aggregates, tuples, and collection results).
     List(#[rkyv(omit_bounds)] Vec<Value>),
 }
 
 impl Value {
+    /// Constructs a normalized [`Value::Decimal`] from `mantissa` and `scale`.
     pub fn decimal(mantissa: i128, scale: u8) -> Self {
         let (mantissa, scale) = normalize_decimal(mantissa, scale);
         Value::Decimal { mantissa, scale }

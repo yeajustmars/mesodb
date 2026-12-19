@@ -1,5 +1,7 @@
 // mesodb-core/src/edn.rs
 
+//! EDN transaction lexer and parser producing [`TxOp`] and [`Fact`] lists.
+
 use chrono::DateTime;
 use std::borrow::Cow;
 use std::iter::Peekable;
@@ -385,7 +387,27 @@ fn parse_timestamp_token(tok: &RawToken<'_>, err_msg: &str) -> Result<i64> {
 /// - `[:db/cas e a old-v new-v]` (with `old-v` as `nil` or a value, optional `#inst`)
 /// - `[:db/retractEntity e]` (optional `#inst`)
 /// - `[:db/retractRange e a valid-from valid-to]`
-/// - Entity maps `{...}` with optional `:db/id`, nested maps, and sets `#{...}` of values/maps
+/// - Entity maps `{...}` with optional `:db/id`, nested maps, and sets `#{...}` of values or maps
+///
+/// # Errors
+///
+/// Returns [`MesoError::Serialization`] if `input` is malformed EDN, contains an unsupported tag
+/// or operation keyword, or has trailing tokens after the closing `]`.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use mesodb_core::parse_transaction_ops;
+///
+/// let ops = parse_transaction_ops(r#"[
+///     {:db/id "alice" :user/name "Alice"}
+///     [:db/cas "alice" :user/role nil "admin"]
+/// ]"#)?;
+/// assert_eq!(ops.len(), 2);
+/// # Ok(())
+/// # }
+/// ```
 pub fn parse_transaction_ops(input: &str) -> Result<Vec<TxOp>> {
     parse_transaction_ops_with_mode(input, true)
 }
@@ -442,7 +464,15 @@ fn parse_transaction_ops_with_mode(input: &str, allow_extended_ops: bool) -> Res
     Ok(ops)
 }
 
-/// Backwards-compatible transaction parser returning concrete `Fact`s.
+/// Parses a basic EDN transaction vector of `[:db/add ...]` and `[:db/retract ...]` clauses into concrete [`Fact`]s.
+///
+/// Use [`parse_transaction_ops`] for tempids, lookup refs, entity maps, CAS, `[:db/retractEntity]`,
+/// or `[:db/retractRange]`.
+///
+/// # Errors
+///
+/// Returns [`MesoError::Serialization`] if `input` is malformed EDN, uses extended operations,
+/// or specifies non-numeric entity references.
 pub fn parse_transaction(input: &str) -> Result<Vec<Fact>> {
     let ops = parse_transaction_ops_with_mode(input, false)?;
     let mut facts = Vec::with_capacity(ops.len());
