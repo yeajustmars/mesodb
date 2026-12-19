@@ -1,5 +1,19 @@
 // mesodb-core/src/bitmap.rs
 
+//! Append-only, `CRC32`-checksummed, auto-compacting `RoaringTreemap` bitmap index (`bitmaps.idx`).
+//!
+//! # On-Disk Format & Invariants
+//! - **File Header (16 bytes):** `MESOBMP\0` magic (8 B), `version = 1` (4 B LE), `flags = 0` (4 B LE).
+//! - **Record Framing (36-byte header + payload):** `(a_id: u32, val_hash: u128, cardinality: u64,
+//!   payload_len: u32, crc32: u32)` followed by a serialized `RoaringTreemap` capped at `64 MiB`.
+//! - **Crash Recovery:** `BitmapStore::open` scans forward and verifies `CRC32` backwards from the
+//!   tail, truncating any torn or corrupted trailing records before memory-mapping.
+//! - **Lock-Free Reads:** `BitmapSnapshot` clones an `Arc<Mmap>` and pointer map via RCU swap,
+//!   serving O(1) exact cardinality lookups and lazily verifying each bitmap's `CRC32` once per
+//!   snapshot generation via an `Arc<[AtomicU64]>` bitset.
+//! - **Auto-Compaction:** `BitmapStore::flush` triggers `BitmapStore::compact` whenever the file
+//!   exceeds `4 MiB` and live bytes drop below 50% of total file size.
+
 use std::{
     fs::{self, File, OpenOptions},
     io::{Seek, SeekFrom, Write},
@@ -32,11 +46,16 @@ const RECORD_HEADER_LEN: usize = 36;
 const MAX_BITMAP_BYTES: u32 = 64 * 1024 * 1024;
 const AUTO_COMPACT_MIN_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Pointer to a committed `RoaringTreemap` payload inside `bitmaps.idx`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitmapPtr {
+    /// Byte offset of the serialized `RoaringTreemap` payload (immediately after the 36-byte record header).
     pub offset: u64,
+    /// Byte length of the serialized payload (`<= 64 MiB`).
     pub len: u32,
+    /// Exact entity cardinality cached for O(1) selectivity estimation without deserialization.
     pub cardinality: u64,
+    /// Dense slot index into `verified_bitmaps` for lazy per-bitmap `CRC32` memoization.
     pub(crate) slot: u32,
 }
 
@@ -58,7 +77,11 @@ fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Deterministic, platform-independent 128-bit hash with explicit `Value` variant separation.
+/// Computes a deterministic, platform-independent 128-bit hash with explicit [`Value`] variant separation.
+///
+/// Uses dual-lane FNV-1a with `SplitMix64` finalization, canonicalized `f64` bits, and normalized
+/// decimal encodings so equal values hash identically across platforms and architectures.
+/// *(replaces existing doc comment)*
 pub fn hash_value(value: &Value) -> u128 {
     const OFFSET_LO: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME_LO: u64 = 0x0000_0100_0000_01b3;
@@ -179,6 +202,7 @@ fn encode_record_header(
     head
 }
 
+/// Bounds-checks `ptr` against `mmap` and returns `(payload_slice, expected_crc32)` without hashing.
 #[inline]
 fn read_payload_slice(mmap: &Mmap, ptr: BitmapPtr) -> Result<(&[u8], u32), MesoError> {
     if ptr.len > MAX_BITMAP_BYTES {
@@ -212,6 +236,7 @@ fn read_payload_slice(mmap: &Mmap, ptr: BitmapPtr) -> Result<(&[u8], u32), MesoE
     Ok((payload, expected_crc))
 }
 
+/// Reads and unconditionally `CRC32`-verifies the serialized bitmap payload at `ptr`.
 fn read_verified_payload(mmap: &Mmap, ptr: BitmapPtr) -> Result<&[u8], MesoError> {
     let (payload, expected_crc) = read_payload_slice(mmap, ptr)?;
     let actual_crc = crc32fast::hash(payload);
@@ -261,7 +286,8 @@ struct ScannedRecord {
     next_pos: usize,
 }
 
-/// 100% Lock-Free Mmap Snapshot of the active bitmaps.
+/// Lock-free `Mmap` snapshot of active `(AttributeId, hash_value(v)) -> RoaringTreemap` bitmaps.
+/// *(replaces existing doc comment)*
 #[derive(Clone)]
 pub struct BitmapSnapshot {
     mmap: Arc<Mmap>,
@@ -293,6 +319,11 @@ impl BitmapSnapshot {
             .is_some_and(|w| (w.load(Ordering::Acquire) & bit_mask) != 0)
     }
 
+    /// Deserializes and returns the `RoaringTreemap` for `(a, v)`, verifying its `CRC32` lazily on first access.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] if the payload bounds, `CRC32` checksum, or `RoaringTreemap`
+    /// binary encoding are invalid.
     #[inline(always)]
     pub fn get(&self, a: AttributeId, v: &Value) -> Result<Option<RoaringTreemap>, MesoError> {
         let val_hash = hash_value(v);
@@ -321,7 +352,8 @@ impl BitmapSnapshot {
     }
 }
 
-/// The append-only, checksummed, compacting Log-Structured Bitmap Writer.
+/// Append-only, `CRC32`-checksummed, auto-compacting log-structured bitmap store.
+/// *(replaces existing doc comment)*
 pub struct BitmapStore {
     file: File,
     path: PathBuf,
@@ -334,6 +366,11 @@ pub struct BitmapStore {
 }
 
 impl BitmapStore {
+    /// Opens or creates a `bitmaps.idx` file at `path`, recovering from any torn tail via backward `CRC32` check.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Io`] on filesystem/mmap failure, [`MesoError::CorruptedData`] on
+    /// invalid file header, or [`MesoError::Serialization`] if live bitmap count exceeds `u32::MAX`.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, MesoError> {
         let path = path.as_ref().to_path_buf();
         let mut file = OpenOptions::new()
@@ -475,6 +512,7 @@ impl BitmapStore {
         })
     }
 
+    /// Captures an O(1) lock-free [`BitmapSnapshot`] over the currently flushed `Mmap` generation.
     pub fn snapshot(&self) -> BitmapSnapshot {
         BitmapSnapshot {
             mmap: Arc::clone(&self.read_mmap),
@@ -483,6 +521,10 @@ impl BitmapStore {
         }
     }
 
+    /// Stages an entity insertion (`is_add = true`) or removal (`is_add = false`) in `dirty_bitmaps`.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] if an existing on-disk bitmap fails `CRC32` or deserialization.
     pub fn put(
         &mut self,
         a: AttributeId,
@@ -520,6 +562,7 @@ impl BitmapStore {
         Ok(())
     }
 
+    /// Appends all `dirty_bitmaps` to the log, fsyncs, and RCU-swaps `read_mmap` without compacting.
     fn flush_dirty_only(&mut self) -> Result<(), MesoError> {
         if self.dirty_bitmaps.is_empty() {
             return Ok(());
@@ -591,6 +634,10 @@ impl BitmapStore {
         Ok(())
     }
 
+    /// Appends dirty bitmaps to disk, RCU-swaps readers, and auto-compacts if dead space exceeds 50% above 4 MiB.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Io`], [`MesoError::Serialization`], or [`MesoError::CorruptedData`] on I/O or format error.
     pub fn flush(&mut self) -> Result<(), MesoError> {
         if self.dirty_bitmaps.is_empty() {
             return Ok(());
@@ -607,8 +654,11 @@ impl BitmapStore {
         Ok(())
     }
 
-    /// Rewrites only live non-empty bitmaps to a temporary file, fsyncs, atomically renames,
-    /// and RCU-swaps the active read mmap.
+    /// Rewrites only live non-empty bitmaps to `.idx.tmp`, fsyncs, atomically renames, and RCU-swaps `read_mmap`.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if reading live payloads or renaming fails.
+    /// *(replaces existing doc comment)*
     pub fn compact(&mut self) -> Result<(), MesoError> {
         self.flush_dirty_only()?;
 
@@ -676,9 +726,12 @@ impl BitmapStore {
         Ok(())
     }
 
-    /// Physically removes all traces of `entity_id` (both as a bitmap member and as a
-    /// `Value::Ref(entity_id)` key) and compacts `bitmaps.idx` so zero historical records
-    /// containing `entity_id` remain on disk.
+    /// Physically erases all traces of `entity_id` (both as a member and as a `Value::Ref(entity_id)` key)
+    /// and compacts `bitmaps.idx` so zero historical records containing `entity_id` remain on disk.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Io`] or [`MesoError::CorruptedData`] if loading or compacting bitmaps fails.
+    /// *(replaces existing doc comment)*
     pub fn evict_entity(&mut self, entity_id: EntityId) -> Result<(), MesoError> {
         let ref_val_hash = hash_value(&Value::Ref(entity_id));
 

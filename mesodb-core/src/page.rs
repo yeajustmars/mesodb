@@ -1,5 +1,16 @@
 // mesodb-core/src/page.rs
 
+//! On-disk 4 KiB (`PAGE_SIZE`) binary page layouts, `CRC32` checksumming, and sort-key encodings.
+//!
+//! # On-Disk Layout Invariants
+//! - Every page is exactly `4096` bytes with a leading 4-byte little-endian `CRC32` over bytes `4..4096`.
+//! - Pages `0` and `1` are permanently reserved for dual ping-pong `MetaPage`s; all data, overflow,
+//!   and freelist pages start at `FIRST_DATA_PAGE_ID` (`2`).
+//! - All page structs are `#[repr(C)]`, `bytemuck::Pod`, and `bytemuck::Zeroable` with compile-time
+//!   `size_of`, `align_of`, and `offset_of!` assertions guaranteeing zero implicit padding.
+//! - `BTreeKey` enforces a uniform 32-byte, 8-byte-aligned key layout so `NodePage` holds exactly
+//!   `NODE_CELLS` (`72`) keys and 24-byte `CellValue`s with 22-byte inline Small String Optimization (`SSO`).
+
 use std::mem::{align_of, offset_of, size_of};
 
 use bytemuck::{Pod, Zeroable};
@@ -14,6 +25,7 @@ use crate::{
 #[path = "tests/page_tests.rs"]
 mod tests;
 
+/// Fixed 4 KiB page size shared by all `B+Tree` files.
 pub const PAGE_SIZE: usize = 4096;
 
 // --- Page Types & Reserved Page IDs ---
@@ -22,6 +34,7 @@ pub const PAGE_TYPE_NODE: u8 = 1;
 pub const PAGE_TYPE_OVERFLOW: u8 = 2;
 pub const PAGE_TYPE_FREELIST: u8 = 3;
 pub const PAGE_TYPE_META: u8 = 4;
+///// First allocatable data page ID; pages `0` and `1` are reserved for dual [`MetaPage`] slots.
 pub const FIRST_DATA_PAGE_ID: u32 = 2; // Pages 0 & 1 are permanently reserved for dual metapages
 
 // ==============================================================================
@@ -32,6 +45,11 @@ pub const BTREE_MAGIC: [u8; 8] = *b"MESOBTR\0";
 pub const BTREE_VERSION: u32 = 2;
 pub const METAPAGE_INLINE_FREE_CAP: usize = 1014;
 
+/// Dual ping-pong superblock stored at pages `0` and `1` (`4096` bytes, 8-byte aligned).
+///
+/// Commits alternate between slots `tx_gen % 2` after fsyncing data pages; recovery selects the
+/// `CRC32`-valid metapage with the highest monotonic `tx_gen`. Holds up to
+/// [`METAPAGE_INLINE_FREE_CAP`] (`1014`) free page IDs inline before spilling to a [`FreeListPage`] chain.
 #[repr(C, align(8))]
 #[derive(Copy, Clone)]
 pub struct MetaPage {
@@ -67,6 +85,10 @@ const _: () = assert!(offset_of!(MetaPage, inline_free) == 40);
 // 1.2 PageHeader (16 bytes)
 // ==============================================================================
 
+/// 16-byte header at the start of every [`NodePage`].
+///
+/// Readers must validate `page_type == PAGE_TYPE_NODE`, `is_leaf <= 1`, and
+/// `num_cells <= NODE_CELLS` before indexing into `keys` or `values`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 #[allow(
@@ -111,6 +133,12 @@ pub const TAG_UNIT: u8 = 10; // For marker-only indexes (e.g., VAET)
 pub const TAG_TOMBSTONE: u8 = 254;
 pub const TAG_CHILD_PTR: u8 = 255;
 
+/// 24-byte fixed-width cell stored in [`NodePage::values`] with 22-byte inline `SSO`.
+///
+/// - `inline_len <= INLINE_SSO_CAP` (`22`): payload bytes live inline in `payload[..inline_len]`.
+/// - `inline_len == INLINE_LEN_OVERFLOW` (`0xFF`): `payload[0..4]` holds `first_page_id` and
+///   `payload[4..8]` holds total byte length for a chained [`OverflowPage`] sequence.
+/// - `type_tag == TAG_TOMBSTONE` marks logical deletions; `TAG_CHILD_PTR` stores a 4-byte child `page_id`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct CellValue {
@@ -126,6 +154,7 @@ const _: () = assert!(offset_of!(CellValue, inline_len) == 1);
 const _: () = assert!(offset_of!(CellValue, payload) == 2);
 
 impl CellValue {
+    /// Returns a zero-payload marker cell used by key-only indexes such as `VAET`.
     #[inline(always)]
     pub const fn unit() -> Self {
         Self {
@@ -135,6 +164,7 @@ impl CellValue {
         }
     }
 
+    /// Returns a logical deletion marker cell (`TAG_TOMBSTONE`).
     #[inline(always)]
     pub const fn tombstone() -> Self {
         Self {
@@ -144,6 +174,7 @@ impl CellValue {
         }
     }
 
+    /// Encodes an internal-node child pointer cell targeting `page_id`.
     #[inline(always)]
     pub fn child_ptr(page_id: u32) -> Self {
         let mut payload = [0u8; INLINE_SSO_CAP];
@@ -159,6 +190,11 @@ impl CellValue {
         }
     }
 
+    /// Extracts the child `page_id` from an internal-node pointer cell.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] if `type_tag != TAG_CHILD_PTR` or the decoded
+    /// `page_id` points into the reserved metapage region (`< FIRST_DATA_PAGE_ID`).
     #[inline(always)]
     pub fn child_page_id(&self) -> Result<u32, MesoError> {
         if self.type_tag != TAG_CHILD_PTR {
@@ -181,6 +217,7 @@ impl CellValue {
         Ok(page_id)
     }
 
+    /// Encodes an overflow chain pointer for variable-length payloads exceeding [`INLINE_SSO_CAP`].
     #[inline(always)]
     pub fn overflow_ptr(type_tag: u8, first_page_id: u32, byte_len: u32) -> Self {
         let mut payload = [0u8; INLINE_SSO_CAP];
@@ -193,6 +230,7 @@ impl CellValue {
         }
     }
 
+    /// Decodes `(first_page_id, total_byte_len)` from an overflow-tagged cell.
     #[inline(always)]
     pub fn overflow_meta(&self) -> (u32, usize) {
         let first_page_id = u32::from_le_bytes([
@@ -215,11 +253,19 @@ impl CellValue {
 // 1.4 Uniform 32-Byte Keys (BTreeKey Trait)
 // ==============================================================================
 
+/// Marker trait for fixed-size 32-byte, 8-byte-aligned `B+Tree` keys.
+///
+/// Compile-time assertions guarantee every implementor has identical size and alignment so
+/// [`NodePage`] retains an exact `4096`-byte `Pod` layout across all four covering indexes.
 pub trait BTreeKey: Pod + Zeroable + Ord + Copy + std::fmt::Debug {
     const _ASSERT_SIZE: () = assert!(size_of::<Self>() == 32);
     const _ASSERT_ALIGN: () = assert!(align_of::<Self>() == 8);
 }
 
+/// 32-byte primary key for the `EAVT` index, ordered by `(e, a, v_hi, v_lo)`.
+///
+/// Single-valued attributes use `v_hi = v_lo = 0`; multi-valued attributes store the 128-bit
+/// `hash_value(v)` split across `(v_hi, v_lo)` for deterministic deduplication.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Pod, Zeroable)]
 #[allow(
@@ -234,6 +280,9 @@ pub struct EavtKey {
     pub v_lo: u64,
 }
 
+/// 32-byte key for the `AEVT` index, ordered by `(a, e, v_hi, v_lo)`.
+///
+/// Enables contiguous attribute-wide scans sorted by `EntityId`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Pod, Zeroable)]
 #[allow(
@@ -248,6 +297,10 @@ pub struct AevtKey {
     pub v_lo: u64,
 }
 
+/// 32-byte key for the `AVET` covering value index, ordered by `(a, v_sort, v_tie, e)`.
+///
+/// `v_sort` is an order-preserving 64-bit prefix from [`encode_value_sort_key`] and `v_tie` is
+/// the low 64 bits of `hash_value(v)` to cluster equal values without hash-order collisions.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Pod, Zeroable)]
 #[allow(
@@ -262,6 +315,7 @@ pub struct AvetKey {
     pub e: u64,
 }
 
+/// 32-byte key for the `VAET` reverse-reference index, ordered by `(target_e, a, source_e)`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Pod, Zeroable)]
 #[allow(
@@ -386,6 +440,7 @@ impl VaetKey {
 
 pub const NODE_CELLS: usize = 72;
 
+/// 4 KiB generic `B+Tree` leaf or internal node holding up to [`NODE_CELLS`] (`72`) sorted entries.
 #[repr(C, align(64))]
 #[derive(Copy, Clone)]
 #[allow(
@@ -420,6 +475,9 @@ const _: () = assert!(offset_of!(NodePage<EavtKey>, _padding) == 4048);
 pub const OVERFLOW_DATA_CAP: usize = 4080;
 pub const FREELIST_PAGE_CAP: usize = 1020;
 
+/// 4 KiB linked-list overflow page storing up to [`OVERFLOW_DATA_CAP`] (`4080`) payload bytes.
+///
+/// `next_page_id == 0` terminates the chain; `length` must be validated `<= OVERFLOW_DATA_CAP`.
 #[repr(C, align(64))]
 #[derive(Copy, Clone)]
 #[allow(
@@ -448,6 +506,10 @@ const _: () = assert!(offset_of!(OverflowPage, next_page_id) == 8);
 const _: () = assert!(offset_of!(OverflowPage, length) == 12);
 const _: () = assert!(offset_of!(OverflowPage, data) == 16);
 
+/// 4 KiB overflow freelist page holding up to [`FREELIST_PAGE_CAP`] (`1020`) reusable page IDs.
+///
+/// Linked from [`MetaPage::freelist_chain_head`] when the free-page count exceeds
+/// [`METAPAGE_INLINE_FREE_CAP`]; `next_page_id == 0` terminates the chain.
 #[repr(C, align(64))]
 #[derive(Copy, Clone)]
 #[allow(
@@ -480,12 +542,17 @@ const _: () = assert!(offset_of!(FreeListPage, pages) == 16);
 // Page CRC32 Checksum Verification
 // ==============================================================================
 
+/// Computes the `CRC32` checksum over bytes `4..PAGE_SIZE` of a 4 KiB page buffer.
 #[inline]
 pub fn compute_page_crc(page_bytes: &[u8]) -> u32 {
     let payload = page_bytes.get(4..PAGE_SIZE).unwrap_or(&[]);
     crc32fast::hash(payload)
 }
 
+/// Validates that `page_bytes` is exactly [`PAGE_SIZE`] bytes and matches its leading `CRC32`.
+///
+/// # Errors
+/// Returns [`MesoError::CorruptedData`] on slice length mismatch or checksum verification failure.
 #[inline]
 pub fn verify_page_crc(page_bytes: &[u8]) -> Result<(), MesoError> {
     if page_bytes.len() != PAGE_SIZE {
@@ -515,6 +582,7 @@ pub fn encode_i64(v: i64) -> u64 {
     v.cast_unsigned() ^ 0x8000_0000_0000_0000
 }
 
+/// Reverses [`encode_i64`] to recover the original signed `i64`.
 #[inline(always)]
 pub fn decode_i64(v: u64) -> i64 {
     (v ^ 0x8000_0000_0000_0000).cast_signed()
@@ -532,6 +600,7 @@ pub fn encode_f64(v: f64) -> u64 {
     }
 }
 
+/// Reverses [`encode_f64`] to recover the canonicalized IEEE 754 `f64`.
 #[inline(always)]
 pub fn decode_f64(v: u64) -> f64 {
     let bits = if (v & 0x8000_0000_0000_0000) != 0 {

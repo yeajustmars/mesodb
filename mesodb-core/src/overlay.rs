@@ -1,5 +1,17 @@
 // mesodb-core/src/overlay.rs
 
+//! In-memory `BTreeMap` "Now" index overlay (`RamOverlay`) and valid-time watermark tracker (`NowVtTracker`).
+//!
+//! # Bitemporal Gating Invariants
+//! - **Future-Fact Exclusion:** `RamOverlay::apply_batch` skips any row with `valid_from > now_watermark`
+//!   so "Now" lookups never expose future-scheduled assertions.
+//! - **Retroactive Write Protection:** `NowVtTracker` records the highest applied `valid_from` per
+//!   `(e, a)` (`Cardinality::One`) or `(e, a, v_hash)` (`Cardinality::Many`); out-of-order backdated
+//!   writes (`valid_from < t_later`) are ignored so historical corrections never overwrite newer "Now" state.
+//! - **Disk Shadowing:** `None` in `eavt`/`aevt`/`avet` and `false` in `vaet` represent live retractions
+//!   that shadow older persisted `B+Tree` entries. Overwriting a `Cardinality::One` value in RAM
+//!   automatically tombstones its superseded `avet` and `vaet` entries.
+
 use std::collections::BTreeMap;
 
 use ahash::AHashMap;
@@ -27,14 +39,21 @@ use crate::{
 #[path = "tests/overlay_tests.rs"]
 mod tests;
 
-/// Tracks the highest non-future `valid_from` (`valid_from <= tx_time`) applied to "Now" state
-/// so out-of-order retroactive writes (`t_earlier < t_later`) never overwrite newer "Now" values.
+/// Tracks the highest non-future `valid_from` (`valid_from <= now_watermark`) applied to "Now" state.
+///
+/// Prevents out-of-order retroactive writes (`t_earlier < t_later`) from overwriting newer "Now" values.
+/// *(replaces existing doc comment)*
 #[derive(Debug, Clone, Default)]
 pub struct NowVtTracker {
+    /// Highest applied `valid_from` per `(EntityId, AttributeId)` for `Cardinality::One` attributes.
     pub one: AHashMap<(EntityId, AttributeId), i64>,
+    /// Highest applied `valid_from` per `(EntityId, AttributeId, hash_value(v))` for `Cardinality::Many` attributes.
     pub many: AHashMap<(EntityId, AttributeId, u128), i64>,
 }
 
+/// Ordered in-memory overlay mirroring the four on-disk covering indexes (`EAVT`, `AEVT`, `AVET`, `VAET`).
+///
+/// Used both for uncompacted committed tail batches and zero-IO speculative transactions.
 #[derive(Debug, Clone, Default)]
 pub struct RamOverlay {
     /// `Cardinality::One` uses hash = 0; `Cardinality::Many` uses hash = `hash_value(v)`.
@@ -49,10 +68,12 @@ pub struct RamOverlay {
 }
 
 impl RamOverlay {
+    /// Creates an empty [`RamOverlay`] with an empty [`NowVtTracker`].
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Creates an empty [`RamOverlay`] seeded with a baseline [`NowVtTracker`] from the committed database state.
     pub fn with_base_vt(base: &NowVtTracker) -> Self {
         Self {
             latest_vt: base.clone(),
@@ -60,13 +81,19 @@ impl RamOverlay {
         }
     }
 
+    /// Returns `true` if all four in-memory overlay maps (`eavt`, `aevt`, `avet`, `vaet`) are empty.
     pub fn is_empty(&self) -> bool {
         self.eavt.is_empty() && self.aevt.is_empty() && self.avet.is_empty() && self.vaet.is_empty()
     }
 
-    /// Applies an Arrow `RecordBatch` of datoms into the overlay, gating on
-    /// `valid_from <= now_watermark` and skipping out-of-order retroactive writes
-    /// where a newer valid-time entry (`t_later > valid_from`) already exists.
+    /// Applies an Arrow `RecordBatch` of datoms into the overlay, gating on `valid_from <= now_watermark`.
+    ///
+    /// Skips future-dated rows and out-of-order retroactive writes where a newer `valid_from` has
+    /// already been applied in `latest_vt`, and tombstones overwritten `Cardinality::One` `AVET`/`VAET` entries.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Serialization`] if required Arrow columns are missing or have unexpected types/lengths.
+    /// *(replaces existing doc comment)*
     pub fn apply_batch(
         &mut self,
         batch: &RecordBatch,

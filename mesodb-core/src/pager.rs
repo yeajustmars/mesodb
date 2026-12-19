@@ -1,5 +1,15 @@
 // mesodb-core/src/pager.rs
 
+//! Zero-copy memory-mapped page reader (`ReadPager`) and crash-safe page writer (`WritePager`).
+//!
+//! # Concurrency & Safety Invariants
+//! - `ReadPager` owns an immutable `Arc<Mmap>` and strictly rejects reads below `FIRST_DATA_PAGE_ID`,
+//!   so concurrent readers never observe in-place updates to dual metapage slots (`0` and `1`).
+//! - Data pages (`>= 2`) are strictly Copy-on-Write (`CoW`); a page is never overwritten while any
+//!   `ReadPager` holds an `Arc<Mmap>` from its generation.
+//! - `CRC32` verification is performed lazily on first access per page and memoized in a lock-free
+//!   `Arc<[AtomicU64]>` bitset using `Acquire`/`Release` ordering.
+
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
@@ -25,9 +35,11 @@ use crate::{
 #[path = "tests/pager_tests.rs"]
 mod tests;
 
-/// 100% Lock-Free, Bounds- & Checksum-Validated Zero-Copy Read Engine.
-/// Readers hold an immutable `Arc<Mmap>` and NEVER touch Page 0 or Page 1 (dual metapages),
-/// guaranteeing zero aliasing UB even while `WritePager` updates the inactive metapage slot.
+/// Lock-free, bounds- and checksum-validated zero-copy `Mmap` page reader.
+///
+/// Readers hold an immutable `Arc<Mmap>` and never access Pages `0` or `1` (dual metapages),
+/// guaranteeing zero aliasing UB while [`WritePager`] updates the inactive metapage slot.
+/// *(replaces existing doc comment)*
 #[derive(Clone)]
 pub struct ReadPager {
     pub(crate) mmap: Arc<Mmap>,
@@ -37,10 +49,20 @@ pub struct ReadPager {
 }
 
 impl ReadPager {
+    /// Opens a [`ReadPager`] over `file` with lazy per-page `CRC32` verification enabled.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Io`] if `file` is empty or cannot be memory-mapped, or
+    /// [`MesoError::CorruptedData`] if the page count exceeds `u32::MAX`.
     pub fn open(file: &File) -> Result<Self, MesoError> {
         Self::open_with_options(file, true)
     }
 
+    /// Opens a [`ReadPager`] over `file` with configurable `CRC32` verification.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Io`] if `file` is empty or cannot be memory-mapped, or
+    /// [`MesoError::CorruptedData`] if the page count exceeds `u32::MAX`.
     pub fn open_with_options(file: &File, verify_crc: bool) -> Result<Self, MesoError> {
         let file_len = file.metadata().map_err(MesoError::Io)?.len();
         if file_len == 0 {
@@ -69,6 +91,7 @@ impl ReadPager {
         })
     }
 
+    // TODO: move this test?
     #[cfg(test)]
     pub(crate) fn is_page_verified(&self, page_id: u32) -> bool {
         if page_id >= self.num_pages {
@@ -79,6 +102,8 @@ impl ReadPager {
         (self.verified_pages[word_idx].load(Ordering::Acquire) & bit_mask) != 0
     }
 
+    /// Bounds-checks `page_id` against `[FIRST_DATA_PAGE_ID..num_pages)` and lazily verifies
+    /// its `CRC32` once per pager generation via `verified_pages`.
     #[inline]
     fn slice_data_page(&self, page_id: u32) -> Result<&[u8], MesoError> {
         if page_id < FIRST_DATA_PAGE_ID || page_id >= self.num_pages {
@@ -110,6 +135,11 @@ impl ReadPager {
         Ok(page_bytes)
     }
 
+    /// Returns a validated zero-copy reference to the [`NodePage`] at `page_id`.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] if `page_id` is out of bounds, fails `CRC32`
+    /// verification, has alignment/type mismatches, or violates header bounds (`is_leaf`, `num_cells`, `right_sibling`).
     #[inline]
     pub fn get_node<K: BTreeKey>(&self, page_id: u32) -> Result<&NodePage<K>, MesoError> {
         let page_bytes = self.slice_data_page(page_id)?;
@@ -147,6 +177,11 @@ impl ReadPager {
         Ok(node)
     }
 
+    /// Returns a validated zero-copy reference to the [`OverflowPage`] at `page_id`.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] if `page_id` is out of bounds, fails `CRC32`
+    /// verification, or violates `page_type`, `length <= OVERFLOW_DATA_CAP`, or `next_page_id` invariants.
     #[inline]
     pub fn get_overflow(&self, page_id: u32) -> Result<&OverflowPage, MesoError> {
         let page_bytes = self.slice_data_page(page_id)?;
@@ -179,15 +214,21 @@ impl ReadPager {
     }
 }
 
-/// The Background Writer Engine.
-/// Stamps CRC32 checksums on every 4KB page write and provides direct `File` reads for
-/// dual metapages (Pages 0 & 1) and freelist chains during recovery.
+/// Single-writer 4 KiB page writer with automatic `CRC32` stamping.
+///
+/// Provides direct `File` I/O for dual metapages (Pages `0` and `1`) and freelist chains during
+/// recovery and commit without conflicting with active reader `Mmap`s.
+/// *(replaces existing doc comment)*
 pub struct WritePager {
     pub file: File,
     pub next_page_id: u32,
 }
 
 impl WritePager {
+    /// Opens or creates a paged index file at `path` for read/write access.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Io`] if the file cannot be opened or created.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, MesoError> {
         let file = OpenOptions::new()
             .read(true)
@@ -203,7 +244,12 @@ impl WritePager {
         })
     }
 
-    /// Computes and stamps `crc32` directly into `page`'s leading 4 bytes, then writes it.
+    /// Computes and stamps `crc32` directly into `page`'s leading 4 bytes, then writes it at `page_id`.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Serialization`] if `size_of::<T>() != PAGE_SIZE`, or [`MesoError::Io`]
+    /// if seeking or writing fails.
+    /// *(replaces existing doc comment)*
     pub fn write_checked_page<T: Pod>(
         &mut self,
         page_id: u32,
@@ -228,7 +274,12 @@ impl WritePager {
         Ok(())
     }
 
-    /// Stamps `crc32` over `bytes[4..4096]` and writes a full 4KB page at `page_id`.
+    /// Stamps `crc32` over `bytes[4..PAGE_SIZE]` and writes a full 4 KiB page at `page_id`.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Serialization`] if `bytes.len() != PAGE_SIZE`, or [`MesoError::Io`]
+    /// if seeking or writing fails.
+    /// *(replaces existing doc comment)*
     pub fn write_page_bytes(&mut self, page_id: u32, bytes: &[u8]) -> Result<(), MesoError> {
         if bytes.len() != PAGE_SIZE {
             return Err(MesoError::Serialization(format!(
@@ -250,7 +301,11 @@ impl WritePager {
         Ok(())
     }
 
-    /// Reads an exact 4KB page from disk via `File` I/O (used for `MetaPages` 0 & 1 and `FreeList` chains).
+    /// Reads an exact 4 KiB page from disk via `File` I/O (used for `MetaPage`s `0`/`1` and `FreeListPage` chains).
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Io`] if seeking or reading fails (including unexpected EOF).
+    /// *(replaces existing doc comment)*
     pub fn read_page_bytes(
         &mut self,
         page_id: u32,
@@ -264,10 +319,15 @@ impl WritePager {
         Ok(())
     }
 
+    /// Persists all pending page writes to stable storage via `sync_data`.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Io`] if the underlying `sync_data` call fails.
     pub fn flush(&mut self) -> Result<(), MesoError> {
         self.file.sync_data().map_err(MesoError::Io)
     }
 
+    /// Returns a shared reference to the underlying file handle for constructing a [`ReadPager`].
     pub fn file(&self) -> &File {
         &self.file
     }

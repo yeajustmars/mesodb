@@ -1,5 +1,19 @@
 // mesodb-core/src/storage.rs
 
+//! Cold-tier Apache Parquet persistence, k-way streaming bitemporal compaction, and GDPR physical eviction.
+//!
+//! # Storage & Compaction Invariants
+//! - Parquet files use Snappy compression, chunk-level `ZoneMaps` (`EnabledStatistics::Chunk`),
+//!   Bloom filters on columns `e` and `a`, and row groups capped at `MAX_ROW_GROUP_SIZE` (`65,536` rows).
+//! - `BackgroundCompactor::compact_retaining_sources_sync` performs an O(N log K) streaming k-way
+//!   merge ordered by `(e, a, valid_from, t, op, v)`, resolves bitemporal `valid_to` intervals across
+//!   adjacent events, and strips retractions (`op == false`) into a `retract-<id>.parquet` sidecar
+//!   tagged via `mesodb.retract_format = sidecar` file metadata.
+//! - **Crash-Safe Sidecar Ordering:** Whenever a `retract-*.parquet` sidecar is produced, it is
+//!   always fsynced and atomically renamed *before* the primary `compacted-*.parquet` or replacement file.
+//! - `evict_entity_from_parquet` prunes unaffected files in O(row_groups) using `ZoneMaps` on `e`
+//!   and `v_ref`, and publishes `_g<N>` generation files so in-flight snapshot readers remain safe.
+
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, VecDeque},
@@ -40,9 +54,12 @@ use crate::{
 #[path = "tests/storage_tests.rs"]
 mod tests;
 
+/// Maximum number of datom rows per Parquet row group (`65,536`).
 pub const MAX_ROW_GROUP_SIZE: usize = 65_536;
+
 const STREAM_BATCH_SIZE: usize = 8_192;
 
+/// Decoded, owned row representation of a bitemporal [`Datom`] used during Parquet merge and eviction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatomRow {
     pub e: EntityId,
@@ -85,6 +102,7 @@ impl DatomRow {
     }
 }
 
+/// Zero-copy typed column accessor over an Arrow `RecordBatch` matching the `MemTable` 17-column schema.
 pub(crate) struct BatchDecoder<'a> {
     len: usize,
     e: &'a UInt64Array,
@@ -377,13 +395,19 @@ fn next_parquet_generation_path(path: &Path) -> Result<PathBuf> {
     Ok(path.with_file_name(next_name))
 }
 
+/// Outcome of [`evict_entity_from_parquet`] for a single Parquet file (and its optional retraction sidecar).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParquetEvictOutcome {
+    /// No rows in the file (or sidecar) matched `entity_id`; no new file was written.
     Unchanged,
+    /// Matching rows were scrubbed and remaining rows were atomically published at `new_path`.
     Replaced {
+        /// Path of the newly published `_g<N>` generation Parquet file.
         new_path: PathBuf,
+        /// Total live rows remaining across the new primary file and its sidecar (if any).
         remaining_rows: usize,
     },
+    /// Every row in the file (and sidecar) belonged to `entity_id`; caller should drop the file from the manifest.
     Emptied,
 }
 
@@ -477,15 +501,16 @@ fn write_parquet_rows(path: &Path, rows: Vec<DatomRow>, mark_sidecar_format: boo
     sink.finish(&tmp_path, path, mark_sidecar_format)
 }
 
-/// Snapshot-isolated physical GDPR scrub for a Parquet file (and its `retract-*.parquet`
-/// sidecar, if present). Uses row-group `ZoneMaps` on `e` and `v_ref` to skip unaffected files.
+/// Snapshot-isolated physical GDPR scrub for a Parquet file (and its `retract-*.parquet` sidecar, if present).
 ///
-/// - Returns `Unchanged` if no rows match `entity_id`.
-/// - Returns `Emptied` (writing no replacement file) if all rows are removed; the caller
-///   removes `path` from the manifest and retires it once `Arc::strong_count == 1`.
-/// - Returns `Replaced { new_path, remaining_rows }` after atomically publishing a new
-///   generation file (and sidecar, if non-empty), leaving `path` untouched for in-flight
-///   readers until the caller swaps manifests and retires `path`.
+/// Uses row-group `ZoneMaps` on `e` and `v_ref` to skip unaffected files without decoding payloads.
+/// Returns [`ParquetEvictOutcome::Unchanged`], [`ParquetEvictOutcome::Emptied`], or
+/// [`ParquetEvictOutcome::Replaced`] after atomically publishing a new `_g<N>` generation file.
+///
+/// # Errors
+/// Returns [`MesoError::Io`], [`MesoError::Parquet`], [`MesoError::Arrow`], [`MesoError::CorruptedData`],
+/// or [`MesoError::Serialization`] if reading, decoding, or writing replacement Parquet files fails.
+/// *(replaces existing doc comment)*
 pub fn evict_entity_from_parquet(path: &Path, entity_id: EntityId) -> Result<ParquetEvictOutcome> {
     let (has_sidecar, main_may_contain) = inspect_parquet_file(path, entity_id)?;
     let sidecar_path = if has_sidecar {
@@ -615,6 +640,8 @@ pub(crate) fn sort_timeline_events(rows: &mut [DatomRow]) {
     });
 }
 
+/// Streaming Parquet reader that yields [`DatomRow`]s in `(e, a)`-sorted batches and resets `valid_to = i64::MAX`
+/// on sidecar-format inputs so compaction recomputes exact intervals from scratch.
 struct ParquetRowStream {
     reader: ParquetRecordBatchReader,
     buffer: VecDeque<DatomRow>,
@@ -668,6 +695,7 @@ impl ParquetRowStream {
     }
 }
 
+/// Min-heap wrapper over [`DatomRow`] (reversed `Ord` for `BinaryHeap`) used by k-way compaction merge.
 #[derive(Debug)]
 struct HeapEntry {
     stream_idx: usize,
@@ -695,6 +723,7 @@ impl PartialOrd for HeapEntry {
     }
 }
 
+/// Deduplicates identical `(e, a, v, t, op, valid_from)` rows in a sorted group, keeping the minimum `valid_to`.
 fn dedup_sorted_group(rows: &mut Vec<DatomRow>) {
     rows.dedup_by(|dup, kept| {
         if kept.e == dup.e
@@ -712,6 +741,8 @@ fn dedup_sorted_group(rows: &mut Vec<DatomRow>) {
     });
 }
 
+/// Resolves each assertion's `valid_to` to `min(ev.valid_to, next.valid_from).max(ev.valid_from)`
+/// and diverts retractions (`op == false`) into `stripped_retractions`.
 fn resolve_timeline<F>(
     events: &[DatomRow],
     stripped_retractions: &mut Vec<DatomRow>,
@@ -739,6 +770,7 @@ where
     Ok(())
 }
 
+/// Bounded-memory Parquet writer that flushes [`MAX_ROW_GROUP_SIZE`] chunks to `.tmp`, syncs, and atomically renames.
 struct ChunkedParquetSink {
     writer: ArrowWriter<File>,
     sync_handle: File,
@@ -801,12 +833,14 @@ impl ChunkedParquetSink {
     }
 }
 
+/// Cold-tier Parquet flusher and streaming bitemporal compactor rooted at `data_dir/parquet`.
 #[derive(Clone)]
 pub struct BackgroundCompactor {
     data_dir: PathBuf,
 }
 
 impl BackgroundCompactor {
+    /// Creates a [`BackgroundCompactor`] targeting `data_dir` and ensures `data_dir/parquet` exists.
     pub fn new(data_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&data_dir);
         let _ = fs::create_dir_all(data_dir.join("parquet"));
@@ -814,6 +848,11 @@ impl BackgroundCompactor {
         Self { data_dir }
     }
 
+    /// Sorts `batch` in `(e, a, valid_from, t, op, v)` order and atomically writes `part-<tx_id>.parquet`.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Io`], [`MesoError::Parquet`], [`MesoError::Arrow`], or [`MesoError::CorruptedData`]
+    /// if decoding the batch or writing/renaming the Parquet file fails.
     #[allow(
         clippy::needless_pass_by_value,
         reason = "owned RecordBatch signature preserved for public BackgroundCompactor::flush_to_parquet API"
@@ -837,6 +876,15 @@ impl BackgroundCompactor {
         Ok(file_path)
     }
 
+    /// Synchronously k-way merges `file_paths` (and their retraction sidecars) into `compacted-<output_id>.parquet`.
+    ///
+    /// Resolves bitemporal `valid_to` boundaries for both `Cardinality::One` and `Cardinality::Many`
+    /// (`many_attr_ids`) attributes and writes stripped retractions to `retract-<output_id>.parquet`
+    /// before atomically publishing the compacted file. Source files are retained for snapshot isolation.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Io`], [`MesoError::Parquet`], [`MesoError::Arrow`], or [`MesoError::CorruptedData`]
+    /// on stream read, decode, or atomic write failure.
     pub fn compact_retaining_sources_sync(
         &self,
         file_paths: &[PathBuf],
@@ -976,6 +1024,10 @@ impl BackgroundCompactor {
         Ok(output_path)
     }
 
+    /// Async wrapper around [`BackgroundCompactor::compact_retaining_sources_sync`].
+    ///
+    /// # Errors
+    /// Propagates any error returned by [`BackgroundCompactor::compact_retaining_sources_sync`].
     #[allow(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
@@ -990,6 +1042,10 @@ impl BackgroundCompactor {
         self.compact_retaining_sources_sync(file_paths, output_id, many_attr_ids)
     }
 
+    /// Compacts `file_paths` into `compacted-<output_id>.parquet` and removes the superseded source files and sidecars.
+    ///
+    /// # Errors
+    /// Propagates any compaction error from [`BackgroundCompactor::compact_retaining_sources`].
     pub async fn compact(&self, file_paths: &[PathBuf], output_id: u64) -> Result<PathBuf> {
         let output_path = self
             .compact_retaining_sources(file_paths, output_id, &[])

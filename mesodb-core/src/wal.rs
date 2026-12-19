@@ -1,5 +1,16 @@
 // mesodb-core/src/wal.rs
 
+//! Crash-safe, `CRC32`-framed Write-Ahead Log (`Wal`) with 2 ms asynchronous group commit.
+//!
+//! # On-Disk Format & Recovery Invariants
+//! - **File Header (16 bytes):** `WAL_MAGIC` (`MESOWAL\0`), `WAL_VERSION` (`1`), and 4 reserved zero bytes.
+//! - **Frame Format:** `[len: u32 LE][crc32: u32 LE][rkyv payload]`, where `0 < len <= MAX_WAL_FRAME_BYTES` (`64 MiB`).
+//! - **Torn-Tail Recovery:** `Wal::recover` replays frames sequentially and stops at the first
+//!   truncated length, `CRC32` mismatch, or `rkyv` decode error, truncating the file to `last_valid_offset`.
+//! - **Group Commit:** `Wal::open` spawns a background Tokio task that micro-batches concurrent
+//!   `WalSyncMode::Strict` sync waiters for up to 2 ms (or 1,000 waiters) into a single `sync_data`
+//!   call on a blocking thread pool, guarded by an atomic `dirty_since_sync` flag.
+
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
@@ -25,23 +36,35 @@ use crate::{
 #[path = "tests/wal_tests.rs"]
 mod tests;
 
+/// 8-byte magic header identifying a `MesoDB` Write-Ahead Log file.
 pub const WAL_MAGIC: &[u8; 8] = b"MESOWAL\0";
+/// Current binary WAL format version.
 pub const WAL_VERSION: u32 = 1;
+/// Fixed length in bytes of the leading WAL file header.
 pub const WAL_HEADER_LEN: u64 = 16;
+/// Maximum allowed byte length of a single serialized [`WalEntry`] payload (`64 MiB`).
 pub const MAX_WAL_FRAME_BYTES: u32 = 64 * 1024 * 1024; // 64 MiB
 
+/// Atomic record persisted as a `CRC32`-protected `rkyv` frame in the [`Wal`].
 #[derive(Debug, Archive, Serialize, Deserialize)]
 pub enum WalEntry {
+    /// Committed batch of bitemporal [`Datom`] assertions and retractions.
     DataBatch(Vec<Datom>),
+    /// Durable schema attribute registration or alteration.
     SchemaMutation(SchemaMutation),
 }
 
+/// Control messages sent from the writer to the background group-commit flusher task.
 pub enum WalMessage {
+    /// Requests durability confirmation once the next batched `sync_data` completes.
     Sync(oneshot::Sender<()>),
+    /// Replaces the flusher's file descriptor after an atomic checkpoint or eviction rewrite.
     UpdateFile(File),
+    /// Flushes any remaining dirty bytes immediately, acknowledges, and exits the task.
     Shutdown(oneshot::Sender<()>),
 }
 
+/// Append-only Write-Ahead Log with asynchronous group-commit fsync batching.
 pub struct Wal {
     file: File,
     path: PathBuf,
@@ -121,6 +144,11 @@ fn encode_wal_frame(entry: &WalEntry) -> Result<Vec<u8>> {
 }
 
 impl Wal {
+    /// Opens or creates a WAL file at `path`, validates its 16-byte header, and spawns the group-commit flusher.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Io`] on filesystem failure or [`MesoError::CorruptedData`] if an
+    /// existing file has a truncated header, invalid magic, or unsupported version.
     #[allow(
         clippy::suspicious_open_options,
         reason = "WAL opens with read+append for crash recovery and sequential writes"
@@ -230,6 +258,11 @@ impl Wal {
         })
     }
 
+    /// Serializes and appends `entry` as a `CRC32`-framed record at EOF, queuing a group-commit sync in `Strict` mode.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Serialization`] if `entry` is empty or exceeds [`MAX_WAL_FRAME_BYTES`],
+    /// or [`MesoError::Io`] on write failure.
     pub fn append_entry(&mut self, entry: &WalEntry, sync_mode: &WalSyncMode) -> Result<()> {
         let frame = encode_wal_frame(entry)?;
 
@@ -251,6 +284,7 @@ impl Wal {
         Ok(())
     }
 
+    /// Takes the oneshot receiver for the most recent [`WalSyncMode::Strict`] append so the caller can await durability.
     pub fn take_last_sync_rx(&mut self) -> Option<oneshot::Receiver<()>> {
         self.last_sync_rx.take()
     }
@@ -265,6 +299,10 @@ impl Wal {
         }
     }
 
+    /// Replays all valid [`WalEntry`] frames from offset [`WAL_HEADER_LEN`], truncating any torn or corrupted tail.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] if the 16-byte file header is invalid, or [`MesoError::Io`] on I/O failure.
     pub fn recover(&mut self) -> Result<Vec<WalEntry>> {
         validate_wal_header(&mut self.file)?;
 
@@ -322,6 +360,7 @@ impl Wal {
         Ok(all_entries)
     }
 
+    /// Atomically rewrites `retained` entries via `.tmp` + `sync_all` + `rename` and updates the background flusher FD.
     fn rewrite_entries(&mut self, retained: &[WalEntry]) -> Result<()> {
         let tmp_path = self.path.with_extension("tmp");
         {
@@ -359,9 +398,11 @@ impl Wal {
         Ok(())
     }
 
-    /// Checkpoints the WAL by rewriting it.
-    /// Drops any `DataBatch` with a transaction ID <= `safe_tx_id`.
-    /// Retains all `SchemaMutations` and newer `DataBatches`.
+    /// Rewrites the WAL dropping any [`WalEntry::DataBatch`] with `max(t) <= safe_tx_id` while keeping all schema mutations.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Io`], [`MesoError::CorruptedData`], or [`MesoError::Serialization`] if recovery or rewrite fails.
+    /// *(replaces existing doc comment)*
     pub fn checkpoint(&mut self, safe_tx_id: u64) -> Result<()> {
         let entries = self.recover()?;
         let mut retained = Vec::new();
@@ -383,9 +424,13 @@ impl Wal {
         self.rewrite_entries(&retained)
     }
 
-    /// Physically scrubs all datoms where `d.e == entity_id` or `d.v == Value::Ref(entity_id)`
-    /// from the WAL via atomic `.tmp` + `sync_all()` + `fs::rename`, preserving all
-    /// `SchemaMutation`s and other datoms, and updates the background WAL flusher FD.
+    /// Physically scrubs all datoms where `d.e == entity_id` or `d.v == Value::Ref(entity_id)` via atomic rewrite.
+    ///
+    /// Preserves all [`WalEntry::SchemaMutation`] records and updates the background flusher's file descriptor.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Io`], [`MesoError::CorruptedData`], or [`MesoError::Serialization`] if recovery or rewrite fails.
+    /// *(replaces existing doc comment)*
     pub fn evict_entity(&mut self, entity_id: EntityId) -> Result<()> {
         let entries = self.recover()?;
         let mut retained = Vec::with_capacity(entries.len());
@@ -407,6 +452,7 @@ impl Wal {
         self.rewrite_entries(&retained)
     }
 
+    /// Returns the parent directory containing this WAL file (defaulting to `"."`).
     pub fn data_dir(&self) -> PathBuf {
         self.path
             .parent()

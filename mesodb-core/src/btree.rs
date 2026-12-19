@@ -1,5 +1,19 @@
 // mesodb-core/src/btree.rs
 
+//! Copy-on-Write (`CoW`) 4 KiB paged `B+Tree` engine and covering index quartet (`EAVT`, `AEVT`, `AVET`, `VAET`).
+//!
+//! # Architecture & Crash-Safety Invariants
+//! - **Atomic Commits:** `CowBTree::flush` writes and fsyncs all dirty `NodePage` and `OverflowPage`
+//!   buffers *before* incrementing `tx_gen` and writing the alternating `MetaPage` slot (`tx_gen % 2`).
+//! - **Lock-Free MVCC Readers:** `BTreeSnapshot` holds a cloned `ReadPager` (`Arc<Mmap>`) plus an
+//!   immutable `root_page_id`. Overwritten pages are parked in `retired_generations` behind the prior
+//!   `Arc<Mmap>` and only recycled into `free_pages` once `Arc::strong_count == 1`.
+//! - **Zero-Allocation Traversal:** Range scans and `BTreeRangeCursor` walk leaves via a fixed
+//!   stack-allocated parent cursor (`[_; MAX_TREE_DEPTH]`) instead of mutable sibling pointers,
+//!   preserving strict `CoW` immutability and bounding tree height to `MAX_TREE_DEPTH` (`32`).
+//! - **Tombstones & Compaction:** Deletions write `TAG_TOMBSTONE` cells in-place without rebalancing;
+//!   `CowBTree::compact_file_filtered` rebuilds a clean file to physically purge tombstones and evicted entities.
+
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -28,6 +42,7 @@ use crate::{
 #[path = "tests/btree_tests.rs"]
 mod tests;
 
+/// Maximum supported `B+Tree` height; guards all traversals against cyclic page corruption.
 pub const MAX_TREE_DEPTH: usize = 32;
 
 type RetiredGeneration = (Arc<memmap2::Mmap>, Vec<u32>);
@@ -36,6 +51,7 @@ type RetiredGeneration = (Arc<memmap2::Mmap>, Vec<u32>);
 // Dual Ping-Pong Metapage & Freelist Helpers
 // ==============================================================================
 
+/// Verifies `CRC32`, magic, version, and page-pointer bounds for a candidate [`MetaPage`].
 fn parse_valid_metapage(page_bytes: &[u8; PAGE_SIZE]) -> Result<MetaPage, MesoError> {
     verify_page_crc(page_bytes)?;
     let meta: &MetaPage = bytemuck::try_from_bytes(page_bytes)
@@ -78,6 +94,8 @@ fn parse_valid_metapage(page_bytes: &[u8; PAGE_SIZE]) -> Result<MetaPage, MesoEr
     Ok(*meta)
 }
 
+/// Recovers the highest-`tx_gen` valid [`MetaPage`] from slots `0`/`1` and traverses any
+/// chained [`FreeListPage`]s with cycle detection, returning `(tx_gen, root_page_id, free_pages)`.
 fn load_metapages_and_freelist(
     write_pager: &mut WritePager,
 ) -> Result<(u64, u32, Vec<u32>), MesoError> {
@@ -173,6 +191,8 @@ fn load_metapages_and_freelist(
     Ok((winning_meta.tx_gen, winning_meta.root_page_id, free_pages))
 }
 
+/// Persists the combined `live_free_pages` and `retired_generations` into [`MetaPage::inline_free`]
+/// plus any overflow [`FreeListPage`] chain, fsyncing chain pages before updating slot `tx_gen % 2`.
 fn persist_metapage_and_freelist(
     write_pager: &mut WritePager,
     tx_gen: u64,
@@ -267,6 +287,8 @@ fn persist_metapage_and_freelist(
 // Value <-> CellValue Decoding Helpers (Shared by CowBTree & BTreeSnapshot)
 // ==============================================================================
 
+/// Decodes a [`CellValue`] into a typed [`Value`], following [`OverflowPage`] chains with cycle
+/// and `max_overflow_hops` protection via `fetch_overflow`.
 fn decode_cell_with<'a, F>(
     cell: &CellValue,
     max_overflow_hops: usize,
@@ -427,6 +449,7 @@ where
 // 3. Unified Generic CowBTree<K> & BTreeSnapshot<K>
 // ==============================================================================
 
+/// Single-writer Copy-on-Write (`CoW`) `B+Tree` backed by 4 KiB pages and dual ping-pong metapages.
 pub struct CowBTree<K: BTreeKey> {
     pub read_pager: ReadPager,
     pub write_pager: WritePager,
@@ -440,6 +463,11 @@ pub struct CowBTree<K: BTreeKey> {
 }
 
 impl<K: BTreeKey> CowBTree<K> {
+    /// Opens an existing `B+Tree` file or bootstraps a new genesis root (Page `2`) and dual metapages.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Io`] on filesystem failure or [`MesoError::CorruptedData`] if both
+    /// metapages, the freelist chain, or the recovered root page are corrupted.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, MesoError> {
         let mut write_pager = WritePager::open(path)?;
         let file_len = write_pager.file().metadata().map_err(MesoError::Io)?.len();
@@ -501,6 +529,10 @@ impl<K: BTreeKey> CowBTree<K> {
         })
     }
 
+    /// Fetches a [`NodePage`] from uncommitted `dirty_nodes` if present, otherwise from `read_pager`.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] if `page_id < FIRST_DATA_PAGE_ID` or node validation fails.
     #[inline]
     pub fn get_node(&self, page_id: u32) -> Result<&NodePage<K>, MesoError> {
         if page_id < FIRST_DATA_PAGE_ID {
@@ -521,6 +553,10 @@ impl<K: BTreeKey> CowBTree<K> {
         }
     }
 
+    /// Fetches an [`OverflowPage`] from uncommitted `dirty_overflows` if present, otherwise from `read_pager`.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] if `page_id < FIRST_DATA_PAGE_ID` or overflow validation fails.
     #[inline]
     pub fn get_overflow(&self, page_id: u32) -> Result<&OverflowPage, MesoError> {
         if page_id < FIRST_DATA_PAGE_ID {
@@ -541,6 +577,7 @@ impl<K: BTreeKey> CowBTree<K> {
         }
     }
 
+    /// Moves retired pages back into `free_pages` once their generation's `Arc<Mmap>` has `strong_count == 1`.
     fn reclaim_retired(&mut self) {
         self.retired_generations.retain_mut(|(old_mmap, pages)| {
             if Arc::strong_count(old_mmap) == 1 {
@@ -557,6 +594,7 @@ impl<K: BTreeKey> CowBTree<K> {
         });
     }
 
+    /// Allocates a reusable data page ID (`>= FIRST_DATA_PAGE_ID`), reclaiming retired generations first.
     pub fn allocate_page(&mut self) -> u32 {
         self.reclaim_retired();
         while let Some(id) = self.free_pages.pop() {
@@ -572,6 +610,7 @@ impl<K: BTreeKey> CowBTree<K> {
         id
     }
 
+    /// Frees an overflow page immediately if dirty-only, or schedules it in `pending_free` for post-commit retirement.
     pub fn free_overflow_page(&mut self, page_id: u32) {
         if page_id < FIRST_DATA_PAGE_ID {
             return;
@@ -583,6 +622,10 @@ impl<K: BTreeKey> CowBTree<K> {
         }
     }
 
+    /// Walks and schedules for reclamation any existing [`OverflowPage`] chain attached to `key`.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] if a cycle or corrupt page is detected while walking the chain.
     pub fn reclaim_existing_overflow_if_any(&mut self, key: K) -> Result<(), MesoError> {
         if let Some(existing) = self.get_kv(key)?
             && existing.inline_len == INLINE_LEN_OVERFLOW
@@ -607,6 +650,7 @@ impl<K: BTreeKey> CowBTree<K> {
         Ok(())
     }
 
+    /// Splits `bytes` into `OVERFLOW_DATA_CAP`-sized [`OverflowPage`] chunks and stages them in `dirty_overflows`.
     fn write_overflow_chain(&mut self, bytes: &[u8]) -> Result<u32, MesoError> {
         let mut first_page_id = 0u32;
         let mut prev_page_id = 0u32;
@@ -638,6 +682,10 @@ impl<K: BTreeKey> CowBTree<K> {
         Ok(first_page_id)
     }
 
+    /// Encodes a [`Value`] into a 24-byte [`CellValue`], spilling payloads `> 22` bytes to overflow pages.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Serialization`] for unsupported [`Value::List`] values or payloads `> u32::MAX` bytes.
     pub fn encode_value(&mut self, v: &Value) -> Result<CellValue, MesoError> {
         let mut payload = [0u8; INLINE_SSO_CAP];
         match v {
@@ -730,22 +778,38 @@ impl<K: BTreeKey> CowBTree<K> {
         }
     }
 
+    /// Decodes a [`CellValue`] using both uncommitted `dirty_overflows` and persisted `read_pager` pages.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] on invalid tags, UTF-8 errors, or corrupt overflow chains.
     pub fn decode_value(&self, cell: &CellValue) -> Result<Value, MesoError> {
         let max_hops = (self.read_pager.num_pages as usize) + self.dirty_overflows.len() + 1;
         decode_cell_with(cell, max_hops, |pid| self.get_overflow(pid))
     }
 
+    /// Inserts or updates `key` with encoded `v`, reclaiming any prior overflow chain for `key`.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Serialization`] or [`MesoError::CorruptedData`] on encoding or tree corruption.
     pub fn put_value(&mut self, key: K, v: &Value) -> Result<(), MesoError> {
         self.reclaim_existing_overflow_if_any(key)?;
         let cell = self.encode_value(v)?;
         self.put_kv(key, cell)
     }
 
+    /// Logically deletes `key` by writing a `TAG_TOMBSTONE` cell and reclaiming any prior overflow chain.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] if tree descent or overflow reclamation encounters corruption.
     pub fn delete_key(&mut self, key: K) -> Result<(), MesoError> {
         self.reclaim_existing_overflow_if_any(key)?;
         self.put_kv(key, CellValue::tombstone())
     }
 
+    /// Point-looks up `target_key` in O(log N), returning `Ok(None)` if absent or tombstoned.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] if descent exceeds [`MAX_TREE_DEPTH`] or hits a corrupt page.
     pub fn get_kv(&self, target_key: K) -> Result<Option<CellValue>, MesoError> {
         let mut current_page_id = self.root_page_id;
         let mut depth = 0usize;
@@ -784,6 +848,10 @@ impl<K: BTreeKey> CowBTree<K> {
         }
     }
 
+    /// Inserts or overwrites `(key, val)` via Copy-on-Write path cloning, splitting the root if full.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] if descent exceeds [`MAX_TREE_DEPTH`] or hits a corrupt page.
     pub fn put_kv(&mut self, key: K, val: CellValue) -> Result<(), MesoError> {
         let (new_root_id, split_opt) = self.insert_into_node(self.root_page_id, key, val, 0)?;
 
@@ -809,6 +877,7 @@ impl<K: BTreeKey> CowBTree<K> {
         Ok(())
     }
 
+    /// Recursive `CoW` insert helper; clones clean pages on first touch and returns `Some((split_key, right_id))` on split.
     fn insert_into_node(
         &mut self,
         page_id: u32,
@@ -989,6 +1058,13 @@ impl<K: BTreeKey> CowBTree<K> {
         }
     }
 
+    /// Atomically commits all dirty nodes, overflows, and freelist updates via dual-metapage flip.
+    ///
+    /// Fsyncs data pages first, swaps the active [`ReadPager`], advances `tx_gen`, writes slot
+    /// `tx_gen % 2`, and fsyncs again. No-op if there are no dirty pages or pending frees.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Io`] on disk sync failure or [`MesoError::Serialization`] on `tx_gen` overflow.
     pub fn flush(&mut self) -> Result<(), MesoError> {
         if self.dirty_nodes.is_empty()
             && self.dirty_overflows.is_empty()
@@ -1047,6 +1123,7 @@ impl<K: BTreeKey> CowBTree<K> {
         Ok(())
     }
 
+    /// Captures a lock-free, O(1) [`BTreeSnapshot`] pinned to the latest flushed `ReadPager` and `root_page_id`.
     pub fn snapshot(&self) -> BTreeSnapshot<K> {
         BTreeSnapshot {
             pager: self.read_pager.clone(),
@@ -1055,9 +1132,14 @@ impl<K: BTreeKey> CowBTree<K> {
         }
     }
 
-    /// Rebuilds the B+Tree into a clean file at `path` containing only live (non-tombstoned)
-    /// entries for which `keep(&key, decoded_val)` returns `true`, physically erasing all
-    /// excluded entries, tombstones, freed overflow chains, and historical `CoW` pages in one pass.
+    /// Rebuilds the `B+Tree` into a clean file at `path` retaining only live entries matching `keep`.
+    ///
+    /// Physically erases excluded entries, tombstones, freed overflow chains, and historical `CoW`
+    /// pages in a single atomic `.idx.tmp` + `rename` pass.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::Io`], [`MesoError::CorruptedData`], or [`MesoError::Serialization`] on rebuild failure.
+    /// *(replaces existing doc comment)*
     pub fn compact_file_filtered<P, F>(
         &mut self,
         path: P,
@@ -1102,6 +1184,7 @@ impl<K: BTreeKey> CowBTree<K> {
     }
 }
 
+/// Lock-free, immutable MVCC snapshot of a [`CowBTree`] pinned to a specific `root_page_id`.
 pub struct BTreeSnapshot<K: BTreeKey> {
     pub pager: ReadPager,
     pub root_page_id: u32,
@@ -1119,6 +1202,10 @@ impl<K: BTreeKey> Clone for BTreeSnapshot<K> {
 }
 
 impl<K: BTreeKey> BTreeSnapshot<K> {
+    /// Point-looks up `target_key` in O(log N), returning `Ok(None)` if absent or tombstoned.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] if descent exceeds [`MAX_TREE_DEPTH`] or hits a corrupt page.
     pub fn get_kv(&self, target_key: K) -> Result<Option<CellValue>, MesoError> {
         let mut current_page_id = self.root_page_id;
         let mut depth = 0usize;
@@ -1157,6 +1244,12 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
         }
     }
 
+    /// Streams all live `(K, &CellValue)` entries in `[start_key..=end_key]` in ascending key order.
+    ///
+    /// Uses a zero-allocation stack cursor (`[_; MAX_TREE_DEPTH]`); stops early if `f` returns `Ok(false)`.
+    ///
+    /// # Errors
+    /// Propagates errors from `f` or returns [`MesoError::CorruptedData`] on corrupt tree structure.
     pub fn for_each_range<F>(&self, start_key: K, end_key: K, mut f: F) -> Result<(), MesoError>
     where
         F: FnMut(K, &CellValue) -> Result<bool, MesoError>,
@@ -1274,6 +1367,10 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
         Ok(())
     }
 
+    /// Collects all live `(K, CellValue)` entries in `[start_key..=end_key]` into a `Vec`.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] if traversal encounters corrupt pages.
     pub fn range_scan(&self, start_key: K, end_key: K) -> Result<Vec<(K, CellValue)>, MesoError> {
         let mut results = Vec::new();
         self.for_each_range(start_key, end_key, |k, cell| {
@@ -1283,6 +1380,10 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
         Ok(results)
     }
 
+    /// Decodes a [`CellValue`] from this snapshot's immutable [`ReadPager`].
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] on invalid tags, UTF-8 errors, or corrupt overflow chains.
     pub fn decode_value(&self, cell: &CellValue) -> Result<Value, MesoError> {
         let max_hops = self.pager.num_pages as usize;
         decode_cell_with(cell, max_hops, |pid| self.pager.get_overflow(pid))
@@ -1401,10 +1502,12 @@ impl<K: BTreeKey> BTreeSnapshot<K> {
 
 // --- 4.1 EavtIndex / EavtSnapshot ---
 
+/// Mutable `EAVT` (`Entity -> Attribute -> Value`) `CoW` `B+Tree` index for "Now" state.
 pub struct EavtIndex {
     pub core: CowBTree<EavtKey>,
 }
 
+/// Lock-free MVCC snapshot of [`EavtIndex`].
 #[derive(Clone)]
 pub struct EavtSnapshot {
     pub core: BTreeSnapshot<EavtKey>,
@@ -1634,10 +1737,12 @@ impl EavtSnapshot {
 
 // --- 4.2 AevtIndex / AevtSnapshot ---
 
+/// Mutable `AEVT` (`Attribute -> Entity -> Value`) `CoW` `B+Tree` index for attribute-wide scans.
 pub struct AevtIndex {
     pub core: CowBTree<AevtKey>,
 }
 
+/// Lock-free MVCC snapshot of [`AevtIndex`].
 #[derive(Clone)]
 pub struct AevtSnapshot {
     pub core: BTreeSnapshot<AevtKey>,
@@ -1811,10 +1916,12 @@ impl AevtSnapshot {
 
 // --- 4.3 AvetIndex / AvetSnapshot (Covering Value Index) ---
 
+/// Mutable `AVET` (`Attribute -> Value -> Entity`) covering value index supporting equality and range scans.
 pub struct AvetIndex {
     pub core: CowBTree<AvetKey>,
 }
 
+/// Lock-free MVCC snapshot of [`AvetIndex`].
 #[derive(Clone)]
 pub struct AvetSnapshot {
     pub core: BTreeSnapshot<AvetKey>,
@@ -1958,10 +2065,12 @@ impl AvetSnapshot {
 
 // --- 4.4 VaetIndex / VaetSnapshot (Reverse Reference Graph Index) ---
 
+/// Mutable `VAET` (`TargetEntity -> Attribute -> SourceEntity`) reverse-reference graph index.
 pub struct VaetIndex {
     pub core: CowBTree<VaetKey>,
 }
 
+/// Lock-free MVCC snapshot of [`VaetIndex`].
 #[derive(Clone)]
 pub struct VaetSnapshot {
     pub core: BTreeSnapshot<VaetKey>,
@@ -2050,6 +2159,10 @@ pub type NowIndexSnapshot = EavtSnapshot;
 pub type AvtIndex = AvetIndex;
 pub type AvtIndexSnapshot = AvetSnapshot;
 
+/// Stateful, zero-allocation forward cursor over an inclusive key range of a [`BTreeSnapshot`].
+///
+/// Maintains a fixed-size parent stack (`[_; MAX_TREE_DEPTH]`) to cross leaf boundaries without
+/// sibling pointers and skips `TAG_TOMBSTONE` cells transparently.
 pub struct BTreeRangeCursor<'a, K: BTreeKey> {
     pager: &'a ReadPager,
     end_key: K,
@@ -2129,6 +2242,10 @@ impl<'a, K: BTreeKey> BTreeRangeCursor<'a, K> {
         }
     }
 
+    /// Advances the cursor and returns the next live `(K, CellValue)` within `end_key`, or `Ok(None)` when exhausted.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] if a non-leaf page, empty internal node, or depth overflow is encountered.
     pub fn next_entry(&mut self) -> Result<Option<(K, CellValue)>, MesoError> {
         while !self.finished {
             let node = self.pager.get_node::<K>(self.leaf_page_id)?;
@@ -2210,6 +2327,10 @@ impl<'a, K: BTreeKey> BTreeRangeCursor<'a, K> {
 }
 
 impl<K: BTreeKey> BTreeSnapshot<K> {
+    /// Creates a lazy, zero-allocation [`BTreeRangeCursor`] over `[start_key..=end_key]`.
+    ///
+    /// # Errors
+    /// Returns [`MesoError::CorruptedData`] if initial descent to `start_key` hits a corrupt page.
     pub fn range_cursor(
         &self,
         start_key: K,

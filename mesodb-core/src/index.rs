@@ -1,5 +1,15 @@
 // mesodb-core/src/index.rs
 
+//! In-memory bitemporal timeline index (`IndexManager`) for uncompacted writes and uniqueness checks.
+//!
+//! # Timeline & Uniqueness Invariants
+//! - Each `Timeline` (`Vec<(i64, Option<T>)>`) is kept sorted in non-decreasing `valid_time` order.
+//! - Chronological inserts append in O(1) amortized; out-of-order backdated inserts place the new
+//!   event strictly *after* any existing events at the same `valid_time` (`partition_point(|&(t, _)| t <= valid_time)`)
+//!   so newer transactions always win reverse-order lookups.
+//! - The two-level `unique_index` (`AttributeId -> Value -> Timeline<EntityId>`) enables zero-clone
+//!   `&Value` lookups for `SQL:2011 WITHOUT OVERLAPS` conflict validation.
+
 use ahash::AHashMap;
 
 use crate::types::{AttributeId, EntityId, Value};
@@ -8,8 +18,10 @@ use crate::types::{AttributeId, EntityId, Value};
 #[path = "tests/index_tests.rs"]
 mod tests;
 
+/// Chronologically ordered `(valid_time, Option<T>)` event log where `None` marks a retraction.
 pub type Timeline<T> = Vec<(i64, Option<T>)>;
 
+/// In-memory bitemporal timeline index for recent uncompacted datoms, multi-valued sets, and unique constraints.
 #[derive(Debug, Default, Clone)]
 pub struct IndexManager {
     /// Flattened EAVT Index: (`EntityId`, `AttributeId`) -> flat timeline vector
@@ -24,6 +36,7 @@ pub struct IndexManager {
 }
 
 impl IndexManager {
+    /// Creates an empty [`IndexManager`].
     pub fn new() -> Self {
         Self::default()
     }
@@ -44,6 +57,7 @@ impl IndexManager {
         }
     }
 
+    /// Inserts a `Cardinality::One` assertion `(e, a, v)` at `valid_time`, updating `unique_index` if `is_unique`.
     pub fn insert(
         &mut self,
         e: EntityId,
@@ -66,6 +80,7 @@ impl IndexManager {
         }
     }
 
+    /// Records a `Cardinality::One` retraction for `(e, a, v)` at `valid_time`, updating `unique_index` if `is_unique`.
     pub fn remove(
         &mut self,
         e: EntityId,
@@ -83,16 +98,19 @@ impl IndexManager {
         }
     }
 
+    /// Records membership of `v` in the `Cardinality::Many` set `(e, a)` starting at `valid_time`.
     pub fn insert_many(&mut self, e: EntityId, a: AttributeId, v: Value, valid_time: i64) {
         let timeline = self.eavt_many.entry((e, a, v)).or_default();
         Self::insert_timeline(timeline, valid_time, Some(()));
     }
 
+    /// Records retraction of `v` from the `Cardinality::Many` set `(e, a)` starting at `valid_time`.
     pub fn remove_many(&mut self, e: EntityId, a: AttributeId, v: Value, valid_time: i64) {
         let timeline = self.eavt_many.entry((e, a, v)).or_default();
         Self::insert_timeline(timeline, valid_time, None);
     }
 
+    /// Returns `true` if `v` is currently a live member of `(e, a)` as of `valid_time`.
     pub fn has_many_value_at(
         &self,
         e: EntityId,
@@ -106,6 +124,7 @@ impl IndexManager {
             .is_some_and(|(_, opt_present)| opt_present.is_some())
     }
 
+    /// Returns the effective `Cardinality::One` value for `(e, a)` at `valid_time`, or `None` if absent/retracted.
     pub fn get_value_at(&self, e: EntityId, a: AttributeId, valid_time: i64) -> Option<&Value> {
         self.eavt
             .get(&(e, a))
@@ -116,6 +135,7 @@ impl IndexManager {
             .and_then(|(_, opt_v)| opt_v.as_ref())
     }
 
+    /// Inserts a `Cardinality::Many` assertion `(e, a, v)` at `valid_time` and records `unique_index` ownership if `is_unique`.
     pub fn insert_many_with_unique(
         &mut self,
         e: EntityId,
@@ -136,6 +156,7 @@ impl IndexManager {
         self.insert_many(e, a, v, valid_time);
     }
 
+    /// Retracts a `Cardinality::Many` assertion `(e, a, v)` at `valid_time` and clears `unique_index` ownership if `is_unique`.
     pub fn remove_many_with_unique(
         &mut self,
         e: EntityId,
@@ -156,6 +177,7 @@ impl IndexManager {
         self.remove_many(e, a, v, valid_time);
     }
 
+    /// Returns the live owner `EntityId` of unique `(a, v)` at `valid_time`, verifying the owner still holds `v`.
     pub fn get_owner_of_unique_at(
         &self,
         a: AttributeId,
@@ -175,7 +197,11 @@ impl IndexManager {
         None
     }
 
-    /// SQL:2011 WITHOUT OVERLAPS validation bounded by `requester`'s next event on `(requester, a)`.
+    /// Checks `SQL:2011 WITHOUT OVERLAPS` uniqueness over `[valid_time, next_requester_event)` for `(a, v)`.
+    ///
+    /// Returns `Some(conflicting_owner)` if another entity holds `(a, v)` at any point before
+    /// `requester`'s next state transition on `(requester, a)` (or `i64::MAX` if none exists).
+    /// *(replaces existing doc comment)*
     pub fn get_future_unique_conflict(
         &self,
         a: AttributeId,
