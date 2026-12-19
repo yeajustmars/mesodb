@@ -1,5 +1,7 @@
 // mesodb-server/src/config.rs
 
+//! Layered CLI, environment variable, and TOML configuration loader for `mesodb-server`.
+
 use std::{
     fmt,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
@@ -42,19 +44,19 @@ pub struct CliArgs {
     #[arg(long)]
     pub data_dir: Option<PathBuf>,
 
-    /// HTTP API bind address (e.g. 127.0.0.1:8080).
+    /// HTTP API bind address (e.g., `127.0.0.1:8080`).
     #[arg(long)]
     pub http_addr: Option<String>,
 
-    /// Arrow Flight gRPC bind address (e.g. 127.0.0.1:50051).
+    /// Arrow Flight gRPC bind address (e.g., `127.0.0.1:50051`).
     #[arg(long)]
     pub flight_addr: Option<String>,
 
-    /// Core storage profile: embedded, balanced, or server.
+    /// Core storage profile: `embedded`, `balanced`, or `server`.
     #[arg(long)]
     pub storage_profile: Option<String>,
 
-    /// WAL durability mode: strict or background.
+    /// WAL durability mode: `strict` or `background`.
     #[arg(long)]
     pub wal_sync_mode: Option<String>,
 
@@ -75,28 +77,64 @@ pub struct CliArgs {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FileConfig {
+    /// Optional data directory or `.db` WAL file path.
     pub data_dir: Option<PathBuf>,
+    /// Optional HTTP bind address string.
     pub http_addr: Option<String>,
+    /// Optional Arrow Flight gRPC bind address string.
     pub flight_addr: Option<String>,
+    /// Optional core storage profile name (`"embedded"`, `"balanced"`, or `"server"`).
     pub storage_profile: Option<String>,
+    /// Optional WAL sync mode name (`"strict"` or `"background"`).
     pub wal_sync_mode: Option<String>,
+    /// Optional static Bearer API key.
     pub api_key: Option<String>,
+    /// Optional maximum HTTP and Flight request payload size in bytes.
     pub max_body_bytes: Option<usize>,
+    /// Optional default and maximum query timeout in milliseconds.
     pub default_query_timeout_ms: Option<u64>,
+    /// Optional override for JIT schema attribute creation during transactions.
     pub allow_jit_schema: Option<bool>,
 }
 
 /// Fully resolved and validated server configuration.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use mesodb_server::config::{CliArgs, ServerConfig};
+///
+/// let cfg = ServerConfig::load_from(
+///     CliArgs {
+///         storage_profile: Some("embedded".to_string()),
+///         ..CliArgs::default()
+///     },
+///     |_| None,
+/// )?;
+/// assert_eq!(cfg.default_query_timeout_ms, 30_000);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerConfig {
+    /// Directory (or `.db` file path) where `MesoDB` stores WAL, indexes, and Parquet files.
     pub data_dir: PathBuf,
+    /// Resolved socket address for the Axum HTTP API server.
     pub http_addr: SocketAddr,
+    /// Resolved socket address for the Tonic Arrow Flight gRPC server.
     pub flight_addr: SocketAddr,
+    /// Selected core resource [`Profile`].
     pub storage_profile: Profile,
+    /// Active WAL durability mode ([`WalSyncMode`]).
     pub wal_sync_mode: WalSyncMode,
+    /// Optional static Bearer API key; when `None`, authentication is disabled.
     pub api_key: Option<String>,
+    /// Maximum allowed HTTP request body size and Arrow Flight `do_put` stream byte budget.
     pub max_body_bytes: usize,
+    /// Default and hard upper-bound query execution timeout in milliseconds.
     pub default_query_timeout_ms: u64,
+    /// Whether transactions may automatically create undefined attributes via JIT schema.
     pub allow_jit_schema: bool,
 }
 
@@ -118,13 +156,23 @@ impl Default for ServerConfig {
 
 impl ServerConfig {
     /// Parses CLI arguments and resolves configuration using process environment variables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if the optional TOML config file cannot be read or parsed, or if
+    /// any configuration value fails validation.
     pub fn load() -> Result<Self, ConfigError> {
         let cli = CliArgs::parse();
         Self::load_from(cli, |k| std::env::var(k).ok())
     }
 
-    /// Deterministically resolves configuration with strict precedence:
-    /// `CLI > Env > TOML > Default`.
+    /// Deterministically resolves configuration with strict precedence: `CLI > Env > TOML > Default`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if the TOML file cannot be read or contains unknown/invalid fields,
+    /// or if socket addresses, profile names, WAL sync modes, `api_key`, `max_body_bytes`, or
+    /// `default_query_timeout_ms` are invalid.
     pub fn load_from<F>(cli: CliArgs, env_lookup: F) -> Result<Self, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
@@ -266,12 +314,11 @@ impl ServerConfig {
         })
     }
 
-    /// Returns the WAL/database file path expected by `MesoDb::open`.
+    /// Returns the WAL/database file path expected by [`mesodb_core::MesoDb::open`].
     ///
-    /// `MesoDb::open(path, ...)` derives its data directory from `path.parent()`
-    /// and opens `path` itself as the WAL file. Therefore, if `self.data_dir`
-    /// already ends with a `.db` extension it is returned as-is; otherwise
-    /// `mesodb.db` is appended inside `self.data_dir`.
+    /// [`mesodb_core::MesoDb::open`] derives its data directory from `path.parent()` and opens
+    /// `path` itself as the WAL file. If `self.data_dir` already ends with a `.db` extension it
+    /// is returned as-is; otherwise `mesodb.db` is appended inside `self.data_dir`.
     pub fn db_file_path(&self) -> PathBuf {
         if self
             .data_dir
@@ -285,7 +332,7 @@ impl ServerConfig {
         }
     }
 
-    /// Builds the corresponding `mesodb_core::config::Config` for this server configuration.
+    /// Builds the corresponding [`mesodb_core::config::Config`] for this server configuration.
     pub fn to_core_config(&self) -> CoreConfig {
         let mut cfg = CoreConfig::for_profile(self.storage_profile);
         cfg.storage.wal_sync_mode = self.wal_sync_mode.clone();
@@ -295,8 +342,8 @@ impl ServerConfig {
 
     /// Clamps an optional per-request timeout against `default_query_timeout_ms`.
     ///
-    /// `None` and `Some(0)` fall back to `default_query_timeout_ms`. Positive
-    /// values are capped at `default_query_timeout_ms`.
+    /// `None` and `Some(0)` fall back to `default_query_timeout_ms`. Positive values are capped
+    /// at `default_query_timeout_ms`.
     pub fn effective_timeout(&self, requested_ms: Option<u64>) -> Duration {
         let ms = match requested_ms {
             Some(ms) if ms > 0 => ms.min(self.default_query_timeout_ms),
@@ -543,9 +590,6 @@ allow_jit_schema = false
             cfg.effective_timeout(Some(999_999)),
             Duration::from_secs(30)
         );
-        assert_eq!(
-            cfg.effective_timeout(Some(0)),
-            Duration::from_secs(30)
-        );
+        assert_eq!(cfg.effective_timeout(Some(0)), Duration::from_secs(30));
     }
 }

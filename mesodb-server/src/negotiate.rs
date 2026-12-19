@@ -1,5 +1,7 @@
 // mesodb-server/src/negotiate.rs
 
+//! EDN-first HTTP content negotiation, request body format detection, and wire string escaping.
+
 use std::fmt::Write as _;
 
 use axum::{
@@ -11,9 +13,12 @@ use mesodb_core::db::OutputFormat;
 /// Unified response wire format negotiated across all HTTP endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ResponseFormat {
+    /// Extensible Data Notation (`application/edn`), the native `MesoDB` default.
     #[default]
     Edn,
+    /// JavaScript Object Notation (`application/json`).
     Json,
+    /// Plain-text tabular output (`text/plain; charset=utf-8`), supported on query endpoints only.
     Tabular,
 }
 
@@ -27,7 +32,7 @@ impl ResponseFormat {
         }
     }
 
-    /// Converts to the corresponding `mesodb_core::db::OutputFormat`.
+    /// Converts this HTTP format into the corresponding [`OutputFormat`].
     pub fn to_core_output_format(self) -> OutputFormat {
         match self {
             ResponseFormat::Edn => OutputFormat::Edn,
@@ -36,7 +41,7 @@ impl ResponseFormat {
         }
     }
 
-    /// Parses an explicit format parameter (query string or body field).
+    /// Parses an explicit format parameter from a query string or request body field.
     pub fn parse_explicit(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "edn" | "application/edn" => Some(Self::Edn),
@@ -50,7 +55,9 @@ impl ResponseFormat {
 /// Detected wire format of an incoming HTTP request body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestBodyFormat {
+    /// EDN request payload (`application/edn`).
     Edn,
+    /// JSON request payload (`application/json`).
     Json,
 }
 
@@ -58,7 +65,12 @@ pub enum RequestBodyFormat {
 /// 1. Explicit `format` parameter
 /// 2. HTTP `Accept` header (RFC 9110 media ranges + `;q=` weights; wildcards fall through)
 /// 3. HTTP `Content-Type` mirroring (applies to all verbs)
-/// 4. Native `MesoDB` default (`ResponseFormat::Edn`)
+/// 4. Native `MesoDB` default ([`ResponseFormat::Edn`])
+///
+/// # Errors
+///
+/// Returns `Err(String)` if `explicit_format` is unrecognized or requests `"tabular"` when
+/// `allow_tabular` is `false`.
 pub fn negotiate_format(
     headers: &HeaderMap,
     explicit_format: Option<&str>,
@@ -106,14 +118,18 @@ pub fn negotiate_format(
     Ok(ResponseFormat::Edn)
 }
 
-/// Infallible header-only negotiation for middleware and error paths.
+/// Performs infallible header-only format negotiation for middleware and error paths.
 #[inline]
 pub fn negotiate_header_format(headers: &HeaderMap) -> ResponseFormat {
     negotiate_format(headers, None, false).unwrap_or(ResponseFormat::Edn)
 }
 
-/// Detects whether an incoming request body is EDN or JSON from `Content-Type`
-/// (with payload sniffing fallback for missing or generic media types).
+/// Detects whether an incoming request body is EDN or JSON from `Content-Type`,
+/// falling back to payload sniffing for missing or generic media types.
+///
+/// # Errors
+///
+/// Returns `Err(String)` if the `Content-Type` header specifies an unsupported media type.
 pub fn detect_request_body_format(
     headers: &HeaderMap,
     body: &[u8],
@@ -140,7 +156,7 @@ pub fn detect_request_body_format(
     Ok(sniff_body_format(body))
 }
 
-/// Builds an HTTP response with `Content-Type` and `Vary: Accept, Content-Type`.
+/// Builds an HTTP [`Response`] with `Content-Type` and `Vary: Accept, Content-Type` headers.
 pub fn build_formatted_response(
     status: StatusCode,
     format: ResponseFormat,

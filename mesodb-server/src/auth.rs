@@ -1,5 +1,7 @@
 // mesodb-server/src/auth.rs
 
+//! Constant-time Bearer token verification and authentication middleware for HTTP and Arrow Flight.
+
 use std::sync::Arc;
 
 use axum::{
@@ -33,7 +35,7 @@ pub fn ct_eq(provided: &[u8], expected: &[u8]) -> bool {
 
 /// Extracts the Bearer token from an `Authorization` header value.
 ///
-/// Accepts RFC 6750 case-insensitive `Bearer` scheme followed by ASCII space(s)
+/// Accepts the RFC 6750 case-insensitive `Bearer` scheme followed by ASCII space(s)
 /// and a non-empty token.
 pub fn extract_bearer_token(auth_header: &str) -> Option<&str> {
     let trimmed = auth_header.trim();
@@ -53,13 +55,15 @@ pub fn verify_bearer_value(auth_header: Option<&str>, expected_api_key: Option<&
         return true;
     };
 
-    if let Some(token) = auth_header.and_then(extract_bearer_token) { ct_eq(token.as_bytes(), expected.as_bytes()) } else {
+    if let Some(token) = auth_header.and_then(extract_bearer_token) {
+        ct_eq(token.as_bytes(), expected.as_bytes())
+    } else {
         let _ = ct_eq(b"", expected.as_bytes());
         false
     }
 }
 
-/// Axum middleware enforcing Bearer token authentication on protected routes.
+/// Axum middleware enforcing Bearer token authentication on protected HTTP routes.
 pub async fn require_http_auth(
     State(state): State<Arc<AppState>>,
     request: Request,
@@ -81,6 +85,11 @@ pub async fn require_http_auth(
 }
 
 /// Tonic gRPC / Arrow Flight guard enforcing Bearer token authentication.
+///
+/// # Errors
+///
+/// Returns [`tonic::Status`] with `Code::Unauthenticated` if `expected_api_key` is `Some`
+/// and the `authorization` metadata entry is missing, malformed, or does not match.
 pub fn verify_flight_auth(
     metadata: &MetadataMap,
     expected_api_key: Option<&str>,

@@ -1,5 +1,7 @@
 // mesodb-server/src/error.rs
 
+//! Unified [`crate::error::ApiError`] classification and conversions to HTTP responses and Tonic gRPC statuses.
+
 use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -14,20 +16,33 @@ use crate::negotiate::{
 /// Unified HTTP and Arrow Flight API error classification.
 #[derive(Debug)]
 pub enum ApiError {
+    /// Client supplied malformed input, invalid syntax, or a type mismatch (`400 Bad Request`).
     BadRequest(String),
+    /// Missing or invalid Bearer authentication credentials (`401 Unauthorized`).
     Unauthorized(String),
+    /// Referenced schema attribute or resource does not exist (`404 Not Found`).
     NotFound(String),
+    /// Query execution exceeded its effective timeout (`408 Request Timeout`).
     Timeout(String),
+    /// Unique constraint violation or compare-and-swap (CAS) conflict (`409 Conflict`).
     Conflict(String),
+    /// Request body or Flight stream exceeded `max_body_bytes` (`413 Payload Too Large`).
     PayloadTooLarge(String),
+    /// Request `Content-Type` is not supported by the endpoint (`415 Unsupported Media Type`).
     UnsupportedMediaType(String),
-    NotLeader { leader_hint: Option<String> },
+    /// Node is a read-only cluster follower and cannot accept writes (`503 Service Unavailable`).
+    NotLeader {
+        /// Optional network address hint of the current cluster leader.
+        leader_hint: Option<String>,
+    },
+    /// Database is locked or temporarily unable to serve requests (`503 Service Unavailable`).
     ServiceUnavailable(String),
+    /// Sanitized internal engine or I/O failure (`500 Internal Server Error`).
     Internal(String),
 }
 
 impl ApiError {
-    /// Returns the HTTP status code for this error.
+    /// Returns the HTTP [`StatusCode`] corresponding to this error.
     pub fn status_code(&self) -> StatusCode {
         match self {
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
@@ -44,7 +59,7 @@ impl ApiError {
         }
     }
 
-    /// Returns the client-safe error message.
+    /// Returns the client-safe error message string.
     pub fn message(&self) -> &str {
         match self {
             ApiError::BadRequest(m)
@@ -60,7 +75,9 @@ impl ApiError {
         }
     }
 
-    /// Serializes this error as an HTTP response in the negotiated format.
+    /// Serializes this error as an HTTP [`Response`] in the negotiated [`ResponseFormat`].
+    ///
+    /// Automatically attaches `WWW-Authenticate: Bearer realm="mesodb"` on [`ApiError::Unauthorized`].
     pub fn into_response_with_format(self, format: ResponseFormat) -> Response {
         let status = self.status_code();
         let is_unauthorized = matches!(self, ApiError::Unauthorized(_));
@@ -105,7 +122,7 @@ impl ApiError {
         response
     }
 
-    /// Converts this API error into a Tonic gRPC `Status`.
+    /// Converts this API error into a Tonic gRPC [`Status`].
     pub fn into_tonic_status(self) -> Status {
         match self {
             ApiError::BadRequest(m) | ApiError::UnsupportedMediaType(m) => {
@@ -186,7 +203,7 @@ impl From<MesoError> for ApiError {
     }
 }
 
-/// Maps a `MesoError` to a sanitized Tonic gRPC `Status` using the shared `ApiError` classifier.
+/// Maps a [`MesoError`] to a sanitized Tonic gRPC [`Status`] using the shared [`ApiError`] classifier.
 pub fn map_meso_error_to_tonic(err: MesoError) -> Status {
     ApiError::from(err).into_tonic_status()
 }

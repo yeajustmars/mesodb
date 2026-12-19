@@ -1,5 +1,7 @@
 // mesodb-server/src/routes.rs
 
+//! Axum HTTP router assembly for `mesodb-server`.
+
 use std::sync::Arc;
 
 use axum::{
@@ -11,10 +13,36 @@ use axum::{
 
 use crate::{auth::require_http_auth, handlers, state::AppState};
 
-/// Builds the complete HTTP router for `mesodb-server`:
-/// - Unauthenticated liveness/readiness probes (`/health`, `/ready`)
-/// - Bearer-authenticated `/api/v1/*` endpoints and backwards-compatible legacy routes
-/// - Request body size guardrail enforced via `DefaultBodyLimit`
+/// Builds the complete HTTP [`Router`] for `mesodb-server`.
+///
+/// Mounts:
+/// - Unauthenticated liveness and readiness probes (`/health`, `/ready`)
+/// - Bearer-authenticated `/api/v1/*` endpoints and backwards-compatible legacy routes (`/schema`, `/transact`, `/query`)
+/// - Request body size guardrail enforced via [`DefaultBodyLimit`] using `state.config.max_body_bytes`
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let rt = tokio::runtime::Runtime::new()?;
+/// # rt.block_on(async {
+/// use std::sync::Arc;
+/// use mesodb_core::{Config, MesoDb, SchemaMap};
+/// use mesodb_server::{routes::build_router, state::AppState};
+///
+/// let dir = tempfile::tempdir()?;
+/// let db = Arc::new(MesoDb::open(
+///     dir.path().join("routes.db"),
+///     SchemaMap::new(),
+///     Config::embedded(),
+/// )?);
+/// let state = AppState::with_default_config(Arc::clone(&db));
+/// let _router = build_router(state);
+/// db.shutdown().await?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// # })
+/// # }
+/// ```
 pub fn build_router(state: Arc<AppState>) -> Router {
     let max_body_bytes = state.config.max_body_bytes;
 

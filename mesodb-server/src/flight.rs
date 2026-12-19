@@ -1,5 +1,7 @@
 // mesodb-server/src/flight.rs
 
+//! Apache Arrow Flight gRPC service implementation for high-throughput `MesoDB` ingestion and queries.
+
 use std::{
     collections::VecDeque,
     pin::Pin,
@@ -46,34 +48,40 @@ struct PreparedFlightResult {
 
 /// Wire envelope accepted by `get_flight_info` (`FlightDescriptor.cmd`) and `do_get` (`Ticket.ticket`).
 ///
-/// Backwards-compatible with `crate::dto::QueryRequest` JSON payloads while adding
+/// Backwards-compatible with [`crate::dto::QueryRequest`] JSON payloads while adding
 /// 2D bitemporal coordinates (`as_of_tx`, `as_of_tx_time`), `history`, `timeout_ms`,
 /// and internal single-use `prepared_id` handoff tokens.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FlightQueryTicket {
+    /// Datalog query string to execute.
     pub query: String,
-    #[serde(default)]
+    /// Optional valid-time coordinate in Unix microseconds.
     pub as_of: Option<i64>,
-    #[serde(default)]
+    /// Optional transaction-ID coordinate for 2D bitemporal time travel.
     pub as_of_tx: Option<u64>,
-    #[serde(default)]
+    /// Optional transaction-timestamp coordinate (Unix microseconds) for 2D bitemporal time travel.
     pub as_of_tx_time: Option<i64>,
-    #[serde(default)]
+    /// When `true`, queries complete bitemporal history (assertions and retractions).
     pub history: bool,
-    #[serde(default)]
+    /// Optional Datalog ruleset source string.
     pub rules: Option<String>,
-    #[serde(default)]
+    /// Optional per-request timeout in milliseconds (clamped by `ServerConfig::default_query_timeout_ms`).
     pub timeout_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Internal single-use token linking a `get_flight_info` pre-execution result to a subsequent `do_get`.
     pub prepared_id: Option<u64>,
 }
 
 /// Parses an Arrow Flight `Ticket` or `FlightDescriptor.cmd` byte payload into a [`FlightQueryTicket`].
 ///
 /// Supports:
-/// 1. Internal prepared handoff JSON envelopes (`prepared_id` + query options),
-/// 2. 2D bitemporal JSON tickets (`QueryRequest` / `FlightQueryTicket`),
-/// 3. Raw plain-text UTF-8 Datalog strings (e.g. `[:find ?e :where [?e :user/name ?n]]`).
+/// 1. Internal prepared handoff JSON envelopes (`prepared_id` + query options)
+/// 2. 2D bitemporal JSON tickets ([`crate::dto::QueryRequest`] / [`FlightQueryTicket`])
+/// 3. Raw plain-text UTF-8 Datalog strings (e.g., `[:find ?e :where [?e :user/name ?n]]`)
+///
+/// # Errors
+///
+/// Returns [`Status`] with `Code::InvalidArgument` if `bytes` is empty, invalid JSON, non-UTF-8,
+/// or contains an empty query string.
 pub fn parse_flight_ticket(bytes: &[u8]) -> Result<FlightQueryTicket, Status> {
     let trimmed = bytes.trim_ascii();
     if trimmed.is_empty() {
@@ -103,6 +111,11 @@ pub fn parse_flight_ticket(bytes: &[u8]) -> Result<FlightQueryTicket, Status> {
 ///
 /// ASCII decimal digits are checked before the 8-byte binary fallback so 8-digit
 /// decimal strings (such as `b"12345678"`) never collide with binary `u64` payloads.
+///
+/// # Errors
+///
+/// Returns [`Status`] with `Code::InvalidArgument` if `bytes` is empty, not valid decimal digits
+/// within `u64` range, and not an 8-byte binary slice.
 pub fn parse_evict_entity_id(bytes: &[u8]) -> Result<u64, Status> {
     if bytes.is_empty() {
         return Err(Status::invalid_argument(
@@ -131,6 +144,36 @@ pub fn parse_evict_entity_id(bytes: &[u8]) -> Result<u64, Status> {
     }
 }
 
+/// Tonic Apache Arrow [`FlightService`] implementation backed by [`AppState`].
+///
+/// Supports `get_flight_info`, `do_get` (with zero-copy 8,192-row slicing and bounded backpressure),
+/// `do_put` (atomic multi-batch ingestion with cumulative `max_body_bytes` enforcement),
+/// `list_actions`, and `do_action` (`"flush"`, `"compact"`, `"evict"`).
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let rt = tokio::runtime::Runtime::new()?;
+/// # rt.block_on(async {
+/// use std::sync::Arc;
+/// use mesodb_core::{Config, MesoDb, SchemaMap};
+/// use mesodb_server::{flight::MesoFlightServer, state::AppState};
+///
+/// let dir = tempfile::tempdir()?;
+/// let db = Arc::new(MesoDb::open(
+///     dir.path().join("flight.db"),
+///     SchemaMap::new(),
+///     Config::embedded(),
+/// )?);
+/// let state = AppState::with_default_config(Arc::clone(&db));
+/// let flight = MesoFlightServer::from_state(state);
+/// assert!(Arc::ptr_eq(&flight.state().db, &db));
+/// db.shutdown().await?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// # })
+/// # }
+/// ```
 pub struct MesoFlightServer {
     state: Arc<AppState>,
     prepared_cache: Mutex<VecDeque<PreparedFlightResult>>,
@@ -138,12 +181,12 @@ pub struct MesoFlightServer {
 }
 
 impl MesoFlightServer {
-    /// Creates a `MesoFlightServer` backed by default `ServerConfig` for backwards compatibility.
+    /// Creates a [`MesoFlightServer`] backed by [`crate::config::ServerConfig::default`].
     pub fn new(db: Arc<MesoDb>) -> Self {
         Self::from_state(AppState::with_default_config(db))
     }
 
-    /// Creates a `MesoFlightServer` sharing the unified `AppState`.
+    /// Creates a [`MesoFlightServer`] sharing the unified [`AppState`].
     pub fn from_state(state: Arc<AppState>) -> Self {
         Self {
             state,
@@ -152,7 +195,7 @@ impl MesoFlightServer {
         }
     }
 
-    /// Returns a reference to the underlying `AppState`.
+    /// Returns a reference to the underlying [`AppState`].
     pub fn state(&self) -> &Arc<AppState> {
         &self.state
     }

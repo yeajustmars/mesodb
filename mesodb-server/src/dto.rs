@@ -1,5 +1,7 @@
 // mesodb-server/src/dto.rs
 
+//! JSON and EDN request/response DTOs and value parsers for schema, transaction, query, and `with` endpoints.
+
 use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _};
 
 use chrono::{DateTime, NaiveDate};
@@ -18,8 +20,10 @@ use crate::{
     negotiate::{ResponseFormat, escape_edn_string, escape_json_string},
 };
 
+/// JSON error response envelope.
 #[derive(Debug, Serialize)]
 pub struct ErrorResponse {
+    /// Human-readable error message.
     pub error: String,
 }
 
@@ -27,29 +31,39 @@ pub struct ErrorResponse {
 // 1. SCHEMA DTOs (JSON & EDN)
 // =============================================================================
 
+/// JSON request payload for `POST /api/v1/schema`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SchemaRequest {
+    /// List of attribute definitions to register.
     pub attributes: Vec<SchemaAttributeDto>,
 }
 
+/// JSON attribute definition accepted inside [`SchemaRequest`].
 #[derive(Debug, Clone, Deserialize)]
 pub struct SchemaAttributeDto {
+    /// Namespaced keyword identifier starting with `:` (e.g., `":user/email"`).
     pub ident: String,
-    #[serde(alias = "valueType", alias = "value-type")]
+    /// Declared value type name (e.g., `"String"`, `":db.type/string"`, `"Int64"`).
     pub value_type: String,
-    #[serde(default)]
+    /// Optional cardinality (`"one"` or `"many"`); defaults to `"one"`.
     pub cardinality: Option<String>,
-    #[serde(default)]
+    /// Optional uniqueness mode (`"none"`, `"value"`, or `"identity"`).
     pub unique: Option<String>,
-    #[serde(default, alias = "isUnique", alias = "is-unique")]
+    /// Legacy boolean uniqueness flag used when `unique` is omitted.
     pub is_unique: bool,
-    #[serde(default, alias = "isComponent", alias = "is-component")]
+    /// Marks a `Ref` attribute as owning child component entities.
     pub is_component: bool,
-    #[serde(default, alias = "noHistory", alias = "no-history")]
+    /// Marks whether historical versions of this attribute may be omitted during compaction.
     pub no_history: bool,
 }
 
 impl SchemaAttributeDto {
+    /// Validates and converts this DTO into a core [`AttributeSpec`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::BadRequest`] if `ident` is empty or does not start with `:`, or if
+    /// `value_type`, `cardinality`, or `unique` contains an unrecognized value.
     pub fn into_attribute_spec(self) -> Result<AttributeSpec, ApiError> {
         let ident = self.ident.trim();
         if ident.is_empty() {
@@ -87,6 +101,11 @@ impl SchemaAttributeDto {
     }
 }
 
+/// Parses a JSON or EDN value-type name into a core [`ValueType`].
+///
+/// # Errors
+///
+/// Returns [`ApiError::BadRequest`] if `raw` does not match any of the 10 supported `ValueType`s.
 pub fn parse_value_type_str(raw: &str) -> Result<ValueType, ApiError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "boolean" | "bool" | ":boolean" | ":bool" | ":db.type/boolean" => Ok(ValueType::Boolean),
@@ -108,6 +127,11 @@ pub fn parse_value_type_str(raw: &str) -> Result<ValueType, ApiError> {
     }
 }
 
+/// Parses a cardinality string (`"one"`, `"many"`, or `:db.cardinality/*`) into [`Cardinality`].
+///
+/// # Errors
+///
+/// Returns [`ApiError::BadRequest`] if `raw` is not a recognized cardinality.
 pub fn parse_cardinality_str(raw: &str) -> Result<Cardinality, ApiError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "one" | ":one" | ":db.cardinality/one" => Ok(Cardinality::One),
@@ -118,6 +142,11 @@ pub fn parse_cardinality_str(raw: &str) -> Result<Cardinality, ApiError> {
     }
 }
 
+/// Parses a uniqueness mode string (`"none"`, `"value"`, `"identity"`, or `:db.unique/*`) into [`UniqueMode`].
+///
+/// # Errors
+///
+/// Returns [`ApiError::BadRequest`] if `raw` is not a recognized uniqueness mode.
 pub fn parse_unique_mode_str(raw: &str) -> Result<UniqueMode, ApiError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "none" | ":none" | ":db.unique/none" => Ok(UniqueMode::None),
@@ -133,6 +162,11 @@ pub fn parse_unique_mode_str(raw: &str) -> Result<UniqueMode, ApiError> {
 // 2. JSON VALUE ENCODING FOR ALL 10 VALUE TYPES
 // =============================================================================
 
+/// Parses a 32-hex-digit UUID string (with or without hyphens) into 16 raw bytes.
+///
+/// # Errors
+///
+/// Returns [`ApiError::BadRequest`] if `raw` does not contain exactly 32 valid hexadecimal digits.
 pub fn parse_uuid_hex_str(raw: &str) -> Result<[u8; 16], ApiError> {
     let trimmed = raw.trim();
     let mut hex_buf = [0u8; 32];
@@ -171,6 +205,11 @@ pub fn parse_uuid_hex_str(raw: &str) -> Result<[u8; 16], ApiError> {
     Ok(out)
 }
 
+/// Decodes an even-length hexadecimal string (with optional `0x` prefix) into raw bytes.
+///
+/// # Errors
+///
+/// Returns [`ApiError::BadRequest`] if `raw` has odd length or contains non-hexadecimal characters.
 pub fn decode_hex_bytes(raw: &str) -> Result<Vec<u8>, ApiError> {
     let trimmed = raw.trim();
     let hex_str = trimmed
@@ -208,6 +247,12 @@ const fn decode_hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+/// Parses a base-10 decimal string into a normalized [`Value::Decimal`].
+///
+/// # Errors
+///
+/// Returns [`ApiError::BadRequest`] if `raw` is empty, malformed, exceeds [`MAX_DECIMAL_SCALE`],
+/// or overflows `i128`.
 pub fn parse_decimal_str(raw: &str) -> Result<Value, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -286,6 +331,11 @@ pub fn parse_decimal_str(raw: &str) -> Result<Value, ApiError> {
     Ok(Value::decimal(mantissa, scale))
 }
 
+/// Parses an RFC 3339 timestamp, `YYYY-MM-DD` date, or signed microsecond integer string into Unix microseconds.
+///
+/// # Errors
+///
+/// Returns [`ApiError::BadRequest`] if `raw` cannot be parsed in any supported timestamp format.
 pub fn parse_timestamp_str(raw: &str) -> Result<i64, ApiError> {
     let trimmed = raw.trim();
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
@@ -403,8 +453,13 @@ fn parse_tagged_json_object(
     Ok(None)
 }
 
-/// Converts a JSON value into a `mesodb_core::types::Value`, supporting all 10 `ValueType`s
-/// via tagged JSON objects as well as schema-guided coercion for untagged primitives.
+/// Converts a JSON value into a [`Value`], supporting all 10 [`ValueType`]s via tagged JSON objects
+/// as well as schema-guided coercion for untagged primitives.
+///
+/// # Errors
+///
+/// Returns [`ApiError::BadRequest`] if `val` is `null`, an unrecognized JSON object, or fails
+/// type-specific parsing (e.g., invalid UUID, decimal, timestamp, or hex bytes).
 pub fn parse_json_value(
     val: &JsonValue,
     expected_type: Option<&ValueType>,
@@ -491,30 +546,40 @@ pub fn parse_json_value(
 // 3. TRANSACTIONS: STRUCTURED JSON TxOps + LEGACY WireFacts
 // =============================================================================
 
+/// JSON request payload for `POST /api/v1/transact`.
 #[derive(Debug, Default, Deserialize)]
 pub struct TransactionRequest {
-    #[serde(default)]
+    /// Expressive transaction operations (`add`, `retract`, `cas`, `retract_entity`, `retract_range`).
     pub ops: Vec<WireTxOp>,
-    #[serde(default)]
+    /// Legacy low-level fact clauses targeting numeric entity IDs.
     pub facts: Vec<WireFact>,
-    #[serde(default)]
+    /// Optional explicit transaction timestamp in Unix microseconds.
     pub tx_time: Option<i64>,
 }
 
+/// Legacy JSON fact representation targeting a numeric entity ID.
 #[derive(Debug, Clone, Deserialize)]
 pub struct WireFact {
+    /// Target entity ID.
     pub e: u64,
-    #[serde(alias = "a")]
+    /// Attribute keyword identifier (also accepts alias `"a"`).
     pub ident: String,
+    /// JSON value payload coerced according to the attribute's schema type.
     pub v: JsonValue,
+    /// Operation flag (`true` = assert, `false` = retract).
     pub op: bool,
-    #[serde(default)]
+    /// Optional expected current value for compare-and-swap validation.
     pub cas_old_v: Option<JsonValue>,
-    #[serde(default)]
+    /// Optional valid-time timestamp in Unix microseconds.
     pub valid_time: Option<i64>,
 }
 
 impl WireFact {
+    /// Converts this [`WireFact`] into a core [`Fact`] using `schema` for type-guided coercion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::BadRequest`] if `v` or `cas_old_v` cannot be parsed as a valid [`Value`].
     pub fn into_core_fact(self, schema: &SchemaMap) -> Result<Fact, ApiError> {
         let expected_vt = schema
             .get_by_ident(&self.ident)
@@ -536,16 +601,27 @@ impl WireFact {
     }
 }
 
+/// Transparent JSON wrapper for an entity reference (numeric ID, `TempId`, or `[:attr, val]` lookup ref).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(transparent)]
 pub struct WireEntityRef(pub JsonValue);
 
 impl WireEntityRef {
+    /// Parses the inner JSON value into a core [`EntityRef`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::BadRequest`] if the JSON value is not a valid entity ID, tempid, or lookup ref.
     pub fn to_entity_ref(&self, schema: &SchemaMap) -> Result<EntityRef, ApiError> {
         parse_json_entity_ref(&self.0, schema)
     }
 }
 
+/// Parses a JSON value into a core [`EntityRef`] (unsigned ID, negative int/string tempid, or lookup ref).
+///
+/// # Errors
+///
+/// Returns [`ApiError::BadRequest`] if `val` is empty, malformed, or not a supported entity reference form.
 pub fn parse_json_entity_ref(val: &JsonValue, schema: &SchemaMap) -> Result<EntityRef, ApiError> {
     match val {
         JsonValue::Number(n) => {
@@ -650,38 +726,56 @@ fn parse_json_tx_value(
     )?))
 }
 
+/// Tagged JSON representation of an expressive transaction operation.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op")]
 pub enum WireTxOp {
+    /// Asserts `(e, ident, v)` at optional `valid_time`.
     #[serde(rename = "add", alias = "assert", alias = ":db/add", alias = "Add")]
     Add {
+        /// Target entity reference.
         e: WireEntityRef,
+        /// Attribute keyword identifier.
         #[serde(alias = "a")]
         ident: String,
+        /// Value or reference operand.
         v: JsonValue,
+        /// Optional valid-time timestamp (Unix microseconds or RFC 3339 string).
         #[serde(default, deserialize_with = "deserialize_opt_timestamp")]
         valid_time: Option<i64>,
     },
+    /// Retracts `(e, ident, v)` at optional `valid_time`.
     #[serde(rename = "retract", alias = ":db/retract", alias = "Retract")]
     Retract {
+        /// Target entity reference.
         e: WireEntityRef,
+        /// Attribute keyword identifier.
         #[serde(alias = "a")]
         ident: String,
+        /// Value or reference operand.
         v: JsonValue,
+        /// Optional valid-time timestamp (Unix microseconds or RFC 3339 string).
         #[serde(default, deserialize_with = "deserialize_opt_timestamp")]
         valid_time: Option<i64>,
     },
+    /// Compare-and-swap operation validating `old_v` before asserting `new_v`.
     #[serde(rename = "cas", alias = ":db/cas", alias = "Cas")]
     Cas {
+        /// Target entity reference.
         e: WireEntityRef,
+        /// Attribute keyword identifier.
         #[serde(alias = "a")]
         ident: String,
+        /// Expected current value (`None` or JSON `null` requires absence).
         #[serde(default)]
         old_v: Option<JsonValue>,
+        /// Replacement value to assert.
         new_v: JsonValue,
+        /// Optional valid-time timestamp (Unix microseconds or RFC 3339 string).
         #[serde(default, deserialize_with = "deserialize_opt_timestamp")]
         valid_time: Option<i64>,
     },
+    /// Retracts all attributes, incoming references, and component children of `e`.
     #[serde(
         rename = "retract_entity",
         alias = "retractEntity",
@@ -690,10 +784,13 @@ pub enum WireTxOp {
         alias = "RetractEntity"
     )]
     RetractEntity {
+        /// Target entity reference.
         e: WireEntityRef,
+        /// Optional valid-time timestamp (Unix microseconds or RFC 3339 string).
         #[serde(default, deserialize_with = "deserialize_opt_timestamp")]
         valid_time: Option<i64>,
     },
+    /// Retracts `(e, ident)` over the half-open valid-time interval `[valid_from, valid_to)`.
     #[serde(
         rename = "retract_range",
         alias = "retractRange",
@@ -702,11 +799,15 @@ pub enum WireTxOp {
         alias = "RetractRange"
     )]
     RetractRange {
+        /// Target entity reference.
         e: WireEntityRef,
+        /// Attribute keyword identifier.
         #[serde(alias = "a")]
         ident: String,
+        /// Inclusive valid-time start (Unix microseconds or RFC 3339 string).
         #[serde(deserialize_with = "deserialize_timestamp")]
         valid_from: i64,
+        /// Exclusive valid-time end (Unix microseconds or RFC 3339 string).
         #[serde(deserialize_with = "deserialize_timestamp")]
         valid_to: i64,
     },
@@ -734,6 +835,11 @@ where
 }
 
 impl WireTxOp {
+    /// Converts this [`WireTxOp`] into a core [`TxOp`] using `schema` for type-guided value parsing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::BadRequest`] if any attribute ident, entity ref, or value payload is invalid.
     pub fn into_core_op(self, schema: &SchemaMap) -> Result<TxOp, ApiError> {
         match self {
             WireTxOp::Add {
@@ -813,18 +919,30 @@ impl WireTxOp {
     }
 }
 
-/// Resolved JSON transaction payload ready for `AppState::propose_facts` or `propose_ops`.
+/// Resolved JSON transaction payload ready for [`crate::state::AppState::propose_facts`] or
+/// [`crate::state::AppState::propose_ops`].
 pub enum ResolvedJsonTx {
+    /// Legacy fact-only batch.
     Facts {
+        /// Concrete [`Fact`]s to execute.
         facts: Vec<Fact>,
+        /// Optional explicit transaction timestamp in Unix microseconds.
         tx_time: Option<i64>,
     },
+    /// Expressive [`TxOp`] batch.
     Ops {
+        /// Expressive [`TxOp`]s to execute.
         ops: Vec<TxOp>,
+        /// Optional explicit transaction timestamp in Unix microseconds.
         tx_time: Option<i64>,
     },
 }
 
+/// Parses a JSON transaction body (either a top-level `WireTxOp` array or a [`TransactionRequest`] object).
+///
+/// # Errors
+///
+/// Returns [`ApiError::BadRequest`] if `bytes` is empty, invalid JSON, or contains invalid ops/facts.
 pub fn parse_json_transaction(
     bytes: &[u8],
     schema: &SchemaMap,
@@ -874,7 +992,7 @@ pub fn parse_json_transaction(
     }
 }
 
-/// Formats a `TxReport` deterministically in EDN or JSON (including backwards-compatible JSON fields).
+/// Formats a [`TxReport`] deterministically in EDN or JSON (including backwards-compatible JSON fields).
 pub fn format_tx_report(report: &TxReport, format: ResponseFormat) -> String {
     let sorted_tempids: BTreeMap<&str, u64> = report
         .tempids
@@ -926,32 +1044,41 @@ pub fn format_tx_report(report: &TxReport, format: ResponseFormat) -> String {
 // 4. QUERY, EXPLAIN & SPECULATIVE `WITH` DTOs
 // =============================================================================
 
+/// JSON/EDN request payload for `POST /api/v1/query` and `POST /api/v1/explain`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct QueryRequest {
+    /// Datalog query string to execute or explain.
     pub query: String,
-    #[serde(default)]
+    /// Optional valid-time coordinate in Unix microseconds.
     pub as_of: Option<i64>,
-    #[serde(default)]
+    /// Optional transaction-ID coordinate for 2D bitemporal time travel.
     pub as_of_tx: Option<u64>,
-    #[serde(default)]
+    /// Optional transaction-timestamp coordinate (Unix microseconds) for 2D bitemporal time travel.
     pub as_of_tx_time: Option<i64>,
-    #[serde(default)]
+    /// When `true`, scans complete bitemporal history.
     pub history: bool,
-    #[serde(default)]
+    /// Optional Datalog ruleset source string.
     pub rules: Option<String>,
-    #[serde(default)]
+    /// Positional `:in` parameter bindings.
     pub inputs: Vec<WireQueryInput>,
-    #[serde(default)]
+    /// Optional explicit output format override (`"edn"`, `"json"`, or `"tabular"`).
     pub format: Option<String>,
-    #[serde(default)]
+    /// Optional per-request timeout in milliseconds.
     pub timeout_ms: Option<u64>,
 }
 
+/// Transparent JSON wrapper for a positional `:in` query parameter binding.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct WireQueryInput(pub JsonValue);
 
 impl WireQueryInput {
+    /// Parses this JSON input into a core [`QueryInput`] (`Scalar`, `Collection`, `Tuple`, `Relation`, or `Rules`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::BadRequest`] if a tagged input wrapper has an incompatible JSON shape
+    /// or contains an invalid value.
     pub fn to_core_input(&self) -> Result<QueryInput, ApiError> {
         if let JsonValue::Object(map) = &self.0
             && map.len() == 1
@@ -1023,6 +1150,11 @@ impl WireQueryInput {
 }
 
 impl QueryRequest {
+    /// Resolves all [`WireQueryInput`] entries in `self.inputs` into core [`QueryInput`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::BadRequest`] if any input fails conversion.
     pub fn resolve_core_inputs(&self) -> Result<Vec<QueryInput>, ApiError> {
         let mut out = Vec::with_capacity(self.inputs.len());
         for inp in &self.inputs {
@@ -1032,48 +1164,63 @@ impl QueryRequest {
     }
 }
 
+/// JSON request payload for zero-IO speculative `POST /api/v1/with` execution.
 #[derive(Debug, Default, Deserialize)]
 pub struct WithRequest {
-    #[serde(default)]
+    /// Optional structured transaction operations to apply speculatively.
     pub ops: Vec<WireTxOp>,
-    #[serde(default)]
+    /// Optional legacy facts to apply speculatively.
     pub facts: Vec<WireFact>,
-    #[serde(default)]
+    /// Optional EDN transaction string to apply speculatively.
     pub edn: Option<String>,
-    #[serde(default)]
+    /// Optional explicit transaction timestamp for the speculative fork.
     pub tx_time: Option<i64>,
+    /// Datalog query string to evaluate against the speculative snapshot.
     pub query: String,
-    #[serde(default)]
+    /// Optional valid-time coordinate in Unix microseconds.
     pub as_of: Option<i64>,
-    #[serde(default)]
+    /// Optional transaction-ID coordinate for 2D bitemporal time travel.
     pub as_of_tx: Option<u64>,
-    #[serde(default)]
+    /// Optional transaction-timestamp coordinate in Unix microseconds.
     pub as_of_tx_time: Option<i64>,
-    #[serde(default)]
+    /// When `true`, scans complete bitemporal history on the speculative snapshot.
     pub history: bool,
-    #[serde(default)]
+    /// Optional Datalog ruleset source string.
     pub rules: Option<String>,
-    #[serde(default)]
+    /// Positional `:in` parameter bindings.
     pub inputs: Vec<WireQueryInput>,
-    #[serde(default)]
+    /// Optional explicit output format override.
     pub format: Option<String>,
-    #[serde(default)]
+    /// Optional per-request timeout in milliseconds.
     pub timeout_ms: Option<u64>,
 }
 
+/// Normalized speculative transaction payload used by `POST /api/v1/with`.
 pub enum SpeculativeTxSource {
+    /// Pre-parsed core [`TxOp`] list.
     Ops(Vec<TxOp>),
+    /// Raw EDN transaction vector string.
     Edn(String),
 }
 
+/// Validated and normalized speculative `POST /api/v1/with` request ready for execution.
 pub struct ResolvedWithRequest {
+    /// Speculative transaction to layer onto the current `WorldView`.
     pub tx: SpeculativeTxSource,
+    /// Optional explicit transaction timestamp for the speculative fork.
     pub tx_time: Option<i64>,
+    /// Query options and Datalog query string to run against the speculative fork.
     pub query: QueryRequest,
+    /// Resolved positional `:in` parameter bindings.
     pub core_inputs: Vec<QueryInput>,
 }
 
 impl WithRequest {
+    /// Validates and resolves this [`WithRequest`] into a [`ResolvedWithRequest`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::BadRequest`] if the EDN transaction, `ops`, `facts`, or `inputs` fail parsing.
     pub fn into_resolved(self, schema: &SchemaMap) -> Result<ResolvedWithRequest, ApiError> {
         let tx = if let Some(edn_str) = self.edn.filter(|s| !s.trim().is_empty()) {
             if self.ops.is_empty() && self.facts.is_empty() {
@@ -1679,6 +1826,11 @@ fn parse_edn_schema_map(entries: &[(EdnNode<'_>, EdnNode<'_>)]) -> Result<Attrib
 }
 
 /// Parses an EDN schema definition body (vector of maps, single map, or `{:attributes [...]}`).
+///
+/// # Errors
+///
+/// Returns [`ApiError::BadRequest`] if `input` is empty, malformed EDN, or contains invalid
+/// attribute definitions.
 pub fn parse_edn_schema(input: &str) -> Result<Vec<AttributeSpec>, ApiError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -1733,12 +1885,20 @@ pub fn parse_edn_schema(input: &str) -> Result<Vec<AttributeSpec>, ApiError> {
     }
 }
 
+/// Parsed EDN query request containing both the [`QueryRequest`] metadata and resolved [`QueryInput`]s.
 pub struct ParsedEdnQuery {
+    /// Parsed query string and bitemporal/formatting options.
     pub request: QueryRequest,
+    /// Positional `:in` parameter bindings parsed from `:inputs`.
     pub core_inputs: Vec<QueryInput>,
 }
 
 /// Parses an EDN query request body (either a raw `[:find ...]` Datalog vector or a `{:query ...}` map).
+///
+/// # Errors
+///
+/// Returns [`ApiError::BadRequest`] if `input` is empty, malformed EDN, missing `:query`, or
+/// contains unknown or mistyped option fields.
 pub fn parse_edn_query(input: &str) -> Result<ParsedEdnQuery, ApiError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -1873,6 +2033,11 @@ fn parse_edn_query_map_entries(
 }
 
 /// Parses an EDN speculative `POST /api/v1/with` request map (`{:tx [...] :query ...}`).
+///
+/// # Errors
+///
+/// Returns [`ApiError::BadRequest`] if `input` is empty, malformed EDN, not a map, or missing a
+/// valid `:query` field.
 pub fn parse_edn_with_request(input: &str) -> Result<ResolvedWithRequest, ApiError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
