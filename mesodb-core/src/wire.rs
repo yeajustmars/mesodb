@@ -16,7 +16,7 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "wire_tests.rs"]
+#[path = "tests/wire_tests.rs"]
 mod tests;
 
 /// Column index for the entity ID (`UInt64`).

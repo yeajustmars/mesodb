@@ -13,7 +13,7 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "formatter_tests.rs"]
+#[path = "tests/formatter_tests.rs"]
 mod tests;
 
 /// Formats a slice of Arrow `RecordBatch`es into a JSON array of objects without intermediate structs.

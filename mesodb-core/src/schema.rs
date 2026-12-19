@@ -12,8 +12,9 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "schema_tests.rs"]
+#[path = "tests/schema_tests.rs"]
 mod tests;
+
 /// Declared storage and validation type for an [`Attribute`].
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
 pub enum ValueType {

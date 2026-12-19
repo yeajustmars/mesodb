@@ -36,7 +36,7 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "storage_tests.rs"]
+#[path = "tests/storage_tests.rs"]
 mod tests;
 
 pub const MAX_ROW_GROUP_SIZE: usize = 65_536;

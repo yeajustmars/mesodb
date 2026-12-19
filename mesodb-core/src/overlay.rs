@@ -23,7 +23,7 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "overlay_tests.rs"]
+#[path = "tests/overlay_tests.rs"]
 mod tests;
 
 /// Tracks the highest non-future `valid_from` (`valid_from <= tx_time`) applied to "Now" state

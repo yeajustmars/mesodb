@@ -12,7 +12,7 @@ use crate::transactor::{EntityRef, Fact, TxOp, TxValue};
 use crate::types::{Result, Value};
 
 #[cfg(test)]
-#[path = "edn_tests.rs"]
+#[path = "tests/edn_tests.rs"]
 mod tests;
 
 #[derive(Debug, PartialEq)]

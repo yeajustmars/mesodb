@@ -19,7 +19,7 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "bitmap_tests.rs"]
+#[path = "tests/bitmap_tests.rs"]
 mod tests;
 
 const BITMAP_MAGIC: &[u8; 8] = b"MESOBMP\0";

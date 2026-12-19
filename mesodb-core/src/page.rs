@@ -10,7 +10,7 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "page_tests.rs"]
+#[path = "tests/page_tests.rs"]
 mod tests;
 
 pub const PAGE_SIZE: usize = 4096;

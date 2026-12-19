@@ -8,7 +8,7 @@ use std::{fs, path::Path};
 use crate::error::MesoError;
 
 #[cfg(test)]
-#[path = "config_tests.rs"]
+#[path = "tests/config_tests.rs"]
 mod tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

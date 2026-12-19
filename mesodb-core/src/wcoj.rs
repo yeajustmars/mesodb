@@ -24,7 +24,7 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "wcoj_tests.rs"]
+#[path = "tests/wcoj_tests.rs"]
 mod tests;
 
 pub const DENSE_NODE_ID_CAP: u64 = 262_144;

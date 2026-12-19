@@ -10,7 +10,7 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "memtable_tests.rs"]
+#[path = "tests/memtable_tests.rs"]
 mod tests;
 
 pub const COL_E: usize = 0; // UInt64, non-null

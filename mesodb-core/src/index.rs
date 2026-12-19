@@ -5,7 +5,7 @@ use ahash::AHashMap;
 use crate::types::{AttributeId, EntityId, Value};
 
 #[cfg(test)]
-#[path = "index_tests.rs"]
+#[path = "tests/index_tests.rs"]
 mod tests;
 
 pub type Timeline<T> = Vec<(i64, Option<T>)>;

@@ -21,7 +21,7 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "pager_tests.rs"]
+#[path = "tests/pager_tests.rs"]
 mod tests;
 
 /// 100% Lock-Free, Bounds- & Checksum-Validated Zero-Copy Read Engine.

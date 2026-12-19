@@ -51,7 +51,7 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "db_tests.rs"]
+#[path = "tests/db_tests.rs"]
 mod tests;
 
 struct PendingFlush {

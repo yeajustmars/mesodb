@@ -7,7 +7,7 @@ use pest_derive::Parser;
 use crate::{ast::*, error::MesoError};
 
 #[cfg(test)]
-#[path = "parser_tests.rs"]
+#[path = "tests/parser_tests.rs"]
 mod tests;
 
 #[derive(Parser)]

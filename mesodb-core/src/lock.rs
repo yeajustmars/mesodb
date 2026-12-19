@@ -10,7 +10,7 @@ use std::{
 use crate::{error::MesoError, types::Result};
 
 #[cfg(test)]
-#[path = "lock_tests.rs"]
+#[path = "tests/lock_tests.rs"]
 mod tests;
 
 pub const LOCK_FILE_NAME: &str = ".mesodb.lock";

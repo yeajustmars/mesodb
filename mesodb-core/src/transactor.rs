@@ -30,7 +30,7 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "transactor_tests.rs"]
+#[path = "tests/transactor_tests.rs"]
 mod tests;
 
 /// Lowest entity ID automatically allocated for unbound `TempId` references.

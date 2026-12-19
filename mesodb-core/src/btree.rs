@@ -24,7 +24,7 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "btree_tests.rs"]
+#[path = "tests/btree_tests.rs"]
 mod tests;
 
 pub const MAX_TREE_DEPTH: usize = 32;

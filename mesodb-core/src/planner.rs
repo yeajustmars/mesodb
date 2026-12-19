@@ -52,7 +52,7 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "planner_tests.rs"]
+#[path = "tests/planner_tests.rs"]
 mod tests;
 
 pub const MAX_RULE_ITERATIONS: usize = 10_000;

@@ -21,7 +21,7 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "wal_tests.rs"]
+#[path = "tests/wal_tests.rs"]
 mod tests;
 
 pub const WAL_MAGIC: &[u8; 8] = b"MESOWAL\0";

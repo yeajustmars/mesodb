@@ -46,7 +46,7 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "temporal_tests.rs"]
+#[path = "tests/temporal_tests.rs"]
 mod tests;
 
 pub(crate) const SCAN_BATCH_SIZE: usize = 65_536;

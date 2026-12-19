@@ -17,7 +17,7 @@ use crate::{
 };
 
 #[cfg(test)]
-#[path = "pull_tests.rs"]
+#[path = "tests/pull_tests.rs"]
 mod tests;
 
 pub const MAX_PULL_DEPTH: usize = 64;

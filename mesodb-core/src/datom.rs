@@ -5,7 +5,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 use crate::types::{AttributeId, EntityId, TimestampMicros, TxId, Value};
 
 #[cfg(test)]
-#[path = "datom_tests.rs"]
+#[path = "tests/datom_tests.rs"]
 mod tests;
 
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]

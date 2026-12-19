@@ -8,7 +8,7 @@ use std::{cmp::Ordering, fmt};
 use crate::error::MesoError;
 
 #[cfg(test)]
-#[path = "types_tests.rs"]
+#[path = "tests/types_tests.rs"]
 mod tests;
 
 /// Crate-wide convenience `Result` alias parameterized with [`MesoError`].
