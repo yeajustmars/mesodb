@@ -48,16 +48,22 @@ pub struct SchemaAttributeDto {
     /// Namespaced keyword identifier starting with `:` (e.g., `":user/email"`).
     pub ident: String,
     /// Declared value type name (e.g., `"String"`, `":db.type/string"`, `"Int64"`).
+    #[serde(alias = "valueType", alias = "value-type")]
     pub value_type: String,
     /// Optional cardinality (`"one"` or `"many"`); defaults to `"one"`.
+    #[serde(default)]
     pub cardinality: Option<String>,
     /// Optional uniqueness mode (`"none"`, `"value"`, or `"identity"`).
+    #[serde(default)]
     pub unique: Option<String>,
     /// Legacy boolean uniqueness flag used when `unique` is omitted.
+    #[serde(default, alias = "isUnique", alias = "is-unique")]
     pub is_unique: bool,
     /// Marks a `Ref` attribute as owning child component entities.
+    #[serde(default, alias = "isComponent", alias = "is-component")]
     pub is_component: bool,
     /// Marks whether historical versions of this attribute may be omitted during compaction.
+    #[serde(default, alias = "noHistory", alias = "no-history")]
     pub no_history: bool,
 }
 
@@ -564,12 +570,16 @@ pub fn parse_json_value(
 
 /// JSON request payload for `POST /api/v1/transact`.
 #[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct TransactionRequest {
     /// Expressive transaction operations (`add`, `retract`, `cas`, `retract_entity`, `retract_range`).
+    #[serde(default)]
     pub ops: Vec<WireTxOp>,
     /// Legacy low-level fact clauses targeting numeric entity IDs.
+    #[serde(default)]
     pub facts: Vec<WireFact>,
     /// Optional explicit transaction timestamp in Unix microseconds.
+    #[serde(default)]
     pub tx_time: Option<i64>,
 }
 
@@ -579,14 +589,17 @@ pub struct WireFact {
     /// Target entity ID.
     pub e: u64,
     /// Attribute keyword identifier (also accepts alias `"a"`).
+    #[serde(alias = "a")]
     pub ident: String,
     /// JSON value payload coerced according to the attribute's schema type.
     pub v: JsonValue,
     /// Operation flag (`true` = assert, `false` = retract).
     pub op: bool,
     /// Optional expected current value for compare-and-swap validation.
+    #[serde(default)]
     pub cas_old_v: Option<JsonValue>,
     /// Optional valid-time timestamp in Unix microseconds.
+    #[serde(default)]
     pub valid_time: Option<i64>,
 }
 
@@ -1066,20 +1079,28 @@ pub struct QueryRequest {
     /// Datalog query string to execute or explain.
     pub query: String,
     /// Optional valid-time coordinate in Unix microseconds.
+    #[serde(default)]
     pub as_of: Option<i64>,
     /// Optional transaction-ID coordinate for 2D bitemporal time travel.
+    #[serde(default)]
     pub as_of_tx: Option<u64>,
     /// Optional transaction-timestamp coordinate (Unix microseconds) for 2D bitemporal time travel.
+    #[serde(default)]
     pub as_of_tx_time: Option<i64>,
     /// When `true`, scans complete bitemporal history.
+    #[serde(default)]
     pub history: bool,
     /// Optional Datalog ruleset source string.
+    #[serde(default)]
     pub rules: Option<String>,
     /// Positional `:in` parameter bindings.
+    #[serde(default)]
     pub inputs: Vec<WireQueryInput>,
     /// Optional explicit output format override (`"edn"`, `"json"`, or `"tabular"`).
+    #[serde(default)]
     pub format: Option<String>,
     /// Optional per-request timeout in milliseconds.
+    #[serde(default)]
     pub timeout_ms: Option<u64>,
 }
 
@@ -1182,32 +1203,46 @@ impl QueryRequest {
 
 /// JSON request payload for zero-IO speculative `POST /api/v1/with` execution.
 #[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct WithRequest {
     /// Optional structured transaction operations to apply speculatively.
+    #[serde(default)]
     pub ops: Vec<WireTxOp>,
     /// Optional legacy facts to apply speculatively.
+    #[serde(default)]
     pub facts: Vec<WireFact>,
     /// Optional EDN transaction string to apply speculatively.
+    #[serde(default)]
     pub edn: Option<String>,
     /// Optional explicit transaction timestamp for the speculative fork.
+    #[serde(default)]
     pub tx_time: Option<i64>,
     /// Datalog query string to evaluate against the speculative snapshot.
+    #[serde(default)]
     pub query: String,
     /// Optional valid-time coordinate in Unix microseconds.
+    #[serde(default)]
     pub as_of: Option<i64>,
     /// Optional transaction-ID coordinate for 2D bitemporal time travel.
+    #[serde(default)]
     pub as_of_tx: Option<u64>,
     /// Optional transaction-timestamp coordinate in Unix microseconds.
+    #[serde(default)]
     pub as_of_tx_time: Option<i64>,
     /// When `true`, scans complete bitemporal history on the speculative snapshot.
+    #[serde(default)]
     pub history: bool,
     /// Optional Datalog ruleset source string.
+    #[serde(default)]
     pub rules: Option<String>,
     /// Positional `:in` parameter bindings.
+    #[serde(default)]
     pub inputs: Vec<WireQueryInput>,
     /// Optional explicit output format override.
+    #[serde(default)]
     pub format: Option<String>,
     /// Optional per-request timeout in milliseconds.
+    #[serde(default)]
     pub timeout_ms: Option<u64>,
 }
 
