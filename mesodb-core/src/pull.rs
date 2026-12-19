@@ -1,5 +1,13 @@
 // mesodb-core/src/pull.rs
 
+//! Recursive Datomic-style Pull engine and EDN/JSON document serializer.
+//!
+//! `PullEngine` materializes nested entity documents from a `WorldView` snapshot (in
+//! either Now mode or point-in-time `as_of` / `as_of_tx` mode), supporting `*` wildcards,
+//! `:db/isComponent` auto-expansion, reverse references (`:ns/_attr`), `:as` aliases,
+//! `:default` fallbacks, `:limit` caps, bounded/unbounded recursion with cycle guards,
+//! and direct serialization into an Arrow `StringArray`.
+
 use std::{
     collections::{BTreeMap, HashSet},
     sync::{Arc, LazyLock},
@@ -21,6 +29,7 @@ use crate::{
 #[path = "tests/pull_tests.rs"]
 mod tests;
 
+/// Hard recursion depth ceiling (`64`) preventing unbounded traversal on deep or cyclic graphs.
 pub const MAX_PULL_DEPTH: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,6 +42,7 @@ enum PullDocValue {
 static WILDCARD_PATTERN: LazyLock<PullPattern> =
     LazyLock::new(|| PullPattern(vec![PullAttribute::Wildcard]));
 
+/// Per-execution entity/reverse-ref caches and cycle-detection sets (`active_path` and `(EntityId, subpattern_ptr)` ancestors).
 struct PullContext {
     many_attrs: AHashSet<AttributeId>,
     entity_cache: AHashMap<EntityId, Vec<(AttributeId, Value)>>,
@@ -41,6 +51,7 @@ struct PullContext {
     subpattern_ancestors: HashSet<(EntityId, usize)>,
 }
 
+/// Executes Pull patterns against a `WorldView` snapshot and serializes results as EDN or JSON.
 pub struct PullEngine<'a> {
     pub view: &'a WorldView,
     pub schema: &'a SchemaMap,
@@ -50,6 +61,7 @@ pub struct PullEngine<'a> {
 }
 
 impl<'a> PullEngine<'a> {
+    /// Creates a `PullEngine` bound to a `WorldView`, active `SchemaMap`, `OutputFormat`, and optional temporal cutoffs.
     pub fn new(
         view: &'a WorldView,
         schema: &'a SchemaMap,
@@ -66,6 +78,7 @@ impl<'a> PullEngine<'a> {
         }
     }
 
+    /// Executes `pattern` for each entity in `entity_ids` asynchronously (delegating to `execute_pull_sync`).
     #[allow(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
@@ -79,6 +92,7 @@ impl<'a> PullEngine<'a> {
         self.execute_pull_sync(entity_ids, pattern)
     }
 
+    /// Batch-prefetches `entity_ids`, builds deduplicated pull documents, and serializes them into an Arrow `StringArray`; rejects `OutputFormat::Tabular`.
     pub fn execute_pull_sync(
         &self,
         entity_ids: &[u64],
@@ -151,6 +165,7 @@ impl<'a> PullEngine<'a> {
         self.as_of.is_some() || self.as_of_tx.is_some()
     }
 
+    /// Populates `ctx.entity_cache` for uncached entities via Now-mode `EAVT` scans or temporal scans (batched range scan when `> 16` missing).
     fn prefetch_entities(
         &self,
         e_ids: &[EntityId],
@@ -343,6 +358,7 @@ impl<'a> PullEngine<'a> {
         stub
     }
 
+    /// Recursively builds one entity's pull map with wildcard-first precedence, `:db/isComponent` expansion, cycle guards, and per-item recursion budgets.
     fn build_entity_doc(
         &self,
         e: EntityId,

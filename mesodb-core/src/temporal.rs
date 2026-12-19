@@ -1,5 +1,16 @@
 // mesodb-core/src/temporal.rs
 
+//! Bitemporal Parquet + RAM scan, streaming history, and 1D `as_of` aggregation engine.
+//!
+//! Coordinates three storage tiers (`compacted_meta`, `volatile_meta`, and `ram_batches`)
+//! with file-level and row-group `ZoneMap` pruning, Split Block Bloom Filter (`SBBF`)
+//! pruning on `COL_E` and `COL_A`, and `ProjectionMask` late materialization. Provides:
+//! - General snapshot and 5-tuple audit scans (`scan_temporal_cached`).
+//! - Zero-`DatomRow` direct columnar history streaming and distinct `u64` counting
+//!   (`stream_history_columns`, `count_history_distinct_u64`).
+//! - Vectorized 1D point-in-time `as_of` Parquet aggregation (`aggregate_as_of_1d`)
+//!   using `:with`-compliant unboxed primitive accumulators (`UnboxedUngroupedAgg`).
+
 use std::{fs::File, path::PathBuf, sync::Arc, time::Instant};
 
 use ahash::{AHashMap, AHashSet};
@@ -50,12 +61,14 @@ use crate::{
 #[path = "tests/temporal_tests.rs"]
 mod tests;
 
+/// Default Arrow batch size (`65_536` rows) for Parquet record-batch readers.
 pub(crate) const SCAN_BATCH_SIZE: usize = 65_536;
 
 // =============================================================================
 // Cached Parquet Metadata & File-Level ZoneMaps (Phase 6B §1)
 // =============================================================================
 
+/// Cached Parquet Thrift footer metadata, file-wide min/max `ZoneMap` bounds, and optional `retract-*.parquet` sidecar.
 #[derive(Debug, Clone)]
 pub struct CachedParquetFile {
     pub path: PathBuf,
@@ -754,6 +767,7 @@ impl<'a> TypedScanProjection<'a> {
     }
 }
 
+/// Predicate pushdown and bitemporal cutoff specification for temporal and history scans.
 #[derive(Debug, Clone, Default)]
 pub struct ScanFilter {
     pub entity_id: Option<EntityId>,
@@ -765,6 +779,7 @@ pub struct ScanFilter {
     pub history: bool, // true = uncollapsed audit stream (assertions + retractions)
 }
 
+/// Stateless entry-point namespace for path-based (`scan`) and metadata-cached (`scan_cached`) temporal scans.
 pub struct TemporalScanner;
 
 impl TemporalScanner {
@@ -826,6 +841,7 @@ impl TimelineKey {
     }
 }
 
+/// Prunes Parquet row groups using `ZoneMap` min/max statistics (`COL_E`, `COL_A`, `COL_T`, `COL_TX_TIME`, `COL_VALID_FROM`) and `SBBF` bloom filters (`COL_E`, `COL_A`).
 pub(crate) fn select_row_groups(
     builder: &mut ParquetRecordBatchReaderBuilder<File>,
     filter: &ScanFilter,
@@ -1244,6 +1260,10 @@ pub fn scan_temporal(
     )
 }
 
+/// Executes a bitemporal scan across cached compacted/volatile Parquet files and RAM batches.
+///
+/// In `history` mode, synthesizes legacy closed-interval retractions and deduplicates; in
+/// snapshot mode, resolves the latest op per `TimelineKey` at `valid_from <= vt` within tx cutoffs.
 pub fn scan_temporal_cached(
     compacted_meta: &[CachedParquetFile],
     volatile_meta: &[CachedParquetFile],
@@ -1498,6 +1518,7 @@ pub(crate) enum HistoryColSpec {
     Op,
 }
 
+/// Parameters for single-attribute direct columnar history streaming and distinct `u64` counting.
 pub(crate) struct HistoryStreamRequest<'a> {
     pub entity_id: Option<EntityId>,
     pub attr_id: AttributeId,
@@ -2186,6 +2207,7 @@ impl HistoryRowSink for ColumnarHistorySink {
     }
 }
 
+/// Hybrid dense bitset (`< 4_194_304` IDs, `<= 512 KiB`) + `RoaringTreemap` fallback sink for distinct entity/tx counts.
 struct DistinctU64HistorySink {
     count_tx: bool,
     dense_words: Vec<u64>,
@@ -3159,6 +3181,7 @@ pub(crate) fn fast_dedup_supported_for_type(vt: &ValueType) -> bool {
     )
 }
 
+/// Zero-boxing primitive aggregate accumulator slot (`Count`, `CountDistinct`, `Sum`, `Min`, `Max`, `Avg`).
 #[derive(Debug, Clone)]
 pub(crate) enum UnboxedAggSlot {
     Count(i64),
@@ -3427,6 +3450,7 @@ enum PreAggDedup {
     ValBool(u8),
 }
 
+/// Single-pattern ungrouped unboxed aggregator enforcing Datomic's set-before-aggregation invariant across cardinality, uniqueness, and `:with`.
 pub(crate) struct UnboxedUngroupedAgg {
     specs: Vec<(AggTarget, FastAggKind)>,
     slots: Vec<UnboxedAggSlot>,

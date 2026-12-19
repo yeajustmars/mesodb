@@ -1,5 +1,15 @@
 // mesodb-core/src/wcoj.rs
 
+//! Worst-Case Optimal Join (WCOJ) engine, bidirectional CSR graphs, and Leapfrog Triejoin.
+//!
+//! Builds immutable bidirectional Compressed Sparse Row graphs (`CsrGraph`) and dense
+//! `u32` rank-remapped graphs (`RankCsr`) from `AEVT` + `RamOverlay` for `ValueType::Ref`
+//! attributes. Detects 2-core cyclic join components (`>= 3` variables, `>= 3` patterns),
+//! orders variables by maximum connectivity, and evaluates them via iterative stackless
+//! Leapfrog Triejoin with galloping sorted-slice intersection in two modes:
+//! - Mode A (`try_execute_pure_wcoj`): direct Arrow `UInt64Array` builder with zero `Relation` allocation.
+//! - Mode B (`try_extract_and_run_wcoj_step`): residual-clause component step joined into `planner`'s active `Relation`.
+
 use std::{
     cmp::{Ordering, Reverse},
     collections::{VecDeque, hash_map::Entry},
@@ -28,6 +38,7 @@ use crate::{
 #[path = "tests/wcoj_tests.rs"]
 mod tests;
 
+/// Maximum entity ID (`262_144`) eligible for `O(1)` dense lookup arrays before falling back to binary search.
 pub const DENSE_NODE_ID_CAP: u64 = 262_144;
 
 #[inline]
@@ -59,6 +70,7 @@ fn build_dense_index(sorted_ids: &[u64]) -> Vec<u32> {
     dense
 }
 
+/// Compact `u32` rank-remapped bidirectional CSR over the strictly sorted union of source and target nodes (`all_nodes`).
 #[derive(Debug)]
 pub struct RankCsr {
     pub all_nodes: Vec<u64>, // Strictly sorted union of `nodes` and `rev_nodes` (len = V)
@@ -203,6 +215,7 @@ impl RankCsr {
     }
 }
 
+/// Immutable bidirectional CSR adjacency graph for a single `ValueType::Ref` attribute with optional `O(1)` dense lookup tables and lazy `RankCsr`.
 #[derive(Debug)]
 pub struct CsrGraph {
     pub nodes: Vec<u64>, // Sorted unique source entity IDs (every node has out-degree >= 1)
@@ -231,6 +244,7 @@ impl CsrGraph {
         }
     }
 
+    /// Returns the sorted unique outgoing target IDs for `src` (`O(1)` when dense-eligible, `O(log V)` otherwise).
     #[inline]
     pub fn neighbors(&self, src: u64) -> &[u64] {
         if !self.dense_fwd.is_empty() {
@@ -253,6 +267,7 @@ impl CsrGraph {
         }
     }
 
+    /// Returns the sorted unique incoming source IDs for `dst` (`O(1)` when dense-eligible, `O(log V)` otherwise).
     #[inline]
     pub fn rev_neighbors(&self, dst: u64) -> &[u64] {
         if !self.dense_rev.is_empty() {
@@ -400,6 +415,7 @@ impl FwdCsrBuilder {
     }
 }
 
+/// Builds a `CsrGraph` from `AEVT` (+ lockstep `RamOverlay` merge when active), using `O(V + E)` counting sort for reverse edges when dense-eligible or `O(E log E)` sort otherwise.
 pub(crate) fn build_csr_from_view(
     view: &WorldView,
     a: AttributeId,
@@ -591,6 +607,7 @@ pub(crate) fn build_csr_from_view(
     })
 }
 
+/// Exponential-search (`O(log(dist))`) lower bound returning the first index `>= start` with `slice[idx] >= target`.
 #[inline]
 pub fn gallop_lower_bound(slice: &[u64], start: usize, target: u64) -> usize {
     let len = slice.len();
@@ -653,6 +670,7 @@ fn intersect_k_slices(ordered: &mut [(&[u64], usize)], max_first: u64, out: &mut
     }
 }
 
+/// Leapfrog galloping intersection over `k` strictly sorted `u64` slices; uses a stack buffer for `k <= 8` and short-circuits on disjoint min/max bounds.
 pub fn intersect_sorted_u64(slices: &[&[u64]], out: &mut Vec<u64>) {
     out.clear();
     if slices.is_empty() {
@@ -755,6 +773,7 @@ struct CyclicComponent<'a> {
     clause_indices: Vec<usize>,
 }
 
+/// Pre-compiled Leapfrog Triejoin schedule mapping ordered variable levels to root domains, self-loops, outgoing slices, and incoming intersections.
 #[derive(Debug)]
 struct CompiledWcojPlan {
     ordered_vars: Vec<String>,
@@ -877,6 +896,7 @@ where
     Ok(candidates)
 }
 
+/// Groups unbound `Ref` patterns by datasource, iteratively peels vertices with degree `< 2`, and extracts connected 2-core cyclic components (`>= 3` vars, `>= 3` patterns).
 fn extract_2core_components_from_candidates<'a>(
     candidates: Vec<CandidatePattern<'a>>,
 ) -> Vec<CyclicComponent<'a>> {
@@ -1046,6 +1066,7 @@ fn find_rank_of(query_find: &[FindSpec], var_name: &str) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+/// Orders cyclic component variables greedily by edges to already-placed variables, breaking ties by incident degree, `:find` rank, and first-seen order.
 fn order_component_vars(comp: &CyclicComponent<'_>, query_find: &[FindSpec]) -> Vec<String> {
     let d = comp.vars.len();
     let var_to_local: AHashMap<&str, usize> = comp
@@ -1202,6 +1223,7 @@ fn compile_component_plan(
     }
 }
 
+/// Iterative stackless Leapfrog Triejoin over `plan`; eagerly prunes empty outgoing branches and checks `deadline` every 4,096 iterations.
 fn execute_leapfrog<F>(
     plan: &CompiledWcojPlan,
     csrs: &[Arc<CsrGraph>],

@@ -1,5 +1,12 @@
 // mesodb-core/src/parser.rs
 
+//! Pest-based parser for MesoDB's EDN Datalog query and rule-set grammar (`datalog.pest`).
+//!
+//! Converts raw Datalog strings into `ast::Query` and `ast::RuleSet` trees while
+//! enforcing structural invariants (single-occurrence top-level clauses, non-negative
+//! `:limit`/`:offset`/`:timeout`, positive parametric aggregate counts, and valid
+//! `#inst`/`#uuid` literals) with line/column diagnostics via `MesoError::ParseError`.
+
 use chrono::NaiveDate;
 use pest::Parser;
 use pest_derive::Parser;
@@ -10,6 +17,7 @@ use crate::{ast::*, error::MesoError};
 #[path = "tests/parser_tests.rs"]
 mod tests;
 
+/// Generated Pest parser backed by `datalog.pest`.
 #[derive(Parser)]
 #[grammar = "datalog.pest"]
 pub struct DatalogParser;
@@ -43,6 +51,9 @@ fn next_pair<'i>(
         .ok_or_else(|| span_parse_error(span, format!("Unexpected end of {ctx}")))
 }
 
+/// Parses an EDN Datalog query string into a `Query` AST.
+///
+/// Rejects missing `:where` clauses, duplicate modifier clauses, and out-of-range numeric modifiers.
 pub fn parse_query(query_str: &str) -> Result<Query, MesoError> {
     let mut parsed =
         DatalogParser::parse(Rule::query, query_str).map_err(|e| format_pest_error(&e))?;
@@ -55,6 +66,7 @@ pub fn parse_query(query_str: &str) -> Result<Query, MesoError> {
     parse_query_body(body_pair)
 }
 
+/// Walks a `query_body` Pest node, enforcing at-most-once semantics for optional clauses and requiring `:where`.
 fn parse_query_body(body_pair: pest::iterators::Pair<'_, Rule>) -> Result<Query, MesoError> {
     let body_span = body_pair.as_span();
     let mut query = Query::default();
@@ -440,6 +452,7 @@ fn parse_pull_recursion(pair: pest::iterators::Pair<'_, Rule>) -> Result<PullRec
     }
 }
 
+/// Parses a pull pattern vector (`*`, attribute keywords, option vectors, and recursive maps).
 fn parse_pull_pattern(pair: pest::iterators::Pair<'_, Rule>) -> Result<PullPattern, MesoError> {
     let mut attrs = Vec::new();
     for item in pair.into_inner() {
@@ -530,6 +543,7 @@ fn parse_string_pair(pair: pest::iterators::Pair<'_, Rule>) -> Result<String, Me
     unescape_datalog_str(raw, span)
 }
 
+/// Parses an `#inst` timestamp literal as RFC3339 or `YYYY-MM-DD` (UTC midnight) into epoch microseconds.
 fn parse_inst_literal(raw: &str, span: pest::Span<'_>) -> Result<i64, MesoError> {
     if let Ok(micros) = crate::edn::parse_inst_rfc3339_str(raw) {
         return Ok(micros);
@@ -661,6 +675,7 @@ fn parse_binding(pair: pest::iterators::Pair<'_, Rule>) -> Result<Binding, MesoE
     }
 }
 
+/// Parses a Datalog ruleset vector (`[[(rule ?x) ...] ...]`) into a `RuleSet`.
 pub fn parse_ruleset(rules_str: &str) -> Result<RuleSet, MesoError> {
     let mut parsed =
         DatalogParser::parse(Rule::ruleset, rules_str).map_err(|e| format_pest_error(&e))?;
@@ -699,6 +714,7 @@ pub fn parse_ruleset(rules_str: &str) -> Result<RuleSet, MesoError> {
     Ok(RuleSet { rules })
 }
 
+/// Parses a single `:where` clause (data pattern, rule call, function/predicate, subquery, or `and`/`or`/`not`).
 fn parse_where_elem(where_elem: pest::iterators::Pair<'_, Rule>) -> Result<WhereClause, MesoError> {
     let span = where_elem.as_span();
     let mut outer_iter = where_elem.into_inner();

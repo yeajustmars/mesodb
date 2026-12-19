@@ -1,5 +1,13 @@
 // mesodb-core/src/executor.rs
 
+//! Relational execution primitives for Datalog evaluation and Arrow materialization.
+//!
+//! Provides compact variable interning (`VarInterner`), flat row-major `Relation` storage
+//! (zero per-row heap allocations), cross-variant `Ref`/`Int64`/`Float64`/`Decimal`
+//! coercion, hash join (with a zero-bucket-allocation `u64` intrusive-chain fast path),
+//! anti-join, set union, built-in scalar/predicate/collection/relation functions,
+//! Datomic-compliant aggregations, and Arrow `RecordBatch` conversion.
+
 use std::{cmp::Ordering, collections::BTreeSet, sync::Arc, time::Instant};
 
 use ahash::{AHashMap, AHashSet};
@@ -27,6 +35,7 @@ use crate::{
     },
 };
 
+/// Compact variable identifier (supports up to 65,536 distinct variables per query).
 pub type VarId = u16;
 
 /// Maps Datalog variable names (e.g. `"?e"`) to compact `VarId`s.
@@ -41,6 +50,7 @@ impl VarInterner {
         Self::default()
     }
 
+    /// Returns the existing `VarId` for `name` or interns a new one; errors if the `u16` limit is exceeded.
     pub fn get_or_intern(&mut self, name: &str) -> Result<VarId, MesoError> {
         if let Some(&id) = self.to_id.get(name) {
             return Ok(id);
@@ -119,6 +129,7 @@ impl Relation {
         self.vars.iter().position(|&v| v == var)
     }
 
+    /// Returns the contiguous slice of `self.width()` values for row `r` (`data[r * width..(r + 1) * width]`).
     #[inline]
     pub fn row(&self, r: usize) -> &[Value] {
         let w = self.vars.len();
@@ -221,6 +232,7 @@ pub fn values_join_equal(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Canonical hashable join key unifying `Value::Ref(u)` and non-negative `Value::Int64(i)` into `NonNegInt(u64)`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum JoinScalar {
     NonNegInt(u64),
@@ -240,6 +252,7 @@ impl JoinScalar {
     }
 }
 
+/// Multi-column composite join key built from `JoinScalar` values.
 pub type JoinKey = Vec<JoinScalar>;
 
 #[inline]
@@ -391,6 +404,7 @@ pub fn format_uuid_string(u: &[u8; 16]) -> String {
 // Relational Join, Anti-Join & Set Union
 // =============================================================================
 
+/// Checks whether `deadline` has elapsed, returning `MesoError::InvalidQuery("Query timed out")` if expired.
 #[inline]
 pub fn check_deadline(deadline: Option<Instant>) -> Result<(), MesoError> {
     if let Some(d) = deadline
@@ -406,6 +420,7 @@ pub fn hash_join(left: &Relation, right: &Relation) -> Relation {
         .unwrap_or_else(|_| Relation::empty(left.vars.clone()))
 }
 
+/// Inner equi-join (or Cartesian product when disjoint) building on the smaller side, with an unboxed `u64` intrusive-chain fast path for single-column ID joins.
 pub fn hash_join_with_deadline(
     left: &Relation,
     right: &Relation,
@@ -618,6 +633,7 @@ pub fn anti_join(
     anti_join_with_deadline(outer, inner, corr_vars, None)
 }
 
+/// Anti-join (`not` / `not-join`) with periodic deadline checks; an uncorrelated non-empty `inner` eliminates all `outer` rows.
 pub fn anti_join_with_deadline(
     outer: &Relation,
     inner: &Relation,
@@ -859,6 +875,7 @@ fn eval_resolved_arg(row: &[Value], spec: &ResolvedArg) -> Option<Value> {
     }
 }
 
+/// Evaluates a built-in predicate or scalar/tuple/collection/relation function, filtering or extending `rel` per `binding`.
 pub fn eval_function_clause(
     rel: &Relation,
     fn_name: &str,
@@ -1735,6 +1752,7 @@ fn eval_relation_fn(
 // Aggregations & Arrow RecordBatch Materialization
 // =============================================================================
 
+/// Supported Datalog aggregate functions, including parametric `MinN`, `MaxN`, and `SampleN`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AggKind {
     Count,
@@ -1813,6 +1831,7 @@ fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Running numeric state for `sum`, promoting `Int64`/`Decimal` to `Float64` on overflow or mixed numeric inputs.
 #[derive(Clone, Debug)]
 pub enum SumState {
     Empty,
@@ -1821,6 +1840,7 @@ pub enum SumState {
     Decimal { mantissa: i128, scale: u8 },
 }
 
+/// Per-group aggregate state machine (Welford online variance/stddev, deterministic `SplitMix64` reservoir sampling for `SampleN`).
 #[derive(Clone, Debug)]
 pub enum AggAccumulator {
     Count(i64),
@@ -2173,12 +2193,14 @@ impl AggAccumulator {
     }
 }
 
+/// Row-major post-projection query output prior to Arrow `RecordBatch` conversion.
 #[derive(Debug, Clone)]
 pub struct ProjectedOutput {
     pub col_names: Vec<String>,
     pub rows: Vec<Vec<Value>>,
 }
 
+/// Column-major post-projection query output prior to Arrow `RecordBatch` conversion.
 #[derive(Debug, Clone)]
 pub struct ProjectedColumns {
     pub col_names: Vec<String>,
@@ -2912,6 +2934,7 @@ pub fn project_query_columns(
     })
 }
 
+/// Materializes column-major `ProjectedColumns` into a single Arrow `RecordBatch` (or empty `Vec` when 0 rows).
 pub fn columns_to_record_batches(
     projected: &ProjectedColumns,
 ) -> Result<Vec<RecordBatch>, MesoError> {
@@ -2934,6 +2957,7 @@ pub fn columns_to_record_batches(
     Ok(vec![batch])
 }
 
+/// Materializes row-major `ProjectedOutput` into a single Arrow `RecordBatch` (or empty `Vec` when 0 rows).
 pub fn rows_to_record_batches(projected: &ProjectedOutput) -> Result<Vec<RecordBatch>, MesoError> {
     if projected.rows.is_empty() || projected.col_names.is_empty() {
         return Ok(Vec::new());

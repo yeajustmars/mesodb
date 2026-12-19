@@ -1,5 +1,19 @@
 // mesodb-core/src/planner.rs
 
+//! Cost-based Datalog query planner, multi-tier fast-path dispatcher, and semi-naive rule engine.
+//!
+//! `QueryPlanner::execute_sync` evaluates a cascade of zero-`Relation` fast paths before
+//! falling back to general cardinality-driven clause scheduling:
+//! 1. Now-mode unboxed aggregate scan (`AEVT` + `RamOverlay` streaming merge).
+//! 2. Now-mode sorted `AEVT` merge-join group-by (2-attribute same-entity and 3-attribute FK star joins).
+//! 3. Now-mode MVCC-exact `RoaringTreemap` bitmap conjunction and direct Arrow projection.
+//! 4. Now-mode 1-hop `Ref` star-join via cached `CsrGraph`.
+//! 5. Now-mode pure WCOJ Leapfrog Triejoin (`wcoj`).
+//! 6. Direct `RankCsr` 1+-hop transitive-closure BFS for binary `Ref` recursive rules.
+//! 7. Vectorized 1D point-in-time `as_of` Parquet aggregation (`temporal::aggregate_as_of_1d`).
+//! 8. Direct columnar `history` audit streaming (`temporal::stream_history_columns`).
+//! 9. General greedy clause optimizer with residual WCOJ and Tarjan-stratified semi-naive rules.
+
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -56,9 +70,11 @@ use crate::{
 #[path = "tests/planner_tests.rs"]
 mod tests;
 
+/// Maximum semi-naive fixed-point iterations permitted per recursive rule stratum before aborting.
 pub const MAX_RULE_ITERATIONS: usize = 10_000;
 const INDEX_PROBE_ROW_THRESHOLD: usize = 4_096;
 
+/// Materialized fixed-arity tuple table produced by evaluating a Datalog rule.
 #[derive(Clone)]
 struct CompiledRuleTable {
     arity: usize,
@@ -123,6 +139,7 @@ impl ViewHandle<'_> {
     }
 }
 
+/// Per-datasource execution state pairing a `WorldView`, resolved temporal schema, and `Cardinality::Many` set.
 struct DbSourceCtx<'a> {
     view: ViewHandle<'a>,
     active_schema: Arc<SchemaMap>,
@@ -161,6 +178,7 @@ impl<'a> DbSourceCtx<'a> {
     }
 }
 
+/// Named database-source registry (`$`, `$1`, etc.) bound from `:in` for a query execution.
 struct DbEnv<'a> {
     default_name: String,
     sources: AHashMap<String, DbSourceCtx<'a>>,
@@ -210,6 +228,7 @@ fn resolve_active_schema_for_view(
     Arc::clone(&view.schema)
 }
 
+/// Executes parsed Datalog `Query` plans against a `WorldView` snapshot and optional `:in` inputs.
 pub struct QueryPlanner<'a> {
     pub view: &'a WorldView,
     pub format: OutputFormat,
@@ -224,6 +243,7 @@ pub struct QueryPlanner<'a> {
 type PreparedSinglePatternAgg = (Arc<Attribute>, Vec<String>, UnboxedUngroupedAgg);
 
 impl<'a> QueryPlanner<'a> {
+    /// Creates a `QueryPlanner` for a `WorldView` with optional temporal cutoffs, history mode, ruleset, and inputs.
     pub fn new(
         view: &'a WorldView,
         format: OutputFormat,
@@ -245,12 +265,14 @@ impl<'a> QueryPlanner<'a> {
         }
     }
 
+    /// Sets an optional 2D transaction wall-clock cutoff (`as_of_tx_time`, epoch microseconds).
     #[must_use]
     pub fn with_as_of_tx_time(mut self, as_of_tx_time: Option<i64>) -> Self {
         self.as_of_tx_time = as_of_tx_time;
         self
     }
 
+    /// Executes `query` asynchronously (delegating to `execute_sync`) and returns Arrow `RecordBatch` results.
     #[allow(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
@@ -260,6 +282,7 @@ impl<'a> QueryPlanner<'a> {
         self.execute_sync(query)
     }
 
+    /// Executes `query` synchronously, dispatching to the highest-priority eligible fast path before general planning.
     pub fn execute_sync(&self, query: &Query) -> Result<Vec<RecordBatch>, MesoError> {
         let deadline = compute_deadline(None, query.timeout_ms)?;
 
@@ -1024,6 +1047,7 @@ impl<'a> QueryPlanner<'a> {
     // Shared Fast-Path Arrow RecordBatch Output Finalizer
     // =========================================================================
 
+    /// Validates `:find` shape and `:keys`/`:strs`/`:syms` arity, truncates `Scalar`/`Tuple` to 1 row, and attaches shape metadata.
     fn finalize_output_batch(
         query: &Query,
         mut columns: Vec<ArrayRef>,
@@ -1281,6 +1305,7 @@ impl<'a> QueryPlanner<'a> {
         Self::finalize_output_batch(query, arrays, fields)
     }
 
+    /// Executes eligible single-pattern Now-mode ungrouped aggregates directly over `AEVT` + `RamOverlay` with zero `Relation` allocation.
     fn try_aggregate_scan_fast_path(
         &self,
         query: &Query,
@@ -1385,6 +1410,7 @@ impl<'a> QueryPlanner<'a> {
         Ok(Some(batches))
     }
 
+    /// Delegates eligible 1D `as_of` single-pattern aggregates (no `as_of_tx`/`as_of_tx_time`, `<= 1` compacted file) to `temporal::aggregate_as_of_1d`.
     fn try_as_of_aggregate_fast_path(
         &self,
         query: &Query,
@@ -1433,6 +1459,7 @@ impl<'a> QueryPlanner<'a> {
     // Sorted `AEVT` Merge-Join Group-By Fast-Path (Phase 6B §4.3)
     // =========================================================================
 
+    /// Executes 2-attribute same-entity or 3-attribute FK star group-by queries via linear two-cursor `AEVT` merge-joins.
     fn try_aevt_merge_join_groupby_fast_path(
         &self,
         query: &Query,
@@ -1896,6 +1923,7 @@ impl<'a> QueryPlanner<'a> {
     // Direct Columnar History Audit Streamer Fast-Path (Phase 6B §3)
     // =========================================================================
 
+    /// Streams single-pattern `history: true` projections or distinct entity/tx counts directly from Parquet + RAM when sources are tx-disjoint.
     fn try_history_stream_fast_path(
         &self,
         query: &Query,
@@ -2214,6 +2242,8 @@ impl<'a> QueryPlanner<'a> {
 
     // =========================================================================
     // MVCC-Exact RoaringTreemap Conjunction & Direct Arrow Fast Paths (Phase 6A)
+
+    /// Executes single-entity Now-mode equality conjunctions by intersecting `RoaringTreemap` bitmaps in ascending cardinality order.
     fn try_bitmap_fast_path(
         &self,
         query: &Query,
@@ -2759,6 +2789,7 @@ impl<'a> QueryPlanner<'a> {
     // 1-Hop `Ref` Star-Join Streaming Fast-Path (Phase 6C)
     // =========================================================================
 
+    /// Streams 1-hop `Ref` star joins by seeding from the smaller bitmap side and probing a cached `CsrGraph`.
     fn try_bitmap_ref_join_fast_path(
         &self,
         query: &Query,
@@ -3388,6 +3419,7 @@ impl<'a> QueryPlanner<'a> {
     // Direct RankCsr Transitive-Closure Fast-Path (Phase 6C Tier A)
     // =========================================================================
 
+    /// Executes binary `Ref` transitive-closure rules directly on `RankCsr` via 1+-hop BFS without full closure materialization.
     fn try_transitive_closure_fast_path(
         &self,
         query: &Query,
@@ -4002,6 +4034,7 @@ impl<'a> QueryPlanner<'a> {
     // Cardinality-Driven Clause Optimizer & Block Executor
     // =========================================================================
 
+    /// Greedily schedules `:where` clauses by estimated cost, invoking residual WCOJ (`wcoj`) when `best_cost > 32`.
     fn eval_clauses(
         &self,
         clauses: &[WhereClause],
@@ -6857,6 +6890,7 @@ impl<'a> QueryPlanner<'a> {
         Ok(rows)
     }
 
+    /// Stratifies rules via Tarjan's SCC, accelerates binary `Ref` transitive-closure strata via `RankCsr`, and runs semi-naive fixed-point iteration.
     fn evaluate_ruleset(
         &self,
         ruleset: &RuleSet,
@@ -8928,6 +8962,7 @@ enum NowCellRef<'a> {
     Ram(&'a Value),
 }
 
+/// Lockstep merge cursor over on-disk `AEVT` and `RamOverlay` for a `Cardinality::One` attribute, suppressing tombstones in `O(N_disk + N_ram)`.
 struct MergedAevtOneCursor<'a> {
     disk: BTreeRangeCursor<'a, AevtKey>,
     disk_peek: Option<(EntityId, CellValue)>,
@@ -9106,6 +9141,7 @@ enum GroupedPreAggDedup {
     GroupBool(AHashSet<(u32, bool)>),
 }
 
+/// Grouped unboxed aggregator with 24-byte inline SSO group-key interning and Datomic pre-aggregation set deduplication.
 struct GroupedUnboxedAgg {
     specs: Vec<(AggTarget, FastAggKind)>,
     template_slots: Vec<UnboxedAggSlot>,
@@ -9820,6 +9856,7 @@ impl VisitBitset {
     }
 }
 
+/// Bound-aware 1+-hop reachability view over `RankCsr` using stack bitsets (`<= 4096` vertices) and generational visit stamps.
 struct TcGraphView<'a> {
     rcsr: &'a crate::wcoj::RankCsr,
     reverse_edge: bool,
