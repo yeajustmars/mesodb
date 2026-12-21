@@ -1186,6 +1186,15 @@ impl WireQueryInput {
     }
 }
 
+/// Resolves a slice of [`WireQueryInput`] values into core [`QueryInput`] bindings.
+///
+/// # Errors
+///
+/// Returns [`ApiError::BadRequest`] if any input fails conversion.
+pub fn resolve_wire_inputs(inputs: &[WireQueryInput]) -> Result<Vec<QueryInput>, ApiError> {
+    inputs.iter().map(WireQueryInput::to_core_input).collect()
+}
+
 impl QueryRequest {
     /// Resolves all [`WireQueryInput`] entries in `self.inputs` into core [`QueryInput`]s.
     ///
@@ -1193,11 +1202,7 @@ impl QueryRequest {
     ///
     /// Returns [`ApiError::BadRequest`] if any input fails conversion.
     pub fn resolve_core_inputs(&self) -> Result<Vec<QueryInput>, ApiError> {
-        let mut out = Vec::with_capacity(self.inputs.len());
-        for inp in &self.inputs {
-            out.push(inp.to_core_input()?);
-        }
-        Ok(out)
+        resolve_wire_inputs(&self.inputs)
     }
 }
 
