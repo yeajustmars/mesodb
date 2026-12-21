@@ -945,3 +945,237 @@ async fn test_flight_bearer_auth_enforcement() {
         .insert("authorization", auth_header);
     env.client.do_action(action_req).await.unwrap();
 }
+
+// =====================================================================
+// CHUNK 3 TEST 1: PARAMETERIZED `:in` INPUTS, RULES, EMPTY FRONTIER & FALLBACK
+// =====================================================================
+#[tokio::test]
+async fn test_flight_parameterized_in_inputs_and_stateless_fallback() {
+    let mut env = setup_test_server().await;
+
+    let high_eid: u64 = i64::MAX.cast_unsigned() + 42;
+    let mut builder = WireBatchBuilder::new(6);
+    for (eid, name, age) in [
+        (1u64, "Alice", 30i64),
+        (2, "Bob", 40),
+        (high_eid, "Carol", 50),
+    ] {
+        builder
+            .append(&Fact {
+                e: eid,
+                ident: ":user/name".into(),
+                v: Value::String(name.into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            })
+            .unwrap();
+        builder
+            .append(&Fact {
+                e: eid,
+                ident: ":user/age".into(),
+                v: Value::Int64(age),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            })
+            .unwrap();
+    }
+    env.client
+        .do_put(encode_batches_for_put(vec![builder.finish().unwrap()]))
+        .await
+        .unwrap()
+        .into_inner()
+        .message()
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 1. Minimal raw JSON ticket (omitting `history` / `as_of`) with `$collection` frontier input
+    let raw_json = serde_json::to_vec(&serde_json::json!({
+        "query": "[:find ?name ?age :in $ [?name ...] :where [?e :user/name ?name] [?e :user/age ?age]]",
+        "inputs": [
+            { "$collection": ["Alice", "Carol"] }
+        ]
+    }))
+    .unwrap();
+
+    let direct_batches = decode_do_get_batches(
+        env.client
+            .do_get(Ticket::new(raw_json.clone()))
+            .await
+            .unwrap()
+            .into_inner(),
+    )
+    .await;
+
+    let mut pairs: Vec<(String, i64)> = Vec::new();
+    for batch in &direct_batches {
+        let names = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .unwrap();
+        let ages = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .unwrap();
+        for i in 0..batch.num_rows() {
+            pairs.push((names.value(i).to_string(), ages.value(i)));
+        }
+    }
+    pairs.sort();
+    assert_eq!(pairs, vec![("Alice".into(), 30), ("Carol".into(), 50)]);
+
+    // 2. Handshake `get_flight_info` -> `do_get` (prepared cache hit) -> second `do_get` (stateless fallback)
+    let info = env
+        .client
+        .get_flight_info(FlightDescriptor::new_cmd(raw_json))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(info.total_records, 2);
+
+    let handoff_ticket = info.endpoint[0].ticket.clone().unwrap();
+    let parsed_handoff = parse_flight_ticket(&handoff_ticket.ticket).unwrap();
+    assert!(parsed_handoff.prepared_id.is_some());
+    assert_eq!(parsed_handoff.inputs.len(), 1);
+
+    let first_rows: usize = decode_do_get_batches(
+        env.client
+            .do_get(handoff_ticket.clone())
+            .await
+            .unwrap()
+            .into_inner(),
+    )
+    .await
+    .iter()
+    .map(RecordBatch::num_rows)
+    .sum();
+    assert_eq!(first_rows, 2);
+
+    let fallback_rows: usize = decode_do_get_batches(
+        env.client
+            .do_get(handoff_ticket)
+            .await
+            .unwrap()
+            .into_inner(),
+    )
+    .await
+    .iter()
+    .map(RecordBatch::num_rows)
+    .sum();
+    assert_eq!(fallback_rows, 2);
+
+    // 3. Tagged `$ref` collection spanning both <= i64::MAX and > i64::MAX entity IDs
+    let ref_ticket = serde_json::to_vec(&serde_json::json!({
+        "query": "[:find ?name :in $ [?e ...] :where [?e :user/name ?name]]",
+        "inputs": [
+            { "$collection": [{ "$ref": 1 }, { "$ref": high_eid }] }
+        ]
+    }))
+    .unwrap();
+    let ref_batches = decode_do_get_batches(
+        env.client
+            .do_get(Ticket::new(ref_ticket))
+            .await
+            .unwrap()
+            .into_inner(),
+    )
+    .await;
+    let mut ref_names: Vec<String> = Vec::new();
+    for batch in &ref_batches {
+        let col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .unwrap();
+        for i in 0..batch.num_rows() {
+            ref_names.push(col.value(i).to_string());
+        }
+    }
+    ref_names.sort();
+    assert_eq!(ref_names, vec!["Alice", "Carol"]);
+
+    // 4. Out-of-band `rules` combined with `:in $ % [?name ...]` (via dto::QueryRequest compat)
+    let rules_req = crate::dto::QueryRequest {
+        query: "[:find ?age :in $ % [?name ...] :where (user_age ?name ?age)]".to_string(),
+        rules: Some("[[(user_age ?n ?a) [?e :user/name ?n] [?e :user/age ?a]]]".to_string()),
+        inputs: vec![crate::dto::WireQueryInput(
+            serde_json::json!({ "$collection": ["Bob"] }),
+        )],
+        ..Default::default()
+    };
+    let rules_batches = decode_do_get_batches(
+        env.client
+            .do_get(Ticket::new(serde_json::to_vec(&rules_req).unwrap()))
+            .await
+            .unwrap()
+            .into_inner(),
+    )
+    .await;
+    assert_eq!(rules_batches.len(), 1);
+    assert_eq!(
+        rules_batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .unwrap()
+            .value(0),
+        40
+    );
+
+    // 5. Empty `$collection` frontier cleanly yields 0 batches
+    let empty_ticket = serde_json::to_vec(&serde_json::json!({
+        "query": "[:find ?age :in $ [?name ...] :where [?e :user/name ?name] [?e :user/age ?age]]",
+        "inputs": [{ "$collection": [] }]
+    }))
+    .unwrap();
+    let empty_batches = decode_do_get_batches(
+        env.client
+            .do_get(Ticket::new(empty_ticket))
+            .await
+            .unwrap()
+            .into_inner(),
+    )
+    .await;
+    assert!(empty_batches.is_empty());
+}
+
+// =====================================================================
+// CHUNK 3 TEST 2: INVALID `:in` INPUTS & MISSING `query` MAP TO INVALID_ARGUMENT
+// =====================================================================
+#[tokio::test]
+async fn test_flight_invalid_in_inputs_error_propagation() {
+    let mut env = setup_test_server().await;
+
+    // Case A: Empty JSON object missing required `query` field
+    let err_missing_query = env
+        .client
+        .do_get(Ticket::new(b"{}".as_slice()))
+        .await
+        .unwrap_err();
+    assert_eq!(err_missing_query.code(), Code::InvalidArgument);
+
+    // Case B: Malformed `$collection` wrapper (not an array)
+    let bad_shape = serde_json::to_vec(&serde_json::json!({
+        "query": "[:find ?e :in $ [?name ...] :where [?e :user/name ?name]]",
+        "inputs": [{ "$collection": "not-an-array" }]
+    }))
+    .unwrap();
+    let err_shape = env.client.do_get(Ticket::new(bad_shape)).await.unwrap_err();
+    assert_eq!(err_shape.code(), Code::InvalidArgument);
+
+    // Case C: Query declares `:in $ ?name` but ticket provides 0 inputs
+    let missing_input = serde_json::to_vec(&serde_json::json!({
+        "query": "[:find ?e :in $ ?name :where [?e :user/name ?name]]"
+    }))
+    .unwrap();
+    let err_missing = env
+        .client
+        .get_flight_info(FlightDescriptor::new_cmd(missing_input))
+        .await
+        .unwrap_err();
+    assert_eq!(err_missing.code(), Code::InvalidArgument);
+}

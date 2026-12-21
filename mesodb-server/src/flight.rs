@@ -29,7 +29,12 @@ use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::{auth::verify_flight_auth, error::map_meso_error_to_tonic, state::AppState};
+use crate::{
+    auth::verify_flight_auth,
+    dto::{WireQueryInput, resolve_wire_inputs},
+    error::{ApiError, map_meso_error_to_tonic},
+    state::AppState,
+};
 
 #[cfg(test)]
 #[path = "tests/flight_tests.rs"]
@@ -53,25 +58,35 @@ struct PreparedFlightResult {
 /// Wire envelope accepted by `get_flight_info` (`FlightDescriptor.cmd`) and `do_get` (`Ticket.ticket`).
 ///
 /// Backwards-compatible with [`crate::dto::QueryRequest`] JSON payloads while adding
-/// 2D bitemporal coordinates (`as_of_tx`, `as_of_tx_time`), `history`, `timeout_ms`,
-/// and internal single-use `prepared_id` handoff tokens.
+/// 2D bitemporal coordinates (`as_of_tx`, `as_of_tx_time`), `history`, `:in` `inputs`,
+/// `timeout_ms`, and internal single-use `prepared_id` handoff tokens.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FlightQueryTicket {
     /// Datalog query string to execute.
     pub query: String,
     /// Optional valid-time coordinate in Unix microseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of: Option<i64>,
     /// Optional transaction-ID coordinate for 2D bitemporal time travel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of_tx: Option<u64>,
     /// Optional transaction-timestamp coordinate (Unix microseconds) for 2D bitemporal time travel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of_tx_time: Option<i64>,
     /// When `true`, queries complete bitemporal history (assertions and retractions).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub history: bool,
     /// Optional Datalog ruleset source string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<String>,
+    /// Positional `:in` parameter bindings (`Scalar`, `Collection`, `Tuple`, `Relation`, or `Rules`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<WireQueryInput>,
     /// Optional per-request timeout in milliseconds (clamped by `ServerConfig::default_query_timeout_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     /// Internal single-use token linking a `get_flight_info` pre-execution result to a subsequent `do_get`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepared_id: Option<u64>,
 }
 
@@ -233,6 +248,9 @@ impl MesoFlightServer {
         &self,
         ticket: &FlightQueryTicket,
     ) -> Result<(SchemaRef, Vec<RecordBatch>), Status> {
+        let core_inputs =
+            resolve_wire_inputs(&ticket.inputs).map_err(ApiError::into_tonic_status)?;
+
         let timeout = self.state.config.effective_timeout(ticket.timeout_ms);
         let opts = QueryOptions {
             as_of: ticket.as_of,
@@ -241,7 +259,7 @@ impl MesoFlightServer {
             format: OutputFormat::Arrow,
             rules: ticket.rules.clone(),
             history: ticket.history,
-            inputs: Vec::new(),
+            inputs: core_inputs,
         };
 
         let query_res = tokio::time::timeout(
