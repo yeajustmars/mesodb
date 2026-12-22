@@ -2592,7 +2592,7 @@ dependencies = [
 
 [[package]]
 name = "mesodb-bench"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "ahash",
  "arrow",
@@ -2613,7 +2613,7 @@ dependencies = [
 
 [[package]]
 name = "mesodb-cli"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "clap",
@@ -2631,7 +2631,7 @@ dependencies = [
 
 [[package]]
 name = "mesodb-core"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "ahash",
  "arrow",
@@ -2657,7 +2657,7 @@ dependencies = [
 
 [[package]]
 name = "mesodb-doc"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "mdcat",
  "pulldown-cmark",
@@ -2669,14 +2669,14 @@ dependencies = [
 
 [[package]]
 name = "mesodb-edn-macros"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "mesodb-edn-macros-impl",
 ]
 
 [[package]]
 name = "mesodb-edn-macros-impl"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2685,7 +2685,7 @@ dependencies = [
 
 [[package]]
 name = "mesodb-server"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "arrow",
  "arrow-flight",
