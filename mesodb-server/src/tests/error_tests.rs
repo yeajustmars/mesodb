@@ -1,4 +1,4 @@
-// mesodb-server/src/error_tests.rs
+// mesodb-server/src/tests/error_tests.rs
 
 use super::*;
 use mesodb_core::{schema::ValueType, types::Value};
@@ -132,4 +132,46 @@ async fn test_error_body_edn_and_json_formatting() {
         unauth_resp.headers().get(header::WWW_AUTHENTICATE).unwrap(),
         "Bearer realm=\"mesodb\""
     );
+}
+
+#[tokio::test]
+async fn test_schema_conflict_http_and_tonic_mapping() {
+    let mk_err = || MesoError::SchemaConflict {
+        ident: ":symbol/fqsn".into(),
+        reason: "mismatched value_type (existing: String, requested: Int64)".into(),
+    };
+
+    // JSON 409 Conflict
+    let json_resp = ApiError::from(mk_err()).into_response_with_format(ResponseFormat::Json);
+    assert_eq!(json_resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        json_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    let json_bytes = axum::body::to_bytes(json_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+    let err_str = parsed["error"].as_str().unwrap();
+    assert!(err_str.contains(":symbol/fqsn"));
+    assert!(err_str.contains("value_type"));
+
+    // EDN 409 Conflict
+    let edn_resp = ApiError::from(mk_err()).into_response_with_format(ResponseFormat::Edn);
+    assert_eq!(edn_resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        edn_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/edn"
+    );
+    let edn_bytes = axum::body::to_bytes(edn_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let edn_str = std::str::from_utf8(&edn_bytes).unwrap();
+    assert!(edn_str.starts_with("{:error \""));
+    assert!(edn_str.contains(":symbol/fqsn"));
+
+    // Tonic gRPC AlreadyExists
+    let grpc_status = map_meso_error_to_tonic(mk_err());
+    assert_eq!(grpc_status.code(), Code::AlreadyExists);
+    assert!(grpc_status.message().contains(":symbol/fqsn"));
 }
