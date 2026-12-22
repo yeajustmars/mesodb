@@ -14,7 +14,7 @@ members = [
 version = "0.3.4"
 edition = "2024"
 authors = ["yeajustmars"]
-license = "AGPL-3.0-only"
+license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 mesodb-core = { path = "mesodb-core", version = "0.3.4" }
