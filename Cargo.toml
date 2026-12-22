@@ -11,15 +11,15 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 authors = ["yeajustmars"]
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
-mesodb-core = { path = "mesodb-core", version = "0.3.3" }
-mesodb-edn-macros-impl = { path = "mesodb-edn-macros-impl", version = "0.3.3" }
-mesodb-server = { path = "mesodb-server", version = "0.3.3" }
+mesodb-core = { path = "mesodb-core", version = "0.3.4" }
+mesodb-edn-macros-impl = { path = "mesodb-edn-macros-impl", version = "0.3.4" }
+mesodb-server = { path = "mesodb-server", version = "0.3.4" }
 
 # Core system (core, server, CLI, ...)
 arrow = "58.2.0"
