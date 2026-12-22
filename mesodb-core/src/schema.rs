@@ -89,6 +89,77 @@ impl Attribute {
     pub fn is_unique(&self) -> bool {
         self.is_unique || self.unique != UniqueMode::None
     }
+
+    /// Returns the canonical [`UniqueMode`] for this attribute, normalizing legacy `is_unique` flags.
+    #[inline]
+    pub fn effective_unique(&self) -> UniqueMode {
+        if self.unique == UniqueMode::None && self.is_unique {
+            UniqueMode::Value
+        } else {
+            self.unique
+        }
+    }
+
+    /// Checks whether this attribute's semantic configuration matches the given properties.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::SchemaConflict`] enumerating all mismatched properties if any
+    /// semantic schema setting differs.
+    pub fn check_compatibility(
+        &self,
+        value_type: &ValueType,
+        unique: UniqueMode,
+        cardinality: Cardinality,
+        is_component: bool,
+        no_history: bool,
+    ) -> Result<()> {
+        let existing_unique = self.effective_unique();
+        if &self.value_type == value_type
+            && existing_unique == unique
+            && self.cardinality == cardinality
+            && self.is_component == is_component
+            && self.no_history == no_history
+        {
+            return Ok(());
+        }
+
+        let mut diffs = Vec::new();
+        if &self.value_type != value_type {
+            diffs.push(format!(
+                "value_type (existing: {:?}, requested: {value_type:?})",
+                self.value_type
+            ));
+        }
+        if existing_unique != unique {
+            diffs.push(format!(
+                "unique (existing: {existing_unique:?}, requested: {unique:?})"
+            ));
+        }
+        if self.cardinality != cardinality {
+            diffs.push(format!(
+                "cardinality (existing: {:?}, requested: {cardinality:?})",
+                self.cardinality
+            ));
+        }
+        if self.is_component != is_component {
+            diffs.push(format!(
+                "is_component (existing: {}, requested: {is_component})",
+                self.is_component
+            ));
+        }
+        if self.no_history != no_history {
+            diffs.push(format!(
+                "no_history (existing: {}, requested: {no_history})",
+                self.no_history
+            ));
+        }
+
+        Err(MesoError::SchemaConflict {
+            ident: self.ident.clone(),
+            reason: format!("mismatched {}", diffs.join(", ")),
+        })
+    }
 }
 
 /// Persistent WAL record capturing an atomic schema evolution event.
@@ -199,11 +270,17 @@ impl SchemaTimeline {
 /// assert!(attr.is_unique());
 /// assert!(schema.validate_value(":user/email", &Value::String("a@b.com".into())).is_ok());
 /// ```
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct SchemaMap {
     by_ident: AHashMap<String, Arc<Attribute>>,
     by_id: AHashMap<AttributeId, Arc<Attribute>>,
     next_id: AttributeId,
+}
+
+impl Default for SchemaMap {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SchemaMap {
@@ -219,6 +296,7 @@ impl SchemaMap {
     #[inline]
     /// Returns the number of registered attributes.
     pub fn len(&self) -> usize {
+        debug_assert_eq!(self.by_ident.len(), self.by_id.len());
         self.by_id.len()
     }
 
@@ -228,7 +306,121 @@ impl SchemaMap {
         self.by_id.is_empty()
     }
 
+    #[inline]
+    /// Returns the next [`AttributeId`] that will be assigned to a newly registered attribute.
+    pub fn next_attribute_id(&self) -> AttributeId {
+        self.next_id
+    }
+
+    /// Checks whether `ident` is already registered and validates property compatibility if present.
+    ///
+    /// Returns `Ok(Some(existing))` on an exact match, `Ok(None)` if `ident` is not registered,
+    /// or `Err(MesoError::SchemaConflict)` if `ident` exists with different schema properties.
+    pub fn validate_attribute_full(
+        &self,
+        ident: &str,
+        value_type: &ValueType,
+        unique: UniqueMode,
+        cardinality: Cardinality,
+        is_component: bool,
+        no_history: bool,
+    ) -> Result<Option<Arc<Attribute>>> {
+        let Some(existing) = self.by_ident.get(ident) else {
+            return Ok(None);
+        };
+        existing.check_compatibility(value_type, unique, cardinality, is_component, no_history)?;
+        Ok(Some(Arc::clone(existing)))
+    }
+
+    /// Fallibly registers a [`Cardinality::One`] attribute with optional [`UniqueMode::Value`] uniqueness.
+    ///
+    /// Idempotent when called with an identical existing definition; returns [`MesoError::SchemaConflict`]
+    /// if `ident` is already registered with incompatible properties.
+    pub fn try_add_attribute(
+        &mut self,
+        ident: &str,
+        value_type: ValueType,
+        is_unique: bool,
+    ) -> Result<Arc<Attribute>> {
+        self.try_add_attribute_with_cardinality(ident, value_type, is_unique, Cardinality::One)
+    }
+
+    /// Fallibly registers an attribute with explicit [`Cardinality`] and optional [`UniqueMode::Value`] uniqueness.
+    ///
+    /// Idempotent when called with an identical existing definition; returns [`MesoError::SchemaConflict`]
+    /// if `ident` is already registered with incompatible properties.
+    pub fn try_add_attribute_with_cardinality(
+        &mut self,
+        ident: &str,
+        value_type: ValueType,
+        is_unique: bool,
+        cardinality: Cardinality,
+    ) -> Result<Arc<Attribute>> {
+        let unique = if is_unique {
+            UniqueMode::Value
+        } else {
+            UniqueMode::None
+        };
+        self.try_add_attribute_full(ident, value_type, unique, cardinality, false, false)
+    }
+
+    /// Fallibly registers an attribute with full configuration for uniqueness, cardinality, component ownership, and history retention.
+    ///
+    /// If `ident` already exists with identical properties, returns the existing [`Arc<Attribute>`]
+    /// without incrementing the internal [`AttributeId`] counter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::SchemaConflict`] if `ident` already exists with different properties,
+    /// or [`MesoError::Serialization`] if the [`AttributeId`] counter overflows `u32::MAX`.
+    pub fn try_add_attribute_full(
+        &mut self,
+        ident: &str,
+        value_type: ValueType,
+        unique: UniqueMode,
+        cardinality: Cardinality,
+        is_component: bool,
+        no_history: bool,
+    ) -> Result<Arc<Attribute>> {
+        if let Some(existing) = self.validate_attribute_full(
+            ident,
+            &value_type,
+            unique,
+            cardinality,
+            is_component,
+            no_history,
+        )? {
+            return Ok(existing);
+        }
+
+        let id = self.next_id;
+        let next_id = id
+            .checked_add(1)
+            .ok_or_else(|| MesoError::Serialization("AttributeId allocator overflow".into()))?;
+        self.next_id = next_id;
+
+        let attr = Arc::new(Attribute {
+            id,
+            ident: ident.to_string(),
+            value_type,
+            is_unique: unique != UniqueMode::None,
+            unique,
+            cardinality,
+            is_component,
+            no_history,
+        });
+
+        self.by_ident.insert(ident.to_string(), Arc::clone(&attr));
+        self.by_id.insert(id, Arc::clone(&attr));
+        debug_assert_eq!(self.by_ident.len(), self.by_id.len());
+
+        Ok(attr)
+    }
+
     /// Registers a [`Cardinality::One`] attribute with optional [`UniqueMode::Value`] uniqueness.
+    ///
+    /// Idempotent when `ident` already exists with identical properties; panics if `ident` is
+    /// already registered with conflicting properties.
     pub fn add_attribute(
         &mut self,
         ident: &str,
@@ -239,6 +431,9 @@ impl SchemaMap {
     }
 
     /// Registers an attribute with explicit [`Cardinality`] and optional [`UniqueMode::Value`] uniqueness.
+    ///
+    /// Idempotent when `ident` already exists with identical properties; panics if `ident` is
+    /// already registered with conflicting properties.
     pub fn add_attribute_with_cardinality(
         &mut self,
         ident: &str,
@@ -255,6 +450,10 @@ impl SchemaMap {
     }
 
     /// Registers an attribute with full configuration for uniqueness, cardinality, component ownership, and history retention.
+    ///
+    /// Idempotent when `ident` already exists with identical properties; panics if `ident` is
+    /// already registered with conflicting properties. Use [`SchemaMap::try_add_attribute_full`]
+    /// for fallible registration.
     pub fn add_attribute_full(
         &mut self,
         ident: &str,
@@ -264,24 +463,15 @@ impl SchemaMap {
         is_component: bool,
         no_history: bool,
     ) -> Arc<Attribute> {
-        let id = self.next_id;
-        self.next_id += 1;
-
-        let attr = Arc::new(Attribute {
-            id,
-            ident: ident.to_string(),
+        self.try_add_attribute_full(
+            ident,
             value_type,
-            is_unique: unique != UniqueMode::None,
             unique,
             cardinality,
             is_component,
             no_history,
-        });
-
-        self.by_ident.insert(ident.to_string(), Arc::clone(&attr));
-        self.by_id.insert(id, Arc::clone(&attr));
-
-        attr
+        )
+        .unwrap_or_else(|err| panic!("{err}"))
     }
 
     /// Looks up an [`Attribute`] by its keyword `ident`.
@@ -344,14 +534,35 @@ impl SchemaMap {
         }
     }
 
-    /// Ingests an existing [`Attribute`] (such as one recovered from the WAL) and advances the ID allocator if needed.
-    pub fn ingest_attribute(&mut self, attr: Attribute) {
+    /// Ingests an existing [`Attribute`], preserves the `by_ident`/`by_id` bijection (including
+    /// when replaying legacy duplicate WAL entries), advances `next_id`, and returns the stored [`Arc<Attribute>`].
+    pub(crate) fn ingest_attribute_arc(&mut self, mut attr: Attribute) -> Arc<Attribute> {
         if attr.id >= self.next_id {
-            self.next_id = attr.id + 1;
+            self.next_id = attr.id.saturating_add(1);
         }
+
+        let effective_unique = attr.effective_unique();
+        attr.unique = effective_unique;
+        attr.is_unique = effective_unique != UniqueMode::None;
+
+        if let Some(prev_by_ident) = self.by_ident.remove(&attr.ident) {
+            self.by_id.remove(&prev_by_ident.id);
+        }
+        if let Some(prev_by_id) = self.by_id.remove(&attr.id) {
+            self.by_ident.remove(&prev_by_id.ident);
+        }
+
         let arc_attr = Arc::new(attr);
         self.by_ident
             .insert(arc_attr.ident.clone(), Arc::clone(&arc_attr));
-        self.by_id.insert(arc_attr.id, arc_attr);
+        self.by_id.insert(arc_attr.id, Arc::clone(&arc_attr));
+        debug_assert_eq!(self.by_ident.len(), self.by_id.len());
+
+        arc_attr
+    }
+
+    /// Ingests an existing [`Attribute`] (such as one recovered from the WAL) and advances the ID allocator if needed.
+    pub fn ingest_attribute(&mut self, attr: Attribute) {
+        let _ = self.ingest_attribute_arc(attr);
     }
 }

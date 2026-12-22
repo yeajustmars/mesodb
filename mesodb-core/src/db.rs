@@ -2135,9 +2135,14 @@ impl MesoDb {
 
     /// Persists one or more schema attributes using the simplified [`AttributeDefinition`] format.
     ///
+    /// Existing attributes with identical definitions are treated as idempotent no-ops and omitted
+    /// from the returned net-new [`Attribute`] vector.
+    ///
     /// # Errors
     ///
-    /// Returns [`MesoError::Io`] or [`MesoError::Serialization`] if WAL persistence fails.
+    /// Returns [`MesoError::SchemaConflict`] if any attribute conflicts with an existing definition
+    /// or another entry in `attributes`, or [`MesoError::Io`] / [`MesoError::Serialization`] if WAL
+    /// persistence fails.
     pub async fn transact_schema(
         &self,
         attributes: Vec<AttributeDefinition>,
@@ -2148,38 +2153,35 @@ impl MesoDb {
 
     /// Persists one or more fully configured [`AttributeSpec`] definitions (including `UniqueMode::Identity`, `is_component`, and `no_history`).
     ///
+    /// Existing attributes with identical definitions (as well as duplicate identical entries in
+    /// `attributes`) are treated as idempotent no-ops and omitted from the returned net-new
+    /// [`Attribute`] vector. Validation is all-or-nothing across the entire batch.
+    ///
     /// # Errors
     ///
-    /// Returns [`MesoError::Io`] or [`MesoError::Serialization`] if WAL persistence fails.
+    /// Returns [`MesoError::SchemaConflict`] if any attribute conflicts with an existing definition
+    /// or another entry in `attributes`, or [`MesoError::Io`] / [`MesoError::Serialization`] if WAL
+    /// persistence fails.
     pub async fn transact_schema_full(
         &self,
         attributes: Vec<AttributeSpec>,
     ) -> Result<Vec<Arc<Attribute>>> {
         let (added_attrs, sync_rx) = {
             let mut tx = self.transactor.lock().await;
-            let mut added_attrs = Vec::with_capacity(attributes.len());
+            let added_attrs = tx.transact_schema_batch(attributes)?;
 
-            for attr in attributes {
-                let added = tx.transact_schema_full(
-                    &attr.ident,
-                    attr.value_type,
-                    attr.unique,
-                    attr.cardinality,
-                    attr.is_component,
-                    attr.no_history,
-                )?;
-                added_attrs.push(added);
-            }
-
-            if !added_attrs.is_empty() {
+            let sync_rx = if added_attrs.is_empty() {
+                None
+            } else {
                 let mut writer = self.world_view.write();
                 let world_view_mut = Arc::make_mut(&mut *writer);
                 world_view_mut.schema = Arc::new(tx.schema.clone());
                 world_view_mut.timeline = Arc::new(tx.timeline.clone());
                 world_view_mut.next_tx_id = tx.current_tx_id;
-            }
+                tx.take_sync_rx()
+            };
 
-            (added_attrs, tx.take_sync_rx())
+            (added_attrs, sync_rx)
         };
 
         if let Some(rx) = sync_rx {

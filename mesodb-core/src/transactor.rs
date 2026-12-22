@@ -16,8 +16,9 @@ use tokio::sync::oneshot;
 use crate::{
     bitmap::hash_value,
     btree::{AvetSnapshot, EavtSnapshot, VaetSnapshot},
-    config::Config,
+    config::{Config, WalSyncMode},
     datom::Datom,
+    db::AttributeSpec,
     error::MesoError,
     index::IndexManager,
     memtable::MemTable,
@@ -1395,6 +1396,60 @@ pub(crate) fn plan_ops<R: TxStateReader>(
     })
 }
 
+fn check_intra_batch_spec_compatibility(
+    first: &AttributeSpec,
+    second: &AttributeSpec,
+) -> Result<()> {
+    if first.value_type == second.value_type
+        && first.unique == second.unique
+        && first.cardinality == second.cardinality
+        && first.is_component == second.is_component
+        && first.no_history == second.no_history
+    {
+        return Ok(());
+    }
+
+    let mut diffs = Vec::new();
+    if first.value_type != second.value_type {
+        diffs.push(format!(
+            "value_type (first: {:?}, second: {:?})",
+            first.value_type, second.value_type
+        ));
+    }
+    if first.unique != second.unique {
+        diffs.push(format!(
+            "unique (first: {:?}, second: {:?})",
+            first.unique, second.unique
+        ));
+    }
+    if first.cardinality != second.cardinality {
+        diffs.push(format!(
+            "cardinality (first: {:?}, second: {:?})",
+            first.cardinality, second.cardinality
+        ));
+    }
+    if first.is_component != second.is_component {
+        diffs.push(format!(
+            "is_component (first: {}, second: {})",
+            first.is_component, second.is_component
+        ));
+    }
+    if first.no_history != second.no_history {
+        diffs.push(format!(
+            "no_history (first: {}, second: {})",
+            first.no_history, second.no_history
+        ));
+    }
+
+    Err(MesoError::SchemaConflict {
+        ident: first.ident.clone(),
+        reason: format!(
+            "conflicting definitions in same schema batch: mismatched {}",
+            diffs.join(", ")
+        ),
+    })
+}
+
 /// Single-writer transaction coordinator owning the WAL, schema timeline, and validation indexes.
 pub struct Transactor {
     /// Active database configuration.
@@ -2112,9 +2167,13 @@ impl Transactor {
 
     /// Persists a new [`Cardinality::One`] schema attribute to the WAL and updates the schema timeline.
     ///
+    /// Idempotent when `ident` is already registered with identical properties; returns
+    /// [`MesoError::SchemaConflict`] if `ident` is already registered with different properties.
+    ///
     /// # Errors
     ///
-    /// Returns [`MesoError::Io`] or [`MesoError::Serialization`] if the WAL append fails.
+    /// Returns [`MesoError::SchemaConflict`] on conflicting re-registration, or
+    /// [`MesoError::Io`] / [`MesoError::Serialization`] if the WAL append fails.
     pub fn transact_schema(
         &mut self,
         ident: &str,
@@ -2126,9 +2185,13 @@ impl Transactor {
 
     /// Persists a new schema attribute with explicit [`Cardinality`] to the WAL and updates the schema timeline.
     ///
+    /// Idempotent when `ident` is already registered with identical properties; returns
+    /// [`MesoError::SchemaConflict`] if `ident` is already registered with different properties.
+    ///
     /// # Errors
     ///
-    /// Returns [`MesoError::Io`] or [`MesoError::Serialization`] if the WAL append fails.
+    /// Returns [`MesoError::SchemaConflict`] on conflicting re-registration, or
+    /// [`MesoError::Io`] / [`MesoError::Serialization`] if the WAL append fails.
     pub fn transact_schema_with_cardinality(
         &mut self,
         ident: &str,
@@ -2146,9 +2209,13 @@ impl Transactor {
 
     /// Persists a fully configured schema attribute to the WAL and updates the schema timeline.
     ///
+    /// Idempotent when `ident` is already registered with identical properties; returns
+    /// [`MesoError::SchemaConflict`] if `ident` is already registered with different properties.
+    ///
     /// # Errors
     ///
-    /// Returns [`MesoError::Io`] or [`MesoError::Serialization`] if the WAL append fails.
+    /// Returns [`MesoError::SchemaConflict`] on conflicting re-registration, or
+    /// [`MesoError::Io`] / [`MesoError::Serialization`] if the WAL append fails.
     pub fn transact_schema_full(
         &mut self,
         ident: &str,
@@ -2158,33 +2225,147 @@ impl Transactor {
         is_component: bool,
         no_history: bool,
     ) -> Result<Arc<Attribute>> {
-        let now = Self::current_unix_micros();
-        let tx_id = self.current_tx_id;
-        self.current_tx_id += 1;
-
-        let attr = self.schema.add_attribute_full(
+        if let Some(existing) = self.schema.validate_attribute_full(
             ident,
+            &value_type,
+            unique,
+            cardinality,
+            is_component,
+            no_history,
+        )? {
+            return Ok(existing);
+        }
+
+        let mut added = self.transact_schema_batch(vec![AttributeSpec {
+            ident: ident.to_string(),
             value_type,
             unique,
             cardinality,
             is_component,
             no_history,
-        );
+        }])?;
 
-        let mutation = SchemaMutation::AddAttribute {
-            tx_id,
-            timestamp: now,
-            attribute: (*attr).clone(),
-        };
+        added.pop().ok_or_else(|| {
+            MesoError::Serialization("Expected net-new attribute from transact_schema_batch".into())
+        })
+    }
 
-        self.wal.append_entry(
-            &WalEntry::SchemaMutation(mutation),
-            &self.config.storage.wal_sync_mode,
-        )?;
-        self.timeline
-            .append_version(tx_id, now, self.schema.clone());
+    /// Atomically validates and persists a batch of [`AttributeSpec`] definitions, returning only
+    /// the net-new [`Attribute`]s added to the schema.
+    ///
+    /// Existing attributes with identical definitions (and duplicate identical specs within the
+    /// same batch) are treated as idempotent no-ops without writing to the WAL or advancing
+    /// `current_tx_id`. If any spec conflicts with the existing [`SchemaMap`] or with an earlier
+    /// spec in `specs`, the entire batch is rejected before mutating memory or the WAL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::SchemaConflict`] on any conflicting re-definition, or
+    /// [`MesoError::Io`] / [`MesoError::Serialization`] if allocator bounds or WAL persistence fail.
+    pub fn transact_schema_batch(
+        &mut self,
+        specs: Vec<AttributeSpec>,
+    ) -> Result<Vec<Arc<Attribute>>> {
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        Ok(attr)
+        // --- PHASE 1: Atomic Pre-Validation & Intra-Batch Deduplication (Zero Mutation) ---
+        let mut seen_in_batch: AHashMap<String, AttributeSpec> = AHashMap::new();
+        let mut net_new: Vec<AttributeSpec> = Vec::new();
+
+        for spec in specs {
+            if self
+                .schema
+                .validate_attribute_full(
+                    &spec.ident,
+                    &spec.value_type,
+                    spec.unique,
+                    spec.cardinality,
+                    spec.is_component,
+                    spec.no_history,
+                )?
+                .is_some()
+            {
+                continue;
+            }
+
+            if let Some(prev_spec) = seen_in_batch.get(&spec.ident) {
+                check_intra_batch_spec_compatibility(prev_spec, &spec)?;
+                continue;
+            }
+
+            seen_in_batch.insert(spec.ident.clone(), spec.clone());
+            net_new.push(spec);
+        }
+
+        if net_new.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let count_u32 = u32::try_from(net_new.len())
+            .map_err(|_| MesoError::Serialization("Schema batch size exceeds u32::MAX".into()))?;
+        let start_attr_id = self.schema.next_attribute_id();
+        let _end_attr_id = start_attr_id
+            .checked_add(count_u32)
+            .ok_or_else(|| MesoError::Serialization("AttributeId allocator overflow".into()))?;
+
+        let start_tx_id = self.current_tx_id;
+        let _end_tx_id = start_tx_id
+            .checked_add(u64::from(count_u32))
+            .ok_or_else(|| MesoError::Serialization("TxId allocator overflow".into()))?;
+
+        // --- PHASE 2: Build Staged Attributes & Persist to WAL Before Mutating Memory ---
+        let now = Self::current_unix_micros();
+        let total_new = net_new.len();
+        let mut staged: Vec<(u64, Attribute)> = Vec::with_capacity(total_new);
+
+        for (idx, spec) in net_new.into_iter().enumerate() {
+            let offset_u32 = u32::try_from(idx).map_err(|_| {
+                MesoError::Serialization("Schema batch index exceeds u32::MAX".into())
+            })?;
+            let attr_id = start_attr_id + offset_u32;
+            let tx_id = start_tx_id + u64::from(offset_u32);
+
+            let attribute = Attribute {
+                id: attr_id,
+                ident: spec.ident,
+                value_type: spec.value_type,
+                is_unique: spec.unique != UniqueMode::None,
+                unique: spec.unique,
+                cardinality: spec.cardinality,
+                is_component: spec.is_component,
+                no_history: spec.no_history,
+            };
+
+            let mutation = SchemaMutation::AddAttribute {
+                tx_id,
+                timestamp: now,
+                attribute: attribute.clone(),
+            };
+
+            let sync_mode = if idx + 1 == total_new {
+                &self.config.storage.wal_sync_mode
+            } else {
+                &WalSyncMode::Background
+            };
+
+            self.wal
+                .append_entry(&WalEntry::SchemaMutation(mutation), sync_mode)?;
+            staged.push((tx_id, attribute));
+        }
+
+        // --- PHASE 3: Commit Staged Attributes to SchemaMap, SchemaTimeline & TxId ---
+        let mut added_attrs = Vec::with_capacity(staged.len());
+        for (tx_id, attribute) in staged {
+            let arc_attr = self.schema.ingest_attribute_arc(attribute);
+            self.timeline
+                .append_version(tx_id, now, self.schema.clone());
+            self.current_tx_id = tx_id + 1;
+            added_attrs.push(arc_attr);
+        }
+
+        Ok(added_attrs)
     }
 
     fn apply_committed_datoms(&mut self, datoms: &[Datom]) -> Result<RecordBatch> {

@@ -28,7 +28,7 @@ pub enum ApiError {
     NotFound(String),
     /// Query execution exceeded its effective timeout (`408 Request Timeout`).
     Timeout(String),
-    /// Unique constraint violation or compare-and-swap (CAS) conflict (`409 Conflict`).
+    /// Schema conflict, unique constraint violation, or compare-and-swap (CAS) conflict (`409 Conflict`).
     Conflict(String),
     /// Request body or Flight stream exceeded `max_body_bytes` (`413 Payload Too Large`).
     PayloadTooLarge(String),
@@ -170,7 +170,9 @@ impl From<MesoError> for ApiError {
                 ApiError::NotFound(format!("Attribute '{attr}' is undefined"))
             }
 
-            MesoError::UniqueConstraintViolation { .. } => ApiError::Conflict(err.to_string()),
+            MesoError::SchemaConflict { .. } | MesoError::UniqueConstraintViolation { .. } => {
+                ApiError::Conflict(err.to_string())
+            }
 
             MesoError::DatabaseLocked(msg) => {
                 ApiError::ServiceUnavailable(format!("Database is locked: {msg}"))

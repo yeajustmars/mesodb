@@ -47,6 +47,15 @@ pub enum MesoError {
     #[error("Query Planning Error: {0}")]
     PlanError(String),
 
+    /// Schema registration attempted to redefine an attribute with incompatible properties.
+    #[error("Schema conflict for attribute '{ident}': {reason}")]
+    SchemaConflict {
+        /// Keyword identifier of the conflicting attribute.
+        ident: String,
+        /// Detailed description of the conflicting schema properties.
+        reason: String,
+    },
+
     /// Serialization, deserialization, TOML/EDN parsing, CAS conflict, or internal channel error.
     #[error("Serialization error: {0}")]
     Serialization(String),
