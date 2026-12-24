@@ -2142,3 +2142,430 @@ async fn test_phase5a_evict_ram_only_absent_and_post_eviction_reinsert() {
 
     db.shutdown().await.unwrap();
 }
+
+fn bug21_reopen_schema() -> SchemaMap {
+    let mut schema = SchemaMap::new();
+    schema.add_attribute_full(
+        ":doc/path",
+        ValueType::String,
+        UniqueMode::Identity,
+        Cardinality::One,
+        false,
+        false,
+    );
+    schema.add_attribute(":doc/body", ValueType::String, false);
+    schema.add_attribute(":doc/kind", ValueType::Keyword, false);
+    schema.add_attribute(":doc/parent", ValueType::Ref, false);
+    schema.add_attribute_full(
+        ":doc/dep",
+        ValueType::Ref,
+        UniqueMode::None,
+        Cardinality::Many,
+        false,
+        false,
+    );
+    schema.add_attribute(":doc/active", ValueType::Boolean, false);
+    schema.add_attribute(":doc/lines", ValueType::Int64, false);
+    schema
+}
+
+#[tokio::test]
+async fn test_bug21_freelist_page_reopen_multi_cycle_regression() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("db");
+
+    // 13,000-byte payload -> 4 OverflowPages (4 * 4080) per entity in EAVT, AEVT, and AVET.
+    // Updating 320 entities retires > 1,280 pages (> METAPAGE_INLINE_FREE_CAP = 1014),
+    // deterministically spilling into on-disk FreeListPage chains.
+    let body_padding = "R".repeat(12_960);
+    let make_body = |wave: u32, e: u64| format!("wave={wave:02};entity={e:04};{body_padding}");
+    let kind_for = |e: u64| match e % 3 {
+        0 => ":kind/rust",
+        1 => ":kind/spec",
+        _ => ":kind/test",
+    };
+
+    // -------------------------------------------------------------------------
+    // Cycle 1: Fresh open -> multi-batch ingest + CoW updates -> shutdown()
+    // -------------------------------------------------------------------------
+    {
+        let db = MesoDb::open(&wal_path, bug21_reopen_schema(), Config::embedded()).unwrap();
+
+        for chunk_idx in 0..4u64 {
+            let start_e = chunk_idx * 80 + 1;
+            let end_e = start_e + 79;
+            let mut facts = Vec::with_capacity(80 * 8);
+            for e in start_e..=end_e {
+                let dep_a = ((e * 7) % 320) + 1;
+                let dep_b = ((e * 7 + 3) % 320) + 1;
+                facts.push(Fact {
+                    e,
+                    ident: ":doc/path".into(),
+                    v: Value::String(format!("/src/mod_{e:04}.rs")),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: None,
+                });
+                facts.push(Fact {
+                    e,
+                    ident: ":doc/body".into(),
+                    v: Value::String(make_body(1, e)),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: None,
+                });
+                facts.push(Fact {
+                    e,
+                    ident: ":doc/kind".into(),
+                    v: Value::Keyword(kind_for(e).into()),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: None,
+                });
+                facts.push(Fact {
+                    e,
+                    ident: ":doc/parent".into(),
+                    v: Value::Ref((e % 16) + 1),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: None,
+                });
+                facts.push(Fact {
+                    e,
+                    ident: ":doc/dep".into(),
+                    v: Value::Ref(dep_a),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: None,
+                });
+                facts.push(Fact {
+                    e,
+                    ident: ":doc/dep".into(),
+                    v: Value::Ref(dep_b),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: None,
+                });
+                facts.push(Fact {
+                    e,
+                    ident: ":doc/active".into(),
+                    v: Value::Boolean(e % 2 == 0),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: None,
+                });
+                facts.push(Fact {
+                    e,
+                    ident: ":doc/lines".into(),
+                    v: Value::Int64(e.cast_signed() * 10),
+                    op: true,
+                    cas_old_v: None,
+                    valid_time: None,
+                });
+            }
+            db.transact(facts).await.unwrap();
+            db.flush().await.unwrap();
+        }
+
+        // Overwrite all 320 entities in a single flushed generation so > 1,280 old overflow pages
+        // retire simultaneously (> METAPAGE_INLINE_FREE_CAP = 1014) without mid-wave reclamation,
+        // deterministically spilling into FreeListPage chains.
+        let mut updates = Vec::with_capacity(320 * 3);
+        for e in 1..=320u64 {
+            updates.push(Fact {
+                e,
+                ident: ":doc/body".into(),
+                v: Value::String(make_body(2, e)),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            });
+            updates.push(Fact {
+                e,
+                ident: ":doc/active".into(),
+                v: Value::Boolean(e % 2 == 1),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            });
+            updates.push(Fact {
+                e,
+                ident: ":doc/lines".into(),
+                v: Value::Int64(e.cast_signed() * 100),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            });
+        }
+        db.transact(updates).await.unwrap();
+        db.flush().await.unwrap();
+
+        // Add 1 standalone single-attribute entity so (now_vt.one.len() + now_vt.many.len()) is odd,
+        // ensuring now_vt.idx terminates on a 4-byte (% 8 == 4) boundary on disk.
+        db.transact(vec![Fact {
+            e: 9_999,
+            ident: ":doc/path".into(),
+            v: Value::String("/src/root.rs".into()),
+            op: true,
+            cas_old_v: None,
+            valid_time: None,
+        }])
+        .await
+        .unwrap();
+
+        db.shutdown().await.unwrap();
+    }
+
+    // Confirm on-disk preconditions: B+Trees are page-aligned with an active FreeListPage chain,
+    // and now_vt.idx terminates on a 4-byte (% 8 == 4) boundary.
+    for idx_name in ["eavt.idx", "aevt.idx", "avet.idx", "vaet.idx"] {
+        let len = std::fs::metadata(dir.path().join(idx_name)).unwrap().len();
+        assert_eq!(
+            len % (crate::page::PAGE_SIZE as u64),
+            0,
+            "{idx_name} must be 4096-byte page aligned"
+        );
+    }
+    let now_vt_len = std::fs::metadata(dir.path().join("now_vt.idx"))
+        .unwrap()
+        .len();
+    assert_eq!(now_vt_len % 8, 4);
+    assert!(
+        std::fs::metadata(dir.path().join("bitmaps.idx"))
+            .unwrap()
+            .len()
+            > 16
+    );
+
+    for idx_name in ["eavt.idx", "aevt.idx", "avet.idx"] {
+        let raw = std::fs::read(dir.path().join(idx_name)).unwrap();
+        let tx0 = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+        let tx1 = u64::from_le_bytes(
+            raw[crate::page::PAGE_SIZE + 16..crate::page::PAGE_SIZE + 24]
+                .try_into()
+                .unwrap(),
+        );
+        let winning_offset = if tx1 > tx0 { crate::page::PAGE_SIZE } else { 0 };
+        let chain_head = u32::from_le_bytes(
+            raw[winning_offset + 36..winning_offset + 40]
+                .try_into()
+                .unwrap(),
+        );
+        assert!(
+            chain_head >= crate::page::FIRST_DATA_PAGE_ID,
+            "Expected {idx_name} winning MetaPage to persist a non-zero FreeListPage chain_head, got {chain_head}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Cycle 2: Reopen #1 -> verify persisted state -> Wave 2 updates/retractions -> shutdown()
+    // -------------------------------------------------------------------------
+    {
+        let db = MesoDb::open(&wal_path, bug21_reopen_schema(), Config::embedded()).unwrap();
+
+        let all_paths = db
+            .query_native("[:find ?e :where [?e :doc/path _]]")
+            .await
+            .unwrap();
+        assert_eq!(all_paths.len(), 321);
+
+        let rust_docs = db
+            .query_native("[:find ?e :where [?e :doc/kind :kind/rust]]")
+            .await
+            .unwrap();
+        assert_eq!(rust_docs.len(), 106);
+
+        let active_docs = db
+            .query_native("[:find ?e :where [?e :doc/active true]]")
+            .await
+            .unwrap();
+        assert_eq!(active_docs.len(), 160);
+
+        for sample_e in [1u64, 160, 320] {
+            let rows = db
+                .query_native(&format!(
+                    "[:find ?b ?l :where [{sample_e} :doc/body ?b] [{sample_e} :doc/lines ?l]]"
+                ))
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].get("b"),
+                Some(&Value::String(make_body(2, sample_e)))
+            );
+            assert_eq!(
+                rows[0].get("l"),
+                Some(&Value::Int64(sample_e.cast_signed() * 100))
+            );
+        }
+
+        // Wave 2A: Update entities 1..=100 (reusing pages loaded from FreeListPage)
+        let mut wave2_updates = Vec::with_capacity(100 * 3);
+        for e in 1..=100u64 {
+            wave2_updates.push(Fact {
+                e,
+                ident: ":doc/body".into(),
+                v: Value::String(make_body(3, e)),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            });
+            wave2_updates.push(Fact {
+                e,
+                ident: ":doc/lines".into(),
+                v: Value::Int64(e.cast_signed() * 1_000),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            });
+            wave2_updates.push(Fact {
+                e,
+                ident: ":doc/kind".into(),
+                v: Value::Keyword(":kind/updated".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            });
+        }
+        db.transact(wave2_updates).await.unwrap();
+
+        // Wave 2B: Retract entities 281..=320 (40 entities) including incoming refs
+        let retracts: Vec<TxOp> = (281..=320u64)
+            .map(|e| TxOp::RetractEntity {
+                e: crate::transactor::EntityRef::Id(e),
+                valid_time: None,
+            })
+            .collect();
+        db.transact_ops(retracts).await.unwrap();
+
+        // Wave 2C: Insert 25 brand-new entities (1001..=1025)
+        let mut additions = Vec::with_capacity(25 * 5);
+        for e in 1_001..=1_025u64 {
+            additions.push(Fact {
+                e,
+                ident: ":doc/path".into(),
+                v: Value::String(format!("/src/new_{e:04}.rs")),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            });
+            additions.push(Fact {
+                e,
+                ident: ":doc/body".into(),
+                v: Value::String(make_body(3, e)),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            });
+            additions.push(Fact {
+                e,
+                ident: ":doc/kind".into(),
+                v: Value::Keyword(":kind/added".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            });
+            additions.push(Fact {
+                e,
+                ident: ":doc/active".into(),
+                v: Value::Boolean(true),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            });
+            additions.push(Fact {
+                e,
+                ident: ":doc/lines".into(),
+                v: Value::Int64(42),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            });
+        }
+        db.transact(additions).await.unwrap();
+
+        db.shutdown().await.unwrap();
+    }
+
+    // -------------------------------------------------------------------------
+    // Cycle 3: Reopen #2 (third open) -> verify full post-mutation integrity
+    // -------------------------------------------------------------------------
+    {
+        let db = MesoDb::open(&wal_path, bug21_reopen_schema(), Config::embedded()).unwrap();
+
+        // 321 - 40 retracted + 25 added = 306 active entities
+        let surviving = db
+            .query_native("[:find ?e :where [?e :doc/path _]]")
+            .await
+            .unwrap();
+        assert_eq!(surviving.len(), 306);
+
+        let updated_docs = db
+            .query_native("[:find ?e :where [?e :doc/kind :kind/updated]]")
+            .await
+            .unwrap();
+        assert_eq!(updated_docs.len(), 100);
+
+        let added_docs = db
+            .query_native("[:find ?e :where [?e :doc/kind :kind/added]]")
+            .await
+            .unwrap();
+        assert_eq!(added_docs.len(), 25);
+
+        // Retracted entity 285 has zero live attributes or incoming reverse references
+        assert!(db.world_view().now_scan_entity(285).unwrap().is_empty());
+        assert!(
+            db.world_view()
+                .now_get_all_reverse_refs(285)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.query_native("[:find ?p :where [285 :doc/path ?p]]")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Spot-check updated entity 50, untouched entity 150, and newly added entity 1010
+        let e50 = db
+            .query_native("[:find ?b ?l :where [50 :doc/body ?b] [50 :doc/lines ?l]]")
+            .await
+            .unwrap();
+        assert_eq!(e50.len(), 1);
+        assert_eq!(e50[0].get("b"), Some(&Value::String(make_body(3, 50))));
+        assert_eq!(e50[0].get("l"), Some(&Value::Int64(50_000)));
+
+        let e150 = db
+            .query_native("[:find ?b ?l :where [150 :doc/body ?b] [150 :doc/lines ?l]]")
+            .await
+            .unwrap();
+        assert_eq!(e150.len(), 1);
+        assert_eq!(e150[0].get("b"), Some(&Value::String(make_body(2, 150))));
+        assert_eq!(e150[0].get("l"), Some(&Value::Int64(15_000)));
+
+        let e1010 = db
+            .query_native("[:find ?b ?l :where [1010 :doc/body ?b] [1010 :doc/lines ?l]]")
+            .await
+            .unwrap();
+        assert_eq!(e1010.len(), 1);
+        assert_eq!(e1010[0].get("b"), Some(&Value::String(make_body(3, 1010))));
+        assert_eq!(e1010[0].get("l"), Some(&Value::Int64(42)));
+
+        // Bitemporal history for entity 50 retains all three waves (500, 5_000, 50_000)
+        let hist_50 = db
+            .history_native("[:find ?l :where [50 :doc/lines ?l]]")
+            .await
+            .unwrap();
+        let observed_lines: BTreeSet<i64> = hist_50
+            .into_iter()
+            .filter_map(|r| match r.get("l") {
+                Some(Value::Int64(n)) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(observed_lines, BTreeSet::from([500, 5_000, 50_000]));
+
+        db.shutdown().await.unwrap();
+    }
+}

@@ -52,10 +52,13 @@ type RetiredGeneration = (Arc<memmap2::Mmap>, Vec<u32>);
 // ==============================================================================
 
 /// Verifies `CRC32`, magic, version, and page-pointer bounds for a candidate [`MetaPage`].
-fn parse_valid_metapage(page_bytes: &[u8; PAGE_SIZE]) -> Result<MetaPage, MesoError> {
+///
+/// Uses [`bytemuck::try_pod_read_unaligned`] because callers read disk pages into 1-byte-aligned
+/// byte buffers whereas [`MetaPage`] is `#[repr(C, align(8))]`.
+fn parse_valid_metapage(page_bytes: &[u8]) -> Result<MetaPage, MesoError> {
     verify_page_crc(page_bytes)?;
-    let meta: &MetaPage = bytemuck::try_from_bytes(page_bytes)
-        .map_err(|e| MesoError::CorruptedData(format!("MetaPage alignment or size error: {e}")))?;
+    let meta: MetaPage = bytemuck::try_pod_read_unaligned(page_bytes)
+        .map_err(|e| MesoError::CorruptedData(format!("MetaPage size error: {e}")))?;
 
     if meta.magic != BTREE_MAGIC {
         return Err(MesoError::CorruptedData("Invalid MetaPage magic".into()));
@@ -91,36 +94,65 @@ fn parse_valid_metapage(page_bytes: &[u8; PAGE_SIZE]) -> Result<MetaPage, MesoEr
         )));
     }
 
-    Ok(*meta)
+    Ok(meta)
+}
+
+/// Verifies `CRC32`, `PAGE_TYPE_FREELIST` tag, and entry-count bounds for a [`FreeListPage`].
+///
+/// Uses [`bytemuck::try_pod_read_unaligned`] because `read_page_bytes` populates a 1-byte-aligned
+/// `[u8; PAGE_SIZE]` buffer whereas [`FreeListPage`] is `#[repr(C, align(64))]`.
+fn parse_valid_freelist_page(page_id: u32, page_bytes: &[u8]) -> Result<FreeListPage, MesoError> {
+    verify_page_crc(page_bytes)?;
+    let fl_page: FreeListPage = bytemuck::try_pod_read_unaligned(page_bytes).map_err(|e| {
+        MesoError::CorruptedData(format!("FreeListPage decode error at page {page_id}: {e}"))
+    })?;
+
+    if fl_page.page_type != PAGE_TYPE_FREELIST {
+        return Err(MesoError::CorruptedData(format!(
+            "Expected PAGE_TYPE_FREELIST ({}) at page {}, got {}",
+            PAGE_TYPE_FREELIST, page_id, fl_page.page_type
+        )));
+    }
+    if (fl_page.count as usize) > FREELIST_PAGE_CAP {
+        return Err(MesoError::CorruptedData(format!(
+            "FreeListPage {} count {} exceeds cap {}",
+            page_id, fl_page.count, FREELIST_PAGE_CAP
+        )));
+    }
+
+    Ok(fl_page)
 }
 
 /// Recovers the highest-`tx_gen` valid [`MetaPage`] from slots `0`/`1` and traverses any
-/// chained [`FreeListPage`]s with cycle detection, returning `(tx_gen, root_page_id, free_pages)`.
+/// chained [`FreeListPage`]s with cycle detection, returning
+/// `(tx_gen, root_page_id, free_pages, freelist_chain_pages)`.
 fn load_metapages_and_freelist(
     write_pager: &mut WritePager,
-) -> Result<(u64, u32, Vec<u32>), MesoError> {
-    let mut buf0 = [0u8; PAGE_SIZE];
-    let mut buf1 = [0u8; PAGE_SIZE];
+) -> Result<(u64, u32, Vec<u32>, Vec<u32>), MesoError> {
+    let winning_meta = {
+        let mut buf0 = [0u8; PAGE_SIZE];
+        let mut buf1 = [0u8; PAGE_SIZE];
 
-    let res0 = write_pager
-        .read_page_bytes(0, &mut buf0)
-        .and_then(|()| parse_valid_metapage(&buf0));
-    let res1 = write_pager
-        .read_page_bytes(1, &mut buf1)
-        .and_then(|()| parse_valid_metapage(&buf1));
+        let res0 = write_pager
+            .read_page_bytes(0, &mut buf0)
+            .and_then(|()| parse_valid_metapage(&buf0));
+        let res1 = write_pager
+            .read_page_bytes(1, &mut buf1)
+            .and_then(|()| parse_valid_metapage(&buf1));
 
-    let winning_meta = match (res0, res1) {
-        (Ok(m0), Ok(m1)) => {
-            if m1.tx_gen > m0.tx_gen {
-                m1
-            } else {
-                m0
+        match (res0, res1) {
+            (Ok(m0), Ok(m1)) => {
+                if m1.tx_gen > m0.tx_gen {
+                    m1
+                } else {
+                    m0
+                }
             }
-        }
-        (Ok(m0), Err(_)) => m0,
-        (Err(_), Ok(m1)) => m1,
-        (Err(_), Err(_)) => {
-            return Err(MesoError::CorruptedData("Both metapages corrupted".into()));
+            (Ok(m0), Err(_)) => m0,
+            (Err(_), Ok(m1)) => m1,
+            (Err(_), Err(_)) => {
+                return Err(MesoError::CorruptedData("Both metapages corrupted".into()));
+            }
         }
     };
 
@@ -138,6 +170,8 @@ fn load_metapages_and_freelist(
 
     let mut chain_head = winning_meta.freelist_chain_head;
     let mut visited_chain = HashSet::new();
+    let mut chain_pages = Vec::new();
+    let mut page_buf = [0u8; PAGE_SIZE];
 
     while chain_head != 0 {
         if chain_head < FIRST_DATA_PAGE_ID || chain_head >= winning_meta.next_page_id {
@@ -151,27 +185,10 @@ fn load_metapages_and_freelist(
                 "Cycle detected in FreeListPage chain at page {chain_head}"
             )));
         }
+        chain_pages.push(chain_head);
 
-        let mut page_buf = [0u8; PAGE_SIZE];
         write_pager.read_page_bytes(chain_head, &mut page_buf)?;
-        verify_page_crc(&page_buf)?;
-
-        let fl_page: &FreeListPage = bytemuck::try_from_bytes(&page_buf).map_err(|e| {
-            MesoError::CorruptedData(format!("FreeListPage alignment error at {chain_head}: {e}"))
-        })?;
-
-        if fl_page.page_type != PAGE_TYPE_FREELIST {
-            return Err(MesoError::CorruptedData(format!(
-                "Expected PAGE_TYPE_FREELIST ({}) at page {}, got {}",
-                PAGE_TYPE_FREELIST, chain_head, fl_page.page_type
-            )));
-        }
-        if (fl_page.count as usize) > FREELIST_PAGE_CAP {
-            return Err(MesoError::CorruptedData(format!(
-                "FreeListPage {} count {} exceeds cap {}",
-                chain_head, fl_page.count, FREELIST_PAGE_CAP
-            )));
-        }
+        let fl_page = parse_valid_freelist_page(chain_head, &page_buf)?;
 
         let count = fl_page.count as usize;
         for &pid in &fl_page.pages[..count] {
@@ -181,36 +198,49 @@ fn load_metapages_and_freelist(
             }
         }
 
-        let next = fl_page.next_page_id;
-        if seen_free.insert(chain_head) {
-            free_pages.push(chain_head);
-        }
-        chain_head = next;
+        chain_head = fl_page.next_page_id;
     }
 
-    Ok((winning_meta.tx_gen, winning_meta.root_page_id, free_pages))
+    if !visited_chain.is_empty() {
+        free_pages.retain(|pid| !visited_chain.contains(pid));
+    }
+
+    Ok((
+        winning_meta.tx_gen,
+        winning_meta.root_page_id,
+        free_pages,
+        chain_pages,
+    ))
 }
 
-/// Persists the combined `live_free_pages` and `retired_generations` into [`MetaPage::inline_free`]
-/// plus any overflow [`FreeListPage`] chain, fsyncing chain pages before updating slot `tx_gen % 2`.
+/// Persists the combined `live_free_pages`, `retired_generations`, and `prev_freelist_chain`
+/// into [`MetaPage::inline_free`] plus any overflow [`FreeListPage`] chain, fsyncing chain pages
+/// before updating slot `tx_gen % 2`, and returning the newly written chain container page IDs.
 fn persist_metapage_and_freelist(
     write_pager: &mut WritePager,
     tx_gen: u64,
     root_page_id: u32,
     live_free_pages: &mut Vec<u32>,
     retired_generations: &[RetiredGeneration],
-) -> Result<(), MesoError> {
+    prev_freelist_chain: &[u32],
+) -> Result<Vec<u32>, MesoError> {
     live_free_pages.retain(|&pid| pid >= FIRST_DATA_PAGE_ID);
 
     let retired_count: usize = retired_generations
         .iter()
         .map(|(_, pages)| pages.iter().filter(|&&p| p >= FIRST_DATA_PAGE_ID).count())
         .sum();
+    let prev_chain_count = prev_freelist_chain
+        .iter()
+        .filter(|&&p| p >= FIRST_DATA_PAGE_ID)
+        .count();
+    let deferred_free_count = retired_count + prev_chain_count;
 
     let mut chain_page_ids = Vec::new();
 
-    // Pre-allocate freelist chain pages before building `all_free` so chain pages are never double-listed
-    while live_free_pages.len() + retired_count
+    // Pre-allocate freelist chain pages from `live_free_pages` (leaving `prev_freelist_chain`
+    // untouched on disk while the fallback metapage slot still points to it) before building `all_free`.
+    while live_free_pages.len() + deferred_free_count
         > METAPAGE_INLINE_FREE_CAP + chain_page_ids.len() * FREELIST_PAGE_CAP
     {
         let page_id = loop {
@@ -227,7 +257,8 @@ fn persist_metapage_and_freelist(
         chain_page_ids.push(page_id);
     }
 
-    let mut all_free = live_free_pages.clone();
+    let mut all_free = Vec::with_capacity(live_free_pages.len() + deferred_free_count);
+    all_free.extend_from_slice(live_free_pages);
     for (_, retired) in retired_generations {
         for &pid in retired {
             if pid >= FIRST_DATA_PAGE_ID {
@@ -235,15 +266,29 @@ fn persist_metapage_and_freelist(
             }
         }
     }
+    for &pid in prev_freelist_chain {
+        if pid >= FIRST_DATA_PAGE_ID {
+            all_free.push(pid);
+        }
+    }
 
     let mut chain_head = 0u32;
     if !chain_page_ids.is_empty() {
-        let overflow_pages = all_free.split_off(METAPAGE_INLINE_FREE_CAP);
-        for (chunk, &page_id) in overflow_pages
-            .chunks(FREELIST_PAGE_CAP)
-            .rev()
-            .zip(chain_page_ids.iter().rev())
-        {
+        let overflow_pages = if all_free.len() > METAPAGE_INLINE_FREE_CAP {
+            all_free.split_off(METAPAGE_INLINE_FREE_CAP)
+        } else {
+            Vec::new()
+        };
+
+        for (idx, &page_id) in chain_page_ids.iter().enumerate().rev() {
+            let start = idx * FREELIST_PAGE_CAP;
+            let chunk = if start < overflow_pages.len() {
+                let end = (start + FREELIST_PAGE_CAP).min(overflow_pages.len());
+                &overflow_pages[start..end]
+            } else {
+                &[]
+            };
+
             let mut fl_page = FreeListPage::zeroed();
             fl_page.page_type = PAGE_TYPE_FREELIST;
             fl_page.next_page_id = chain_head;
@@ -280,7 +325,9 @@ fn persist_metapage_and_freelist(
     meta.inline_free[..final_inline].copy_from_slice(&all_free[..final_inline]);
 
     let target_slot = (tx_gen % 2) as u32;
-    write_pager.write_checked_page(target_slot, &mut meta)
+    write_pager.write_checked_page(target_slot, &mut meta)?;
+
+    Ok(chain_page_ids)
 }
 
 // ==============================================================================
@@ -460,6 +507,7 @@ pub struct CowBTree<K: BTreeKey> {
     pub free_pages: Vec<u32>,
     pub pending_free: Vec<u32>,
     retired_generations: Vec<RetiredGeneration>,
+    last_freelist_chain: Vec<u32>,
 }
 
 impl<K: BTreeKey> CowBTree<K> {
@@ -475,6 +523,7 @@ impl<K: BTreeKey> CowBTree<K> {
         let tx_gen;
         let root_page_id;
         let free_pages;
+        let last_freelist_chain;
 
         if file_len == 0 {
             // Bootstrap new database:
@@ -504,12 +553,14 @@ impl<K: BTreeKey> CowBTree<K> {
             root_page_id = FIRST_DATA_PAGE_ID;
             write_pager.next_page_id = FIRST_DATA_PAGE_ID + 1;
             free_pages = Vec::new();
+            last_freelist_chain = Vec::new();
         } else {
-            let (recovered_gen, recovered_root, recovered_free) =
+            let (recovered_gen, recovered_root, recovered_free, recovered_chain) =
                 load_metapages_and_freelist(&mut write_pager)?;
             tx_gen = recovered_gen;
             root_page_id = recovered_root;
             free_pages = recovered_free;
+            last_freelist_chain = recovered_chain;
         }
 
         let read_pager = ReadPager::open(write_pager.file())?;
@@ -526,6 +577,7 @@ impl<K: BTreeKey> CowBTree<K> {
             free_pages,
             pending_free: Vec::new(),
             retired_generations: Vec::new(),
+            last_freelist_chain,
         })
     }
 
@@ -1104,14 +1156,23 @@ impl<K: BTreeKey> CowBTree<K> {
             .checked_add(1)
             .ok_or_else(|| MesoError::Serialization("MetaPage tx_gen counter overflow".into()))?;
 
-        persist_metapage_and_freelist(
+        let new_chain_pages = persist_metapage_and_freelist(
             &mut self.write_pager,
             self.tx_gen,
             self.root_page_id,
             &mut self.free_pages,
             &self.retired_generations,
+            &self.last_freelist_chain,
         )?;
         self.write_pager.flush()?;
+
+        // Once the new metapage slot is durably fsynced, the previous metapage's FreeListPage
+        // container pages (recorded inside the new metapage's freelist) return to `free_pages`.
+        for pid in std::mem::replace(&mut self.last_freelist_chain, new_chain_pages) {
+            if pid >= FIRST_DATA_PAGE_ID {
+                self.free_pages.push(pid);
+            }
+        }
 
         // 5. Refresh ReadPager in case freelist chain pages extended the file
         self.read_pager = ReadPager::open(self.write_pager.file())?;

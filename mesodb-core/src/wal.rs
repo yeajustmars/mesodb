@@ -21,7 +21,7 @@ use std::{
     },
 };
 
-use rkyv::{Archive, Deserialize, Serialize};
+use rkyv::{Archive, Deserialize, Serialize, util::AlignedVec};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
@@ -328,7 +328,8 @@ impl Wal {
                 break;
             }
 
-            let mut buffer = vec![0u8; len as usize];
+            let mut buffer = AlignedVec::<16>::with_capacity(len as usize);
+            buffer.resize(len as usize, 0);
             if self.file.read_exact(&mut buffer).is_err() {
                 break;
             }
