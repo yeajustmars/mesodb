@@ -503,3 +503,35 @@ async fn test_wal_evict_entity_on_empty_wal_retains_valid_header() {
     let mut reopened = Wal::open(temp_file.path()).unwrap();
     assert!(reopened.recover().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn test_wal_recover_decimal_and_odd_payload_frames_aligned() {
+    let temp_file = NamedTempFile::new().unwrap();
+    let mut wal = Wal::open(temp_file.path()).unwrap();
+
+    let dec = Value::decimal(-987_654_321_098_765_432_109_876_543, 9);
+    let batch1 = vec![
+        Datom::assert(1, 100, dec.clone(), 1, 1_000, 1_000),
+        Datom::assert(1, 101, Value::Bytes(vec![0xAB; 13]), 1, 1_000, 1_000),
+    ];
+    let batch2 = vec![
+        Datom::assert(2, 100, Value::decimal(42, 0), 2, 2_000, 2_000),
+        Datom::assert(2, 102, Value::Keyword(":kind/odd".into()), 2, 2_000, 2_000),
+    ];
+
+    wal.append_entry(&WalEntry::DataBatch(batch1), &WalSyncMode::Strict)
+        .unwrap();
+    wal.append_entry(&WalEntry::DataBatch(batch2), &WalSyncMode::Strict)
+        .unwrap();
+    wal.take_last_sync_rx().unwrap().await.unwrap();
+    wal.shutdown().await;
+
+    let mut reopened = Wal::open(temp_file.path()).unwrap();
+    let recovered = reopened.recover().unwrap();
+    assert_eq!(recovered.len(), 2);
+    match &recovered[0] {
+        WalEntry::DataBatch(datoms) => assert_eq!(datoms[0].v, dec),
+        WalEntry::SchemaMutation(_) => panic!("Expected DataBatch"),
+    }
+    reopened.shutdown().await;
+}

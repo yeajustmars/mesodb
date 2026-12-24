@@ -2226,3 +2226,173 @@ fn test_for_each_range_early_stop_and_typed_visitors() {
         .unwrap();
     assert_eq!(aevt_entities, (1..=10).collect::<Vec<_>>());
 }
+
+#[test]
+fn test_metapage_and_freelist_page_decode_across_all_unaligned_offsets() {
+    let mut meta = MetaPage::zeroed();
+    meta.magic = BTREE_MAGIC;
+    meta.version = BTREE_VERSION;
+    meta.tx_gen = 42;
+    meta.root_page_id = 2;
+    meta.next_page_id = 5000;
+    meta.inline_free_count = 3;
+    meta.freelist_chain_head = 4999;
+    meta.inline_free[0] = 10;
+    meta.inline_free[1] = 20;
+    meta.inline_free[2] = 30;
+    let meta_bytes = bytemuck::bytes_of_mut(&mut meta);
+    let meta_crc = crate::page::compute_page_crc(meta_bytes);
+    meta_bytes[0..4].copy_from_slice(&meta_crc.to_le_bytes());
+
+    let mut fl = FreeListPage::zeroed();
+    fl.page_type = PAGE_TYPE_FREELIST;
+    fl.next_page_id = 4998;
+    fl.count = 4;
+    fl.pages[0] = 100;
+    fl.pages[1] = 200;
+    fl.pages[2] = 300;
+    fl.pages[3] = 400;
+    let fl_bytes = bytemuck::bytes_of_mut(&mut fl);
+    let fl_crc = crate::page::compute_page_crc(fl_bytes);
+    fl_bytes[0..4].copy_from_slice(&fl_crc.to_le_bytes());
+
+    let mut backing = vec![0u8; PAGE_SIZE + 64];
+
+    // Exercise every byte alignment residue 0..64 (covering odd, % 8 != 0, and % 64 != 0 pointers)
+    for offset in 0..64 {
+        let slice = &mut backing[offset..offset + PAGE_SIZE];
+
+        slice.copy_from_slice(bytemuck::bytes_of(&meta));
+        let decoded_meta = parse_valid_metapage(slice).unwrap();
+        assert_eq!(decoded_meta.tx_gen, 42);
+        assert_eq!(decoded_meta.root_page_id, 2);
+        assert_eq!(decoded_meta.next_page_id, 5000);
+        assert_eq!(decoded_meta.freelist_chain_head, 4999);
+        assert_eq!(&decoded_meta.inline_free[..3], &[10, 20, 30]);
+
+        slice.copy_from_slice(bytemuck::bytes_of(&fl));
+        let decoded_fl = parse_valid_freelist_page(4999, slice).unwrap();
+        assert_eq!(decoded_fl.page_type, PAGE_TYPE_FREELIST);
+        assert_eq!(decoded_fl.next_page_id, 4998);
+        assert_eq!(decoded_fl.count, 4);
+        assert_eq!(&decoded_fl.pages[..4], &[100, 200, 300, 400]);
+    }
+}
+
+#[test]
+fn test_freelist_page_chain_spill_reopen_reuse_and_exact_1015_boundary() {
+    let dir = tempdir().unwrap();
+
+    // Part A: Exact METAPAGE_INLINE_FREE_CAP + 1 (1015) free-page boundary conservation
+    {
+        let boundary_path = dir.path().join("freelist_1015_boundary.idx");
+        let mut tree = CowBTree::<EavtKey>::open(&boundary_path).unwrap();
+        let exact_boundary_count = METAPAGE_INLINE_FREE_CAP + 1;
+
+        let mut allocated = Vec::with_capacity(exact_boundary_count);
+        for _ in 0..exact_boundary_count {
+            allocated.push(tree.allocate_page());
+        }
+        tree.pending_free.extend(allocated);
+        tree.flush().unwrap();
+
+        assert_eq!(tree.last_freelist_chain.len(), 1);
+        assert_eq!(
+            tree.free_pages.len() + tree.last_freelist_chain.len(),
+            exact_boundary_count
+        );
+        let expected_next = tree.write_pager.next_page_id;
+        drop(tree);
+
+        let reopened = CowBTree::<EavtKey>::open(&boundary_path).unwrap();
+        assert_eq!(reopened.last_freelist_chain.len(), 1);
+        assert_eq!(
+            reopened.free_pages.len() + reopened.last_freelist_chain.len(),
+            exact_boundary_count
+        );
+        assert_eq!(reopened.write_pager.next_page_id, expected_next);
+    }
+
+    // Part B: Multi-page FreeListPage chain (> 2,034 free pages), cold reopen, and flat steady state
+    let path = dir.path().join("freelist_multi_chain.idx");
+    let entity_count = 200u64;
+    // 45,000 bytes -> ceil(45_000 / 4_080) = 12 OverflowPages per entity (~2,400 overflow pages/gen)
+    let blob_tail = "M".repeat(45_000);
+
+    {
+        let mut idx = EavtIndex::open(&path).unwrap();
+        for e in 1..=entity_count {
+            idx.put_one(e, 1, &Value::String(format!("g0_{e:04}_{blob_tail}")))
+                .unwrap();
+        }
+        idx.flush().unwrap();
+
+        // Overwrite every entity so > 2,400 pages spill across >= 2 chained FreeListPages
+        for e in 1..=entity_count {
+            idx.put_one(e, 1, &Value::String(format!("g1_{e:04}_{blob_tail}")))
+                .unwrap();
+        }
+        idx.flush().unwrap();
+
+        assert!(
+            idx.core.last_freelist_chain.len() >= 2,
+            "Expected >= 2 chained FreeListPages, got {}",
+            idx.core.last_freelist_chain.len()
+        );
+        assert!(
+            idx.core.free_pages.len() + idx.core.last_freelist_chain.len()
+                > METAPAGE_INLINE_FREE_CAP + FREELIST_PAGE_CAP
+        );
+    }
+
+    // Cold reopen #1 (exercising multi-page FreeListPage chain decoding)
+    let mut reopened = EavtIndex::open(&path).unwrap();
+    assert!(reopened.core.last_freelist_chain.len() >= 2);
+    let pre_churn_total_free =
+        reopened.core.free_pages.len() + reopened.core.last_freelist_chain.len();
+    assert!(pre_churn_total_free > METAPAGE_INLINE_FREE_CAP + FREELIST_PAGE_CAP);
+
+    {
+        let snap = reopened.snapshot();
+        for e in [1u64, 73, 144, 200] {
+            assert_eq!(
+                snap.get_one(e, 1).unwrap(),
+                Some(Value::String(format!("g1_{e:04}_{blob_tail}")))
+            );
+        }
+    }
+
+    // Warm-up round establishes full two-generation working set including rotated chain containers
+    for e in 1..=entity_count {
+        reopened
+            .put_one(e, 1, &Value::String(format!("g2_{e:04}_{blob_tail}")))
+            .unwrap();
+    }
+    reopened.flush().unwrap();
+    let steady_next_page_id = reopened.core.write_pager.next_page_id;
+
+    // 4 consecutive full overwrite + flush cycles must not leak FreeListPage container pages
+    for round in 3..=6u64 {
+        for e in 1..=entity_count {
+            reopened
+                .put_one(e, 1, &Value::String(format!("g{round}_{e:04}_{blob_tail}")))
+                .unwrap();
+        }
+        reopened.flush().unwrap();
+    }
+    assert_eq!(
+        reopened.core.write_pager.next_page_id, steady_next_page_id,
+        "Multi-flush FreeListPage rotation must maintain flat steady-state next_page_id"
+    );
+    drop(reopened);
+
+    // Cold reopen #2 after exercising loaded FreeListPages
+    let final_idx = EavtIndex::open(&path).unwrap();
+    let final_snap = final_idx.snapshot();
+    for e in 1..=entity_count {
+        assert_eq!(
+            final_snap.get_one(e, 1).unwrap(),
+            Some(Value::String(format!("g6_{e:04}_{blob_tail}")))
+        );
+    }
+}
