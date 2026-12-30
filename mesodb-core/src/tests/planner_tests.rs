@@ -3549,3 +3549,432 @@ async fn test_phase6c_unboxed_u64_join_and_fd_dedup_soundness() {
 
     db.shutdown().await.unwrap();
 }
+
+#[test]
+fn test_seeded_reified_call_graph_transitive_rules_and_cold_csr_guards() {
+    let mut a_caller = 0;
+    let mut a_callee = 0;
+    let mut a_parent = 0;
+
+    let fx = build_fixture(|schema, eavt, aevt, avet, vaet, bmp| {
+        let a_fqsn = schema
+            .add_attribute_full(
+                ":symbol/fqsn",
+                ValueType::String,
+                crate::schema::UniqueMode::Identity,
+                Cardinality::One,
+                false,
+                false,
+            )
+            .id;
+        let a_ext = schema
+            .add_attribute(":symbol/external", ValueType::Boolean, false)
+            .id;
+        let a_type = schema
+            .add_attribute(":entity/type", ValueType::Keyword, false)
+            .id;
+        a_caller = schema
+            .add_attribute(":call/caller", ValueType::Ref, false)
+            .id;
+        a_callee = schema
+            .add_attribute(":call/callee", ValueType::Ref, false)
+            .id;
+        a_parent = schema
+            .add_attribute(":parent/entity", ValueType::Ref, false)
+            .id;
+
+        let mut syms: Vec<(u64, String, bool)> = Vec::new();
+        let mut calls: Vec<(u64, u64)> = Vec::new();
+        let mut parents: Vec<(u64, u64)> = Vec::new();
+
+        // 1. Background noise graph (400 symbols in a cycle + parent chain)
+        for i in 0..400u64 {
+            let id = 1_000 + i;
+            syms.push((id, format!("noise:ns/fn_{i}"), i % 10 == 0));
+            let v = 1_000 + ((i + 1) % 400);
+            calls.push((id, v));
+            if i > 0 {
+                parents.push((id, id - 1));
+            }
+        }
+
+        // 2. Target 5-node DAG call subgraph, lollipop cycle, and parent hierarchy
+        for (e, fqsn, ext) in [
+            (10, "clj:data/worth-cpl-data", false),
+            (11, "clj:data/make-cpl-payload", false),
+            (12, "clj:data/lighthouse-api-creds", false),
+            (13, "clj:data/pulsar-api-creds", false),
+            (14, "clj:data/worth-api-creds", false),
+            (15, "clj:ext/http-post", true),
+            (20, "clj:cyc/a", false),
+            (21, "clj:cyc/b", false),
+            (22, "clj:cyc/c", false),
+            (100, "mod:root", false),
+            (101, "mod:child1", false),
+            (102, "mod:grandchild", false),
+        ] {
+            syms.push((e, fqsn.to_string(), ext));
+        }
+
+        calls.extend_from_slice(&[
+            (10, 11),
+            (10, 13), // diamond edge
+            (11, 12),
+            (11, 13),
+            (11, 14),
+            (11, 15), // external edge
+            (20, 21),
+            (21, 20),
+            (22, 21),
+        ]);
+        parents.extend_from_slice(&[(101, 100), (102, 101)]);
+
+        for (e, fqsn, external) in syms {
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                e,
+                a_fqsn,
+                &Value::String(fqsn),
+            );
+            if external {
+                insert_datom(
+                    schema,
+                    eavt,
+                    aevt,
+                    avet,
+                    vaet,
+                    bmp,
+                    e,
+                    a_ext,
+                    &Value::Boolean(true),
+                );
+            }
+        }
+
+        for (cs, (caller, callee)) in (50_000u64..).zip(calls) {
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                cs,
+                a_type,
+                &Value::Keyword(":type/call-site".into()),
+            );
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                cs,
+                a_caller,
+                &Value::Ref(caller),
+            );
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                cs,
+                a_callee,
+                &Value::Ref(callee),
+            );
+        }
+
+        for (child, parent) in parents {
+            insert_datom(
+                schema,
+                eavt,
+                aevt,
+                avet,
+                vaet,
+                bmp,
+                child,
+                a_parent,
+                &Value::Ref(parent),
+            );
+        }
+    });
+
+    // Multi-rule library mirroring Leña's STANDARD_RULES plus an unused rule touching a
+    // nonexistent attribute (proving unreachable strata are never executed).
+    let rules_str = r"
+        [
+          [(unused_poison ?x ?y)
+           [?x :nonexistent/must_never_run ?y]]
+
+          [(calls_internal ?caller ?callee)
+           [?cs :entity/type :type/call-site]
+           [?cs :call/caller ?caller]
+           [?cs :call/callee ?callee]
+           (not [?caller :symbol/external true])
+           (not [?callee :symbol/external true])]
+
+          [(calls_internal_transitive ?caller ?callee)
+           (calls_internal ?caller ?callee)]
+          [(calls_internal_transitive ?caller ?callee)
+           (calls_internal ?caller ?mid)
+           (calls_internal_transitive ?mid ?callee)]
+
+          [(calls_left ?caller ?callee)
+           (calls_internal ?caller ?callee)]
+          [(calls_left ?caller ?callee)
+           (calls_left ?caller ?mid)
+           (calls_internal ?mid ?callee)]
+
+          [(calls_transitive ?caller ?callee)
+           [?cs :entity/type :type/call-site]
+           [?cs :call/caller ?caller]
+           [?cs :call/callee ?callee]]
+          [(calls_transitive ?caller ?callee)
+           [?cs :entity/type :type/call-site]
+           [?cs :call/caller ?caller]
+           [?cs :call/callee ?mid]
+           (calls_transitive ?mid ?callee)]
+
+          [(parent_transitive ?p ?c)
+           [?c :parent/entity ?p]]
+          [(parent_transitive ?p ?c)
+           [?mid :parent/entity ?p]
+           (parent_transitive ?mid ?c)]
+        ]
+    ";
+    let ruleset = parser::parse_ruleset(rules_str).unwrap();
+
+    let run = |q: &str, inputs: &[QueryInput]| -> Vec<HashMap<String, Value>> {
+        let ast = parser::parse_query(q).unwrap();
+        let batches = QueryPlanner::new(
+            &fx.view,
+            OutputFormat::Arrow,
+            None,
+            None,
+            false,
+            Some(ruleset.clone()),
+            inputs,
+        )
+        .execute_sync(&ast)
+        .unwrap();
+        formatter::to_native(&batches).unwrap()
+    };
+
+    let str_set = |rows: Vec<HashMap<String, Value>>, col: &str| -> BTreeSet<String> {
+        rows.into_iter()
+            .map(|mut r| match r.remove(col) {
+                Some(Value::String(s)) => s,
+                other => panic!("Expected String for {col}, got {other:?}"),
+            })
+            .collect()
+    };
+
+    // 1. Forward seeded `calls_internal_transitive` (excludes root on DAG & external stub)
+    let fwd_internal = run(
+        "[:find ?callee_fqsn
+          :in $ % ?source_fqsn
+          :where
+          [?caller :symbol/fqsn ?source_fqsn]
+          (calls_internal_transitive ?caller ?callee)
+          [?callee :symbol/fqsn ?callee_fqsn]]",
+        &[QueryInput::Scalar(Value::String(
+            "clj:data/worth-cpl-data".into(),
+        ))],
+    );
+    assert_eq!(
+        str_set(fwd_internal, "callee_fqsn"),
+        BTreeSet::from([
+            "clj:data/make-cpl-payload".to_string(),
+            "clj:data/lighthouse-api-creds".to_string(),
+            "clj:data/pulsar-api-creds".to_string(),
+            "clj:data/worth-api-creds".to_string(),
+        ])
+    );
+
+    // 2. Forward seeded `calls_transitive` (includes external stub)
+    let fwd_all = run(
+        "[:find ?callee_fqsn
+          :in $ % ?source_fqsn
+          :where
+          [?caller :symbol/fqsn ?source_fqsn]
+          (calls_transitive ?caller ?callee)
+          [?callee :symbol/fqsn ?callee_fqsn]]",
+        &[QueryInput::Scalar(Value::String(
+            "clj:data/worth-cpl-data".into(),
+        ))],
+    );
+    assert_eq!(
+        str_set(fwd_all, "callee_fqsn"),
+        BTreeSet::from([
+            "clj:data/make-cpl-payload".to_string(),
+            "clj:data/lighthouse-api-creds".to_string(),
+            "clj:data/pulsar-api-creds".to_string(),
+            "clj:data/worth-api-creds".to_string(),
+            "clj:ext/http-post".to_string(),
+        ])
+    );
+
+    // 3. Backward seeded `calls_internal_transitive` (`lena callers` pattern)
+    let bwd_callers = run(
+        "[:find ?caller_fqsn
+          :in $ % ?target_fqsn
+          :where
+          [?callee :symbol/fqsn ?target_fqsn]
+          (calls_internal_transitive ?caller ?callee)
+          [?caller :symbol/fqsn ?caller_fqsn]]",
+        &[QueryInput::Scalar(Value::String(
+            "clj:data/worth-api-creds".into(),
+        ))],
+    );
+    assert_eq!(
+        str_set(bwd_callers, "caller_fqsn"),
+        BTreeSet::from([
+            "clj:data/make-cpl-payload".to_string(),
+            "clj:data/worth-cpl-data".to_string(),
+        ])
+    );
+
+    // 4. Multi-seed collection bitmask BFS across lollipop cycle + DAG (right- and left-recursive parity)
+    let multi_inputs = [QueryInput::Collection(vec![
+        Value::String("clj:cyc/a".into()),
+        Value::String("clj:cyc/c".into()),
+        Value::String("clj:data/worth-cpl-data".into()),
+    ])];
+    let pair_set = |rows: Vec<HashMap<String, Value>>| -> BTreeSet<(String, String)> {
+        rows.into_iter()
+            .map(|mut r| match (r.remove("src"), r.remove("dst")) {
+                (Some(Value::String(s)), Some(Value::String(d))) => (s, d),
+                other => panic!("Expected String pair, got {other:?}"),
+            })
+            .collect()
+    };
+    let expected_multi = BTreeSet::from([
+        ("clj:cyc/a".to_string(), "clj:cyc/a".to_string()),
+        ("clj:cyc/a".to_string(), "clj:cyc/b".to_string()),
+        ("clj:cyc/c".to_string(), "clj:cyc/a".to_string()),
+        ("clj:cyc/c".to_string(), "clj:cyc/b".to_string()),
+        (
+            "clj:data/worth-cpl-data".to_string(),
+            "clj:data/make-cpl-payload".to_string(),
+        ),
+        (
+            "clj:data/worth-cpl-data".to_string(),
+            "clj:data/lighthouse-api-creds".to_string(),
+        ),
+        (
+            "clj:data/worth-cpl-data".to_string(),
+            "clj:data/pulsar-api-creds".to_string(),
+        ),
+        (
+            "clj:data/worth-cpl-data".to_string(),
+            "clj:data/worth-api-creds".to_string(),
+        ),
+    ]);
+
+    let multi_right = run(
+        "[:find ?src ?dst
+          :in $ % [?src ...]
+          :where
+          [?c :symbol/fqsn ?src]
+          (calls_internal_transitive ?c ?t)
+          [?t :symbol/fqsn ?dst]]",
+        &multi_inputs,
+    );
+    assert_eq!(pair_set(multi_right), expected_multi);
+
+    let multi_left = run(
+        "[:find ?src ?dst
+          :in $ % [?src ...]
+          :where
+          [?c :symbol/fqsn ?src]
+          (calls_left ?c ?t)
+          [?t :symbol/fqsn ?dst]]",
+        &multi_inputs,
+    );
+    assert_eq!(pair_set(multi_left), expected_multi);
+
+    // 5. Both-bound reachability checks (DAG non-reflexive vs cycle reflexive)
+    let both_hit = run(
+        "[:find ?s
+          :in $ % ?s ?d
+          :where
+          [?c :symbol/fqsn ?s]
+          [?t :symbol/fqsn ?d]
+          (calls_internal_transitive ?c ?t)]",
+        &[
+            QueryInput::Scalar(Value::String("clj:data/worth-cpl-data".into())),
+            QueryInput::Scalar(Value::String("clj:data/worth-api-creds".into())),
+        ],
+    );
+    assert_eq!(both_hit.len(), 1);
+
+    let both_dag_self = run(
+        "[:find ?s
+          :in $ % ?s
+          :where
+          [?c :symbol/fqsn ?s]
+          (calls_internal_transitive ?c ?c)]",
+        &[QueryInput::Scalar(Value::String(
+            "clj:data/worth-cpl-data".into(),
+        ))],
+    );
+    assert!(both_dag_self.is_empty());
+
+    let both_cyc_self = run(
+        "[:find ?s
+          :in $ % ?s
+          :where
+          [?c :symbol/fqsn ?s]
+          (calls_internal_transitive ?c ?c)]",
+        &[QueryInput::Scalar(Value::String("clj:cyc/a".into()))],
+    );
+    assert_eq!(both_cyc_self.len(), 1);
+
+    // 6. Cold B+Tree point-seeded & variable-seeded 1-pattern `parent_transitive` + 1-seed ref star-join
+    let parent_const = run("[:find ?c :where (parent_transitive 100 ?c)]", &[]);
+    let parent_ids: BTreeSet<u64> = parent_const
+        .into_iter()
+        .map(|r| match r.get("c") {
+            Some(Value::Ref(id)) => *id,
+            other => panic!("Expected Ref, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(parent_ids, BTreeSet::from([101, 102]));
+
+    let parent_var = run(
+        "[:find ?cf
+          :in $ % ?pf
+          :where
+          [?p :symbol/fqsn ?pf]
+          (parent_transitive ?p ?c)
+          [?c :symbol/fqsn ?cf]]",
+        &[QueryInput::Scalar(Value::String("mod:root".into()))],
+    );
+    assert_eq!(
+        str_set(parent_var, "cf"),
+        BTreeSet::from(["mod:child1".to_string(), "mod:grandchild".to_string()])
+    );
+
+    let star_ast = parser::parse_query(
+        r#"[:find ?cs :where [?caller :symbol/fqsn "clj:data/worth-cpl-data"] [?cs :call/caller ?caller]]"#,
+    )
+    .unwrap();
+    let star_batches =
+        QueryPlanner::new(&fx.view, OutputFormat::Arrow, None, None, false, None, &[])
+            .execute_sync(&star_ast)
+            .unwrap();
+    assert_eq!(formatter::to_native(&star_batches).unwrap().len(), 2);
+
+    // None of the seeded queries above may trigger a cold full-attribute CsrGraph build
+    assert!(fx.view.get_cached_csr(a_caller).is_none());
+    assert!(fx.view.get_cached_csr(a_callee).is_none());
+    assert!(fx.view.get_cached_csr(a_parent).is_none());
+}

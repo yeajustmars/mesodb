@@ -1450,6 +1450,34 @@ fn check_intra_batch_spec_compatibility(
     })
 }
 
+pub(crate) type NowVtLoader = Arc<dyn Fn() -> Result<Arc<NowVtTracker>> + Send + Sync>;
+
+struct PendingParquetHydration {
+    compacted_files: Arc<Vec<PathBuf>>,
+    volatile_files: Arc<Vec<PathBuf>>,
+}
+
+pub(crate) struct LazyTransactorInit {
+    pub max_persisted_tx_id: u64,
+    pub persisted_eavt: Option<Arc<EavtSnapshot>>,
+    pub persisted_avet: Option<Arc<AvetSnapshot>>,
+    pub persisted_vaet: Option<Arc<VaetSnapshot>>,
+    pub compacted_files: Arc<Vec<PathBuf>>,
+    pub volatile_files: Arc<Vec<PathBuf>>,
+    pub parquet_max_entity_id: Option<EntityId>,
+    pub allow_lazy: bool,
+    pub now_vt_loader: Option<NowVtLoader>,
+}
+
+#[derive(Default)]
+struct HydratedValidationState {
+    indices: IndexManager,
+    touched_one: AHashMap<(EntityId, AttributeId), i64>,
+    touched_many: AHashMap<(EntityId, AttributeId, Value), i64>,
+    touched_unique: AHashMap<(AttributeId, Value), i64>,
+    max_seen_entity_id: u64,
+}
+
 /// Single-writer transaction coordinator owning the WAL, schema timeline, and validation indexes.
 pub struct Transactor {
     /// Active database configuration.
@@ -1481,6 +1509,10 @@ pub struct Transactor {
     touched_many: AHashMap<(EntityId, AttributeId, Value), i64>,
     /// Earliest `valid_from` recorded in `self.indices` for each unique `(a, v)`.
     touched_unique: AHashMap<(AttributeId, Value), i64>,
+    /// Deferred Parquet manifest pin hydrated on first write when opened cleanly.
+    unhydrated_parquet: Option<PendingParquetHydration>,
+    /// Shared on-demand loader for `now_vt.idx` when opened cleanly.
+    now_vt_loader: Option<NowVtLoader>,
 }
 
 impl TxStateReader for Transactor {
@@ -1736,124 +1768,164 @@ impl Transactor {
         )
     }
 
-    /// Opens a [`Transactor`] and hydrates validation indexes from compacted/volatile Parquet files plus unpersisted WAL entries.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MesoError::Io`], [`MesoError::Parquet`], [`MesoError::CorruptedData`], or
-    /// [`MesoError::Arrow`] if WAL or Parquet recovery fails.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "startup hydration accepts persisted snapshots and Parquet manifests"
-    )]
-    pub fn new_with_persisted_parquet<P: AsRef<Path>>(
-        wal_path: P,
-        mut schema: SchemaMap,
-        config: Config,
-        max_persisted_tx_id: u64,
-        persisted_eavt: Option<Arc<EavtSnapshot>>,
-        persisted_avet: Option<Arc<AvetSnapshot>>,
-        compacted_files: &[PathBuf],
-        volatile_files: &[PathBuf],
-    ) -> Result<(Self, RecordBatch)> {
-        let mut wal = Wal::open(wal_path)?;
-        let mut indices = IndexManager::new();
-        let mut current_tx_id = max_persisted_tx_id.saturating_add(1).max(1);
-        let mut max_seen_entity_id = 0u64;
-        let mut timeline = SchemaTimeline::new();
-        let mut touched_one: AHashMap<(EntityId, AttributeId), i64> = AHashMap::new();
-        let mut touched_many: AHashMap<(EntityId, AttributeId, Value), i64> = AHashMap::new();
-        let mut touched_unique: AHashMap<(AttributeId, Value), i64> = AHashMap::new();
-
-        if let Some(ref eavt) = persisted_eavt
-            && let Some(max_e) = eavt.max_entity_id()?
-        {
-            max_seen_entity_id = max_seen_entity_id.max(max_e);
+    fn apply_validation_event(
+        schema: &SchemaMap,
+        state: &mut HydratedValidationState,
+        e: EntityId,
+        a: AttributeId,
+        v: Value,
+        op: bool,
+        valid_from: i64,
+    ) {
+        state.max_seen_entity_id = state.max_seen_entity_id.max(e);
+        if let Value::Ref(r) = v {
+            state.max_seen_entity_id = state.max_seen_entity_id.max(r);
         }
-
-        timeline.append_version(0, 0, schema.clone());
-
-        // 1. Recover WAL schema mutations first so `schema` is complete before Parquet hydration,
-        //    and stage unpersisted WAL datoms (`t > max_persisted_tx_id`) for replay after Parquet.
-        let recovered_entries = wal.recover()?;
-        let mut pending_wal_datoms = Vec::new();
-        for entry in recovered_entries {
-            match entry {
-                WalEntry::SchemaMutation(mutation) => match mutation {
-                    SchemaMutation::AddAttribute {
-                        tx_id,
-                        timestamp,
-                        attribute,
-                    } => {
-                        schema.ingest_attribute(attribute);
-                        timeline.append_version(tx_id, timestamp, schema.clone());
-                        if tx_id >= current_tx_id {
-                            current_tx_id = tx_id + 1;
-                        }
-                    }
-                },
-                WalEntry::DataBatch(datoms) => {
-                    for datom in datoms {
-                        max_seen_entity_id = max_seen_entity_id.max(datom.e);
-                        if let Value::Ref(r) = datom.v {
-                            max_seen_entity_id = max_seen_entity_id.max(r);
-                        }
-                        if datom.t >= current_tx_id {
-                            current_tx_id = datom.t + 1;
-                        }
-                        if datom.t > max_persisted_tx_id {
-                            pending_wal_datoms.push(datom);
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut apply_event = |e: EntityId, a: AttributeId, v: Value, op: bool, valid_from: i64| {
-            max_seen_entity_id = max_seen_entity_id.max(e);
-            if let Value::Ref(r) = v {
-                max_seen_entity_id = max_seen_entity_id.max(r);
-            }
-            let Some(attr) = schema.get_by_id(a) else {
-                return;
-            };
-            let is_unique = attr.is_unique();
-            if attr.cardinality == Cardinality::Many {
-                touched_many
-                    .entry((e, a, v.clone()))
+        let Some(attr) = schema.get_by_id(a) else {
+            return;
+        };
+        let is_unique = attr.is_unique();
+        if attr.cardinality == Cardinality::Many {
+            state
+                .touched_many
+                .entry((e, a, v.clone()))
+                .and_modify(|min_vt| *min_vt = (*min_vt).min(valid_from))
+                .or_insert(valid_from);
+            if is_unique {
+                state
+                    .touched_unique
+                    .entry((a, v.clone()))
                     .and_modify(|min_vt| *min_vt = (*min_vt).min(valid_from))
                     .or_insert(valid_from);
-                if is_unique {
-                    touched_unique
-                        .entry((a, v.clone()))
-                        .and_modify(|min_vt| *min_vt = (*min_vt).min(valid_from))
-                        .or_insert(valid_from);
-                }
-                if op {
-                    indices.insert_many_with_unique(e, a, v, is_unique, valid_from);
-                } else {
-                    indices.remove_many_with_unique(e, a, v, is_unique, valid_from);
-                }
+            }
+            if op {
+                state
+                    .indices
+                    .insert_many_with_unique(e, a, v, is_unique, valid_from);
             } else {
-                touched_one
-                    .entry((e, a))
+                state
+                    .indices
+                    .remove_many_with_unique(e, a, v, is_unique, valid_from);
+            }
+        } else {
+            state
+                .touched_one
+                .entry((e, a))
+                .and_modify(|min_vt| *min_vt = (*min_vt).min(valid_from))
+                .or_insert(valid_from);
+            if is_unique {
+                state
+                    .touched_unique
+                    .entry((a, v.clone()))
                     .and_modify(|min_vt| *min_vt = (*min_vt).min(valid_from))
                     .or_insert(valid_from);
-                if is_unique {
-                    touched_unique
-                        .entry((a, v.clone()))
-                        .and_modify(|min_vt| *min_vt = (*min_vt).min(valid_from))
-                        .or_insert(valid_from);
+            }
+            if op {
+                state.indices.insert(e, a, v, is_unique, valid_from);
+            } else {
+                state.indices.remove(e, a, &v, is_unique, valid_from);
+            }
+        }
+    }
+
+    /// Sorts and deduplicates `persisted_rows` in exact `(t, phase, valid_from, &v)` commit order
+    /// in $O(N \log N)$ time with zero `Value` clones.
+    fn sort_and_dedup_persisted_rows(mut persisted_rows: Vec<DatomRow>) -> Vec<DatomRow> {
+        let dedup_fn = |dup: &mut DatomRow, kept: &mut DatomRow| {
+            kept.e == dup.e
+                && kept.a == dup.a
+                && kept.v == dup.v
+                && kept.t == dup.t
+                && kept.op == dup.op
+                && kept.valid_from == dup.valid_from
+        };
+
+        if persisted_rows.len() <= 1 {
+            return persisted_rows;
+        }
+
+        let phases: Option<Vec<u8>> = {
+            let mut retracted_ea_vt_t: AHashSet<(EntityId, AttributeId, i64, u64)> =
+                AHashSet::new();
+            let mut retracted_exact: AHashSet<(EntityId, AttributeId, i64, u64, &Value)> =
+                AHashSet::new();
+
+            for r in &persisted_rows {
+                if !r.op {
+                    retracted_ea_vt_t.insert((r.e, r.a, r.valid_from, r.t));
+                    retracted_exact.insert((r.e, r.a, r.valid_from, r.t, &r.v));
                 }
-                if op {
-                    indices.insert(e, a, v, is_unique, valid_from);
+            }
+
+            if retracted_exact.is_empty() {
+                None
+            } else {
+                let mut cancel_exact: AHashSet<(EntityId, AttributeId, i64, u64, &Value)> =
+                    AHashSet::new();
+                for r in &persisted_rows {
+                    if r.op
+                        && retracted_ea_vt_t.contains(&(r.e, r.a, r.valid_from, r.t))
+                        && retracted_exact.contains(&(r.e, r.a, r.valid_from, r.t, &r.v))
+                    {
+                        cancel_exact.insert((r.e, r.a, r.valid_from, r.t, &r.v));
+                    }
+                }
+
+                if cancel_exact.is_empty() {
+                    None
                 } else {
-                    indices.remove(e, a, &v, is_unique, valid_from);
+                    Some(
+                        persisted_rows
+                            .iter()
+                            .map(|r| {
+                                if r.op {
+                                    1u8
+                                } else if cancel_exact.contains(&(
+                                    r.e,
+                                    r.a,
+                                    r.valid_from,
+                                    r.t,
+                                    &r.v,
+                                )) {
+                                    2u8
+                                } else {
+                                    0u8
+                                }
+                            })
+                            .collect(),
+                    )
                 }
             }
         };
 
-        // 2. Hydrate compacted + volatile Parquet files in exact `(t, op, valid_from)` commit order.
+        if let Some(phase_vec) = phases {
+            let mut phased: Vec<(u8, DatomRow)> =
+                phase_vec.into_iter().zip(persisted_rows).collect();
+            phased.sort_unstable_by(|(lp, lhs), (rp, rhs)| {
+                (lhs.t, *lp, lhs.valid_from, &lhs.v).cmp(&(rhs.t, *rp, rhs.valid_from, &rhs.v))
+            });
+            persisted_rows = phased.into_iter().map(|(_, r)| r).collect();
+        } else {
+            persisted_rows.sort_unstable_by(|lhs, rhs| {
+                (lhs.t, lhs.op, lhs.valid_from, &lhs.v).cmp(&(
+                    rhs.t,
+                    rhs.op,
+                    rhs.valid_from,
+                    &rhs.v,
+                ))
+            });
+        }
+
+        persisted_rows.dedup_by(dedup_fn);
+        persisted_rows
+    }
+
+    fn hydrate_validation_state_from_parquet(
+        schema: &SchemaMap,
+        compacted_files: &[PathBuf],
+        volatile_files: &[PathBuf],
+    ) -> Result<HydratedValidationState> {
+        let mut state = HydratedValidationState::default();
         let mut persisted_rows: Vec<DatomRow> = Vec::new();
         let mut legacy_compacted_events: Vec<(EntityId, AttributeId, Value, bool, i64)> =
             Vec::new();
@@ -1906,7 +1978,7 @@ impl Transactor {
         if !legacy_compacted_events.is_empty() {
             legacy_compacted_events.sort_unstable_by_key(|lhs| (lhs.4, lhs.3));
             for (e, a, v, op, valid_from) in legacy_compacted_events {
-                apply_event(e, a, v, op, valid_from);
+                Self::apply_validation_event(schema, &mut state, e, a, v, op, valid_from);
             }
         }
 
@@ -1919,74 +1991,159 @@ impl Transactor {
             }
         }
 
-        // Sort persisted_rows in exact commit order with 3-phase same-tx tie-breaking:
-        let asserted_same_tx: HashSet<(EntityId, AttributeId, i64, u64)> = persisted_rows
-            .iter()
-            .filter(|r| r.op)
-            .map(|r| (r.e, r.a, r.valid_from, r.t))
-            .collect();
-        let mut same_tx_cancels: HashSet<(EntityId, AttributeId, i64, u64, Value)> = HashSet::new();
-        for r in &persisted_rows {
-            if !r.op
-                && asserted_same_tx.contains(&(r.e, r.a, r.valid_from, r.t))
-                && persisted_rows.iter().any(|a| {
-                    a.op && a.e == r.e
-                        && a.a == r.a
-                        && a.valid_from == r.valid_from
-                        && a.t == r.t
-                        && a.v == r.v
-                })
-            {
-                same_tx_cancels.insert((r.e, r.a, r.valid_from, r.t, r.v.clone()));
+        for row in Self::sort_and_dedup_persisted_rows(persisted_rows) {
+            Self::apply_validation_event(
+                schema,
+                &mut state,
+                row.e,
+                row.a,
+                row.v,
+                row.op,
+                row.valid_from,
+            );
+        }
+
+        Ok(state)
+    }
+
+    /// Opens a [`Transactor`] and hydrates validation indexes from compacted/volatile Parquet files plus unpersisted WAL entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MesoError::Io`], [`MesoError::Parquet`], [`MesoError::CorruptedData`], or
+    /// [`MesoError::Arrow`] if WAL or Parquet recovery fails.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "startup hydration accepts persisted snapshots and Parquet manifests"
+    )]
+    pub fn new_with_persisted_parquet<P: AsRef<Path>>(
+        wal_path: P,
+        schema: SchemaMap,
+        config: Config,
+        max_persisted_tx_id: u64,
+        persisted_eavt: Option<Arc<EavtSnapshot>>,
+        persisted_avet: Option<Arc<AvetSnapshot>>,
+        compacted_files: &[PathBuf],
+        volatile_files: &[PathBuf],
+    ) -> Result<(Self, RecordBatch)> {
+        Self::new_lazy_with_persisted_parquet(
+            wal_path,
+            schema,
+            config,
+            LazyTransactorInit {
+                max_persisted_tx_id,
+                persisted_eavt,
+                persisted_avet,
+                persisted_vaet: None,
+                compacted_files: Arc::new(compacted_files.to_vec()),
+                volatile_files: Arc::new(volatile_files.to_vec()),
+                parquet_max_entity_id: None,
+                allow_lazy: false,
+                now_vt_loader: None,
+            },
+        )
+    }
+
+    pub(crate) fn new_lazy_with_persisted_parquet<P: AsRef<Path>>(
+        wal_path: P,
+        mut schema: SchemaMap,
+        config: Config,
+        init: LazyTransactorInit,
+    ) -> Result<(Self, RecordBatch)> {
+        let mut wal = Wal::open(wal_path)?;
+        let mut current_tx_id = init.max_persisted_tx_id.saturating_add(1).max(1);
+        let mut max_seen_entity_id = init.parquet_max_entity_id.unwrap_or(0);
+        let mut timeline = SchemaTimeline::new();
+
+        if let Some(ref eavt) = init.persisted_eavt
+            && let Some(max_e) = eavt.max_entity_id()?
+        {
+            max_seen_entity_id = max_seen_entity_id.max(max_e);
+        }
+        if let Some(ref vaet) = init.persisted_vaet
+            && let Some(last_k) = vaet.core.last_live_key()?
+        {
+            max_seen_entity_id = max_seen_entity_id.max(last_k.target_e).max(last_k.source_e);
+        }
+
+        timeline.append_version(0, 0, schema.clone());
+
+        // 1. Recover WAL schema mutations immediately so `schema` is complete on open,
+        //    and stage unpersisted WAL datoms (`t > max_persisted_tx_id`).
+        let recovered_entries = wal.recover()?;
+        let mut pending_wal_datoms = Vec::new();
+        for entry in recovered_entries {
+            match entry {
+                WalEntry::SchemaMutation(mutation) => match mutation {
+                    SchemaMutation::AddAttribute {
+                        tx_id,
+                        timestamp,
+                        attribute,
+                    } => {
+                        schema.ingest_attribute(attribute);
+                        timeline.append_version(tx_id, timestamp, schema.clone());
+                        if tx_id >= current_tx_id {
+                            current_tx_id = tx_id + 1;
+                        }
+                    }
+                },
+                WalEntry::DataBatch(datoms) => {
+                    for datom in datoms {
+                        max_seen_entity_id = max_seen_entity_id.max(datom.e);
+                        if let Value::Ref(r) = datom.v {
+                            max_seen_entity_id = max_seen_entity_id.max(r);
+                        }
+                        if datom.t >= current_tx_id {
+                            current_tx_id = datom.t + 1;
+                        }
+                        if datom.t > init.max_persisted_tx_id {
+                            pending_wal_datoms.push(datom);
+                        }
+                    }
+                }
             }
         }
-        persisted_rows.sort_unstable_by(|lhs, rhs| {
-            let l_phase: u8 = if lhs.op {
-                1
-            } else if !same_tx_cancels.is_empty()
-                && same_tx_cancels.contains(&(lhs.e, lhs.a, lhs.valid_from, lhs.t, lhs.v.clone()))
-            {
-                2
-            } else {
-                0
-            };
-            let r_phase: u8 = if rhs.op {
-                1
-            } else if !same_tx_cancels.is_empty()
-                && same_tx_cancels.contains(&(rhs.e, rhs.a, rhs.valid_from, rhs.t, rhs.v.clone()))
-            {
-                2
-            } else {
-                0
-            };
-            (lhs.t, l_phase, lhs.valid_from, &lhs.v).cmp(&(rhs.t, r_phase, rhs.valid_from, &rhs.v))
-        });
-        persisted_rows.dedup_by(|dup, kept| {
-            kept.e == dup.e
-                && kept.a == dup.a
-                && kept.v == dup.v
-                && kept.t == dup.t
-                && kept.op == dup.op
-                && kept.valid_from == dup.valid_from
-        });
-        for row in persisted_rows {
-            apply_event(row.e, row.a, row.v, row.op, row.valid_from);
-        }
 
-        // 4. Replay unpersisted WAL datoms into both `indices` and `recovery_memtable`.
-        let mut recovery_memtable = MemTable::new(pending_wal_datoms.len().max(10_000));
-        for datom in pending_wal_datoms {
-            apply_event(
-                datom.e,
-                datom.a,
-                datom.v.clone(),
-                datom.op,
-                datom.valid_from,
-            );
-            recovery_memtable.append(datom);
-        }
+        // 2. Defer Parquet replay when opened cleanly (`allow_lazy && pending_wal_datoms.is_empty()`).
+        let (state, unhydrated_parquet, recovered_batch) =
+            if init.allow_lazy && pending_wal_datoms.is_empty() {
+                let pending = if init.compacted_files.is_empty() && init.volatile_files.is_empty() {
+                    None
+                } else {
+                    Some(PendingParquetHydration {
+                        compacted_files: init.compacted_files,
+                        volatile_files: init.volatile_files,
+                    })
+                };
+                let empty_batch = MemTable::new(0).finish()?;
+                (HydratedValidationState::default(), pending, empty_batch)
+            } else {
+                let mut hydrated = Self::hydrate_validation_state_from_parquet(
+                    &schema,
+                    &init.compacted_files,
+                    &init.volatile_files,
+                )?;
+                max_seen_entity_id = max_seen_entity_id.max(hydrated.max_seen_entity_id);
 
-        let recovered_batch = recovery_memtable.finish()?;
+                let mut recovery_memtable = MemTable::new(pending_wal_datoms.len());
+                for datom in pending_wal_datoms {
+                    Self::apply_validation_event(
+                        &schema,
+                        &mut hydrated,
+                        datom.e,
+                        datom.a,
+                        datom.v.clone(),
+                        datom.op,
+                        datom.valid_from,
+                    );
+                    max_seen_entity_id = max_seen_entity_id.max(hydrated.max_seen_entity_id);
+                    recovery_memtable.append(datom);
+                }
+
+                let batch = recovery_memtable.finish()?;
+                (hydrated, None, batch)
+            };
+
         let next_entity_id = MIN_AUTO_ENTITY_ID.max(max_seen_entity_id.saturating_add(1));
 
         Ok((
@@ -1995,19 +2152,72 @@ impl Transactor {
                 wal,
                 schema,
                 timeline,
-                indices,
+                indices: state.indices,
                 current_tx_id,
                 next_entity_id,
-                persisted_eavt,
-                persisted_avet,
-                persisted_vaet: None,
+                persisted_eavt: init.persisted_eavt,
+                persisted_avet: init.persisted_avet,
+                persisted_vaet: init.persisted_vaet,
                 persisted_now_vt: None,
-                touched_one,
-                touched_many,
-                touched_unique,
+                touched_one: state.touched_one,
+                touched_many: state.touched_many,
+                touched_unique: state.touched_unique,
+                unhydrated_parquet,
+                now_vt_loader: init.now_vt_loader,
             },
             recovered_batch,
         ))
+    }
+
+    /// Returns `true` once persisted Parquet validation timelines have been hydrated in memory.
+    #[inline]
+    pub(crate) fn is_hydrated(&self) -> bool {
+        self.unhydrated_parquet.is_none()
+    }
+
+    /// Replaces the pinned Parquet manifests on an unhydrated [`Transactor`] after compaction or eviction.
+    pub(crate) fn update_unhydrated_manifests(
+        &mut self,
+        compacted_files: Arc<Vec<PathBuf>>,
+        volatile_files: Arc<Vec<PathBuf>>,
+    ) {
+        if self.unhydrated_parquet.is_some() {
+            if compacted_files.is_empty() && volatile_files.is_empty() {
+                self.unhydrated_parquet = None;
+            } else {
+                self.unhydrated_parquet = Some(PendingParquetHydration {
+                    compacted_files,
+                    volatile_files,
+                });
+            }
+        }
+    }
+
+    /// Ensures both `persisted_now_vt` and persisted Parquet validation timelines are loaded before mutating data.
+    pub(crate) fn ensure_hydrated(&mut self) -> Result<()> {
+        if self.persisted_now_vt.is_none()
+            && let Some(ref loader) = self.now_vt_loader
+        {
+            self.persisted_now_vt = Some(loader()?);
+        }
+
+        if let Some(ref pending) = self.unhydrated_parquet {
+            let hydrated = Self::hydrate_validation_state_from_parquet(
+                &self.schema,
+                &pending.compacted_files,
+                &pending.volatile_files,
+            )?;
+            self.next_entity_id = self
+                .next_entity_id
+                .max(MIN_AUTO_ENTITY_ID.max(hydrated.max_seen_entity_id.saturating_add(1)));
+            self.indices = hydrated.indices;
+            self.touched_one = hydrated.touched_one;
+            self.touched_many = hydrated.touched_many;
+            self.touched_unique = hydrated.touched_unique;
+            self.unhydrated_parquet = None;
+        }
+
+        Ok(())
     }
 
     /// Takes the pending WAL disk-sync notification receiver from the most recent write, if any.
@@ -2470,6 +2680,7 @@ impl Transactor {
             });
         }
 
+        self.ensure_hydrated()?;
         let tx_id = self.current_tx_id;
         let ctx = TxPlanContext {
             allow_jit_schema: self.config.storage.allow_jit_schema,
@@ -2535,6 +2746,7 @@ impl Transactor {
             });
         }
 
+        self.ensure_hydrated()?;
         let tx_id = self.current_tx_id;
         let mut pending_datoms = Vec::with_capacity(facts.len() * 2);
         let mut batch_uniques = HashSet::new();

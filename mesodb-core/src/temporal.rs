@@ -322,6 +322,99 @@ impl CachedParquetFile {
     }
 }
 
+/// Summary of entity-ID and transaction-time upper bounds derived strictly from cached Parquet
+/// row-group Thrift footers (zero data-page reads).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ParquetFooterSummary {
+    pub max_entity_id: Option<EntityId>,
+    pub max_tx_time: Option<TimestampMicros>,
+    pub entity_stats_complete: bool,
+}
+
+/// Summarizes `COL_E`, `COL_V_REF`, and `COL_TX_TIME` row-group `ZoneMap` bounds across all
+/// compacted files (including their retraction sidecars) and volatile Parquet files.
+pub(crate) fn summarize_parquet_footers(
+    compacted: &[CachedParquetFile],
+    volatile: &[CachedParquetFile],
+) -> ParquetFooterSummary {
+    let mut summary = ParquetFooterSummary {
+        max_entity_id: None,
+        max_tx_time: None,
+        entity_stats_complete: true,
+    };
+
+    let mut inspect_file = |file: &CachedParquetFile| {
+        for rg in file.reader_meta.metadata().row_groups() {
+            let rows = rg.num_rows();
+            if rows <= 0 {
+                continue;
+            }
+            let num_rows = rows.cast_unsigned();
+
+            // 1. COL_E unsigned max bound
+            if let Some(col_e) = rg.columns().get(COL_E)
+                && let Some(Statistics::Int64(stats)) = col_e.statistics()
+                && let (Some(&lo_i), Some(&hi_i)) = (stats.min_opt(), stats.max_opt())
+            {
+                let lo = lo_i.cast_unsigned();
+                let hi = hi_i.cast_unsigned();
+                if lo <= hi {
+                    summary.max_entity_id =
+                        Some(summary.max_entity_id.map_or(hi, |cur| cur.max(hi)));
+                } else {
+                    summary.entity_stats_complete = false;
+                }
+            } else {
+                summary.entity_stats_complete = false;
+            }
+
+            // 2. COL_V_REF unsigned max bound (null-only row groups contain zero Ref targets)
+            if let Some(col_ref) = rg.columns().get(COL_V_REF)
+                && let Some(stat) = col_ref.statistics()
+            {
+                if stat.null_count_opt() != Some(num_rows) {
+                    if let Statistics::Int64(stats) = stat
+                        && let (Some(&lo_i), Some(&hi_i)) = (stats.min_opt(), stats.max_opt())
+                    {
+                        let lo = lo_i.cast_unsigned();
+                        let hi = hi_i.cast_unsigned();
+                        if lo <= hi {
+                            summary.max_entity_id =
+                                Some(summary.max_entity_id.map_or(hi, |cur| cur.max(hi)));
+                        } else {
+                            summary.entity_stats_complete = false;
+                        }
+                    } else {
+                        summary.entity_stats_complete = false;
+                    }
+                }
+            } else {
+                summary.entity_stats_complete = false;
+            }
+
+            // 3. COL_TX_TIME signed max bound
+            if let Some(col_tt) = rg.columns().get(COL_TX_TIME)
+                && let Some(Statistics::Int64(stats)) = col_tt.statistics()
+                && let Some(&hi) = stats.max_opt()
+            {
+                summary.max_tx_time = Some(summary.max_tx_time.map_or(hi, |cur| cur.max(hi)));
+            }
+        }
+    };
+
+    for cached in compacted {
+        inspect_file(cached);
+        if let Some(ref sidecar) = cached.sidecar {
+            inspect_file(sidecar);
+        }
+    }
+    for cached in volatile {
+        inspect_file(cached);
+    }
+
+    summary
+}
+
 // =============================================================================
 // ProjectionMask Helpers (Phase 6B §2)
 // =============================================================================
