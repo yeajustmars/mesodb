@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+MDB_LOGO=$(cat <<'BT_TEXT'
+ __  __             ___  ___
+|  \/  |___ ___ ___|   \| _ )
+| |\/| / -_|_-</ _ \ |) | _ \
+|_|  |_\___/__/\___/___/|___/
+BT_TEXT
+)
+BLUE='\033[0;34m'
+NC='\033[0m'
+echo -e "${BLUE}${MDB_LOGO}${NC}\n"
+
 usage() {
   cat <<EOF
 Usage:
