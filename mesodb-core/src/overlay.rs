@@ -12,7 +12,7 @@
 //!   that shadow older persisted `B+Tree` entries. Overwriting a `Cardinality::One` value in RAM
 //!   automatically tombstones its superseded `avet` and `vaet` entries.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use ahash::AHashMap;
 use arrow::{
@@ -64,6 +64,7 @@ pub struct RamOverlay {
     pub avet: BTreeMap<(AttributeId, u64, u64, EntityId), Option<Value>>,
     /// (`target_e`, a, `source_e`) -> true (added) / false (retracted)
     pub vaet: BTreeMap<(EntityId, AttributeId, EntityId), bool>,
+    base_vt: Option<Arc<NowVtTracker>>,
     latest_vt: NowVtTracker,
 }
 
@@ -75,10 +76,54 @@ impl RamOverlay {
 
     /// Creates an empty [`RamOverlay`] seeded with a baseline [`NowVtTracker`] from the committed database state.
     pub fn with_base_vt(base: &NowVtTracker) -> Self {
+        Self::with_shared_base_vt(Arc::new(base.clone()))
+    }
+
+    /// Creates an empty [`RamOverlay`] sharing an immutable baseline [`NowVtTracker`] without cloning its maps.
+    pub(crate) fn with_shared_base_vt(base: Arc<NowVtTracker>) -> Self {
+        let base_vt = if base.one.is_empty() && base.many.is_empty() {
+            None
+        } else {
+            Some(base)
+        };
         Self {
-            latest_vt: base.clone(),
+            base_vt,
             ..Self::default()
         }
+    }
+
+    /// Attaches a shared baseline [`NowVtTracker`] if no non-empty baseline is already present.
+    pub(crate) fn set_shared_base_vt_if_absent(&mut self, base: Arc<NowVtTracker>) {
+        if self
+            .base_vt
+            .as_ref()
+            .is_none_or(|b| b.one.is_empty() && b.many.is_empty())
+            && (!base.one.is_empty() || !base.many.is_empty())
+        {
+            self.base_vt = Some(base);
+        }
+    }
+
+    #[inline]
+    fn latest_one_vt(&self, e: EntityId, a: AttributeId) -> Option<i64> {
+        self.latest_vt.one.get(&(e, a)).copied().or_else(|| {
+            self.base_vt
+                .as_ref()
+                .and_then(|b| b.one.get(&(e, a)).copied())
+        })
+    }
+
+    #[inline]
+    fn latest_many_vt(&self, e: EntityId, a: AttributeId, v_hash: u128) -> Option<i64> {
+        self.latest_vt
+            .many
+            .get(&(e, a, v_hash))
+            .copied()
+            .or_else(|| {
+                self.base_vt
+                    .as_ref()
+                    .and_then(|b| b.many.get(&(e, a, v_hash)).copied())
+            })
     }
 
     /// Returns `true` if all four in-memory overlay maps (`eavt`, `aevt`, `avet`, `vaet`) are empty.
@@ -228,10 +273,8 @@ impl RamOverlay {
 
             if is_many {
                 if self
-                    .latest_vt
-                    .many
-                    .get(&(e, a, v_hash))
-                    .is_some_and(|&t_later| t_later > valid_from)
+                    .latest_many_vt(e, a, v_hash)
+                    .is_some_and(|t_later| t_later > valid_from)
                 {
                     continue;
                 }
@@ -254,10 +297,8 @@ impl RamOverlay {
                 }
             } else {
                 if self
-                    .latest_vt
-                    .one
-                    .get(&(e, a))
-                    .is_some_and(|&t_later| t_later > valid_from)
+                    .latest_one_vt(e, a)
+                    .is_some_and(|t_later| t_later > valid_from)
                 {
                     continue;
                 }

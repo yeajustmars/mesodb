@@ -411,14 +411,15 @@ impl BitmapStore {
             validate_file_header(file_header)?;
 
             let mmap_len = mmap.len();
+
+            // Pass 1: Zero-allocation header stride to count records and locate the final record
+            // for tail CRC32 verification.
             let mut pos = FILE_HEADER_LEN;
-            let mut scanned: Vec<ScannedRecord> = Vec::new();
+            let mut record_count = 0usize;
+            let mut last_payload: Option<(usize, usize, u32)> = None;
 
             while pos.saturating_add(RECORD_HEADER_LEN) <= mmap_len {
                 let head = &mmap[pos..pos + RECORD_HEADER_LEN];
-                let a_id = u32::from_le_bytes(head[0..4].try_into().unwrap());
-                let val_hash = u128::from_le_bytes(head[4..20].try_into().unwrap());
-                let cardinality = u64::from_le_bytes(head[20..28].try_into().unwrap());
                 let payload_len = u32::from_le_bytes(head[28..32].try_into().unwrap());
                 let expected_crc = u32::from_le_bytes(head[32..36].try_into().unwrap());
 
@@ -435,67 +436,132 @@ impl BitmapStore {
                     break;
                 }
 
-                scanned.push(ScannedRecord {
-                    a_id,
-                    val_hash,
-                    cardinality,
-                    payload_offset,
-                    payload_len,
-                    expected_crc,
-                    next_pos,
-                });
+                record_count += 1;
+                last_payload = Some((payload_offset, next_pos, expected_crc));
                 pos = next_pos;
             }
 
-            // Verify CRC32 on the final record(s) at the tail to preserve torn-tail truncation
-            let mut valid_len = scanned.len();
-            while valid_len > 0 {
-                let rec = &scanned[valid_len - 1];
-                let payload = &mmap[rec.payload_offset..rec.next_pos];
-                if crc32fast::hash(payload) == rec.expected_crc {
-                    break;
-                }
-                valid_len -= 1;
-            }
+            let tail_clean = pos == mmap_len
+                && last_payload.is_none_or(|(p_off, n_pos, exp_crc)| {
+                    crc32fast::hash(&mmap[p_off..n_pos]) == exp_crc
+                });
 
-            let valid_offset = if valid_len == 0 {
-                FILE_HEADER_LEN as u64
+            if tail_clean {
+                // Fast path: clean file with intact tail CRC. Pre-size `pointers` once and
+                // populate directly without allocating `Vec<ScannedRecord>`.
+                pointers.reserve(record_count);
+                let mut p = FILE_HEADER_LEN;
+                while p < mmap_len {
+                    let head = &mmap[p..p + RECORD_HEADER_LEN];
+                    let a_id = u32::from_le_bytes(head[0..4].try_into().unwrap());
+                    let val_hash = u128::from_le_bytes(head[4..20].try_into().unwrap());
+                    let cardinality = u64::from_le_bytes(head[20..28].try_into().unwrap());
+                    let payload_len = u32::from_le_bytes(head[28..32].try_into().unwrap());
+                    let payload_offset = p + RECORD_HEADER_LEN;
+                    let next_pos = payload_offset + (payload_len as usize);
+
+                    let key = (a_id, val_hash);
+                    if cardinality > 0 {
+                        let new_ptr = BitmapPtr {
+                            offset: payload_offset as u64,
+                            len: payload_len,
+                            cardinality,
+                            slot: 0,
+                        };
+                        let record_bytes = (RECORD_HEADER_LEN as u64) + u64::from(payload_len);
+                        if let Some(old_ptr) = pointers.insert(key, new_ptr) {
+                            let old_record_bytes =
+                                (RECORD_HEADER_LEN as u64) + u64::from(old_ptr.len);
+                            live_bytes = live_bytes.saturating_sub(old_record_bytes);
+                        }
+                        live_bytes += record_bytes;
+                    } else if let Some(old_ptr) = pointers.remove(&key) {
+                        let old_record_bytes = (RECORD_HEADER_LEN as u64) + u64::from(old_ptr.len);
+                        live_bytes = live_bytes.saturating_sub(old_record_bytes);
+                    }
+
+                    p = next_pos;
+                }
+
+                (mmap_len as u64, mmap)
             } else {
-                scanned[valid_len - 1].next_pos as u64
-            };
+                // Recovery path: torn or corrupted tail; collect records up to `pos` and run
+                // backward CRC32 verification before truncating the file.
+                let mut scanned: Vec<ScannedRecord> = Vec::with_capacity(record_count);
+                let mut p = FILE_HEADER_LEN;
+                while p < pos {
+                    let head = &mmap[p..p + RECORD_HEADER_LEN];
+                    let a_id = u32::from_le_bytes(head[0..4].try_into().unwrap());
+                    let val_hash = u128::from_le_bytes(head[4..20].try_into().unwrap());
+                    let cardinality = u64::from_le_bytes(head[20..28].try_into().unwrap());
+                    let payload_len = u32::from_le_bytes(head[28..32].try_into().unwrap());
+                    let expected_crc = u32::from_le_bytes(head[32..36].try_into().unwrap());
+                    let payload_offset = p + RECORD_HEADER_LEN;
+                    let next_pos = payload_offset + (payload_len as usize);
 
-            for rec in &scanned[..valid_len] {
-                let key = (rec.a_id, rec.val_hash);
-                if let Some(old_ptr) = pointers.remove(&key) {
-                    let old_record_bytes = (RECORD_HEADER_LEN as u64) + u64::from(old_ptr.len);
-                    live_bytes = live_bytes.saturating_sub(old_record_bytes);
+                    scanned.push(ScannedRecord {
+                        a_id,
+                        val_hash,
+                        cardinality,
+                        payload_offset,
+                        payload_len,
+                        expected_crc,
+                        next_pos,
+                    });
+                    p = next_pos;
                 }
 
-                if rec.cardinality > 0 {
-                    pointers.insert(
-                        key,
-                        BitmapPtr {
+                let mut valid_len = scanned.len();
+                while valid_len > 0 {
+                    let rec = &scanned[valid_len - 1];
+                    let payload = &mmap[rec.payload_offset..rec.next_pos];
+                    if crc32fast::hash(payload) == rec.expected_crc {
+                        break;
+                    }
+                    valid_len -= 1;
+                }
+
+                let valid_offset = if valid_len == 0 {
+                    FILE_HEADER_LEN as u64
+                } else {
+                    scanned[valid_len - 1].next_pos as u64
+                };
+
+                pointers.reserve(valid_len);
+                for rec in &scanned[..valid_len] {
+                    let key = (rec.a_id, rec.val_hash);
+                    if rec.cardinality > 0 {
+                        let new_ptr = BitmapPtr {
                             offset: rec.payload_offset as u64,
                             len: rec.payload_len,
                             cardinality: rec.cardinality,
                             slot: 0,
-                        },
-                    );
-                    live_bytes += (RECORD_HEADER_LEN as u64) + u64::from(rec.payload_len);
+                        };
+                        let record_bytes = (RECORD_HEADER_LEN as u64) + u64::from(rec.payload_len);
+                        if let Some(old_ptr) = pointers.insert(key, new_ptr) {
+                            let old_record_bytes =
+                                (RECORD_HEADER_LEN as u64) + u64::from(old_ptr.len);
+                            live_bytes = live_bytes.saturating_sub(old_record_bytes);
+                        }
+                        live_bytes += record_bytes;
+                    } else if let Some(old_ptr) = pointers.remove(&key) {
+                        let old_record_bytes = (RECORD_HEADER_LEN as u64) + u64::from(old_ptr.len);
+                        live_bytes = live_bytes.saturating_sub(old_record_bytes);
+                    }
                 }
+
+                let final_mmap = if valid_offset < file_len {
+                    drop(mmap);
+                    file.set_len(valid_offset).map_err(MesoError::Io)?;
+                    file.sync_data().map_err(MesoError::Io)?;
+                    // SAFETY: Previous mapping was dropped before truncating and fsyncing; no other writers mutate this file.
+                    unsafe { MmapOptions::new().map(&file).map_err(MesoError::Io)? }
+                } else {
+                    mmap
+                };
+
+                (valid_offset, final_mmap)
             }
-
-            let final_mmap = if valid_offset < file_len {
-                drop(mmap);
-                file.set_len(valid_offset).map_err(MesoError::Io)?;
-                file.sync_data().map_err(MesoError::Io)?;
-                // SAFETY: Previous mapping was dropped before truncating and fsyncing; no other writers mutate this file.
-                unsafe { MmapOptions::new().map(&file).map_err(MesoError::Io)? }
-            } else {
-                mmap
-            };
-
-            (valid_offset, final_mmap)
         };
 
         let (pointers, verified_bitmaps) = finalize_pointers(pointers)?;
