@@ -44,7 +44,7 @@ use crate::{
     db::{OutputFormat, QueryInput, WorldView},
     error::MesoError,
     executor::{
-        AggKind, ProjectedColumns, ProjectedOutput, Relation, VarId, VarInterner,
+        AggKind, JoinScalar, ProjectedColumns, ProjectedOutput, Relation, VarId, VarInterner,
         anti_join_with_deadline, check_deadline, columns_to_record_batches, compare_values_pred,
         eval_function_clause, hash_join_with_deadline, project_query_columns,
         union_relations_dedup, value_as_entity_id, values_join_equal, values_pred_equal,
@@ -73,39 +73,95 @@ mod tests;
 /// Maximum semi-naive fixed-point iterations permitted per recursive rule stratum before aborting.
 pub const MAX_RULE_ITERATIONS: usize = 10_000;
 const INDEX_PROBE_ROW_THRESHOLD: usize = 4_096;
+const CSR_BUILD_SEED_THRESHOLD: u64 = 4_096;
+const MAX_SEEDED_TC_FRONTIER: usize = 64;
 
-/// Materialized fixed-arity tuple table produced by evaluating a Datalog rule.
+#[derive(Clone)]
+struct LinearTransitivePlan {
+    rule_name: String,
+    base_def: RuleDef,
+    all_defs: Vec<RuleDef>,
+    tc_spec: Option<TransitiveClosureSpec>,
+    arg0_is_ref: bool,
+    arg1_is_ref: bool,
+}
+
+type RuleRows = Vec<Vec<Value>>;
+type SharedRuleRows = Arc<RuleRows>;
+type CachedRuleRows = Arc<parking_lot::Mutex<Option<SharedRuleRows>>>;
+
+#[derive(Clone)]
+enum RuleEvalPlan {
+    Materialized(SharedRuleRows),
+    DemandNonRecursive {
+        defs: Vec<RuleDef>,
+        ref_args: Vec<bool>,
+    },
+    DemandLinearTransitive(Box<LinearTransitivePlan>),
+}
+
+/// Materialized or demand-evaluated fixed-arity tuple table for a Datalog rule.
 #[derive(Clone)]
 struct CompiledRuleTable {
     arity: usize,
-    rows: Vec<Vec<Value>>,
+    plan: RuleEvalPlan,
+    cached_full: CachedRuleRows,
 }
 
 impl CompiledRuleTable {
-    fn to_relation(
-        &self,
-        vars: &[VarId],
-        col_map: &[usize],
-        row_filter: &[(usize, Value)],
-    ) -> Relation {
-        let mut out = Relation::with_capacity(vars.to_vec(), self.rows.len());
-        let mut buf = Vec::with_capacity(vars.len());
-
-        'row_loop: for tuple in &self.rows {
-            for &(col_i, ref expected) in row_filter {
-                if !values_join_equal(&tuple[col_i], expected) {
-                    continue 'row_loop;
-                }
-            }
-            // Check repeated variables inside the same RuleExpr (e.g. `(same ?x ?x)`)
-            buf.clear();
-            for &ci in col_map {
-                buf.push(tuple[ci].clone());
-            }
-            out.push_row_slice(&buf);
+    fn materialized(arity: usize, rows: RuleRows) -> Self {
+        let arc = Arc::new(rows);
+        Self {
+            arity,
+            plan: RuleEvalPlan::Materialized(Arc::clone(&arc)),
+            cached_full: Arc::new(parking_lot::Mutex::new(Some(arc))),
         }
-        out
     }
+
+    fn demand(arity: usize, plan: RuleEvalPlan) -> Self {
+        Self {
+            arity,
+            plan,
+            cached_full: Arc::new(parking_lot::Mutex::new(None)),
+        }
+    }
+
+    fn materialized_rows(&self) -> Option<SharedRuleRows> {
+        if let RuleEvalPlan::Materialized(ref arc) = self.plan {
+            return Some(Arc::clone(arc));
+        }
+        self.cached_full.lock().as_ref().cloned()
+    }
+}
+
+fn rows_to_relation(
+    rows: &[Vec<Value>],
+    vars: &[VarId],
+    col_map: &[usize],
+    row_filter: &[(usize, Value)],
+    dup_checks: &[(usize, usize)],
+) -> Relation {
+    let mut out = Relation::with_capacity(vars.to_vec(), rows.len());
+    let mut buf = Vec::with_capacity(vars.len());
+
+    'row_loop: for tuple in rows {
+        for &(col_i, ref expected) in row_filter {
+            if !values_join_equal(&tuple[col_i], expected) {
+                continue 'row_loop;
+            }
+        }
+        for &(c1, c2) in dup_checks {
+            if !values_join_equal(&tuple[c1], &tuple[c2]) {
+                continue 'row_loop;
+            }
+        }
+        buf.clear();
+        for &ci in col_map {
+            buf.push(tuple[ci].clone());
+        }
+        out.push_row_slice(&buf);
+    }
+    out
 }
 
 type RuleStore = AHashMap<String, CompiledRuleTable>;
@@ -383,9 +439,8 @@ impl<'a> QueryPlanner<'a> {
             for def in &rs.rules {
                 static_rules
                     .entry(def.head.name.clone())
-                    .or_insert_with(|| CompiledRuleTable {
-                        arity: def.head.args.len(),
-                        rows: Vec::new(),
+                    .or_insert_with(|| {
+                        CompiledRuleTable::materialized(def.head.args.len(), Vec::new())
                     });
             }
         }
@@ -3139,10 +3194,15 @@ impl<'a> QueryPlanner<'a> {
             Some(bm)
         };
 
-        let csr = self
-            .view
-            .get_or_build_csr(ref_attr.id, ref_attr.cardinality == Cardinality::Many)?;
-        if csr.num_edges() == 0 {
+        let ref_is_many = ref_attr.cardinality == Cardinality::Many;
+        let csr_opt = if let Some(cached) = self.view.get_cached_csr(ref_attr.id) {
+            Some(cached)
+        } else if seed_bm.len() >= CSR_BUILD_SEED_THRESHOLD {
+            Some(self.view.get_or_build_csr(ref_attr.id, ref_is_many)?)
+        } else {
+            None
+        };
+        if csr_opt.as_ref().is_some_and(|csr| csr.num_edges() == 0) {
             return Ok(Some(Self::finalize_output_batch(
                 query,
                 make_empty_cols(),
@@ -3273,6 +3333,7 @@ impl<'a> QueryPlanner<'a> {
         let ram_eavt_empty = self.view.ram_overlay.eavt.is_empty();
         let mut seed_probed: Vec<ProbedCell<'_>> = Vec::with_capacity(seed_fetches.len());
         let mut other_probed: Vec<ProbedCell<'_>> = Vec::with_capacity(other_fetches.len());
+        let mut nbr_scratch: Vec<EntityId> = Vec::new();
         let mut matched_seen = 0usize;
         let mut emitted = 0usize;
 
@@ -3281,10 +3342,35 @@ impl<'a> QueryPlanner<'a> {
                 check_deadline(deadline)?;
             }
 
-            let neighbors = if seed_is_ref_src {
-                csr.neighbors(u)
+            let neighbors: &[u64] = if let Some(ref csr) = csr_opt {
+                if seed_is_ref_src {
+                    csr.neighbors(u)
+                } else {
+                    csr.rev_neighbors(u)
+                }
             } else {
-                csr.rev_neighbors(u)
+                nbr_scratch.clear();
+                if seed_is_ref_src {
+                    if ref_is_many {
+                        for val in self.view.now_get_many(u, ref_attr.id)? {
+                            if let Value::Ref(target) = val {
+                                nbr_scratch.push(target);
+                            }
+                        }
+                        if nbr_scratch.len() > 1 {
+                            nbr_scratch.sort_unstable();
+                            nbr_scratch.dedup();
+                        }
+                    } else if let Some(Value::Ref(target)) =
+                        self.view.now_get_one(u, ref_attr.id)?
+                    {
+                        nbr_scratch.push(target);
+                    }
+                } else {
+                    self.view
+                        .now_fill_reverse_refs(u, ref_attr.id, &mut nbr_scratch)?;
+                }
+                nbr_scratch.as_slice()
             };
             if neighbors.is_empty() {
                 continue 'seed_loop;
@@ -3651,44 +3737,64 @@ impl<'a> QueryPlanner<'a> {
             let count: u64 = if impossible_arg {
                 0
             } else {
-                let csr = self.view.get_or_build_csr(spec.attr_id, spec.is_many)?;
-                let tc = TcGraphView::new(csr.rank_csr(), &spec);
                 match (arg0, arg1) {
-                    (TcArg::Var(v0), TcArg::Var(v1)) if v0 == v1 => {
-                        let mut c = 0u64;
-                        tc.for_each_reflexive(deadline, |_| {
-                            c += 1;
-                            std::ops::ControlFlow::Continue(())
-                        })?;
-                        c
-                    }
-                    (TcArg::Const(c0), TcArg::Var(_)) => tc
-                        .forward_bfs_from_id(c0, deadline)?
-                        .map_or(0, |vis| count_set_bits(vis.as_slice())),
-                    (TcArg::Var(_), TcArg::Const(c1)) => tc
-                        .backward_bfs_from_id(c1, deadline)?
-                        .map_or(0, |vis| count_set_bits(vis.as_slice())),
-                    (TcArg::Var(_), TcArg::Blank) => tc.count_sources_with_step(deadline)?,
-                    (TcArg::Blank, TcArg::Var(_)) => tc.count_targets_with_step(deadline)?,
-                    (TcArg::Var(v0), TcArg::Var(v1)) => {
-                        let arg_is_0 = agg_arg == v0;
-                        let other_var = if arg_is_0 { v1 } else { v0 };
-                        let with_has_other =
-                            query.with_vars.iter().any(|w| w.as_str() == other_var);
-                        if agg_kind == AggKind::Count && with_has_other {
-                            let mut c = 0u64;
-                            tc.for_each_all_pairs(deadline, |_, _| {
-                                c += 1;
-                                std::ops::ControlFlow::Continue(())
-                            })?;
-                            c
-                        } else if arg_is_0 {
-                            tc.count_sources_with_step(deadline)?
+                    (TcArg::Const(c0), TcArg::Var(_)) => {
+                        if let Some(csr) = self.view.get_cached_csr(spec.attr_id) {
+                            TcGraphView::new(csr.rank_csr(), &spec)
+                                .forward_bfs_from_id(c0, deadline)?
+                                .map_or(0, |vis| count_set_bits(vis.as_slice()))
                         } else {
-                            tc.count_targets_with_step(deadline)?
+                            cold_btree_tc_forward_bfs(self.view, &spec, c0, deadline)?.len() as u64
                         }
                     }
-                    _ => 0,
+                    (TcArg::Var(_), TcArg::Const(c1)) => {
+                        if let Some(csr) = self.view.get_cached_csr(spec.attr_id) {
+                            TcGraphView::new(csr.rank_csr(), &spec)
+                                .backward_bfs_from_id(c1, deadline)?
+                                .map_or(0, |vis| count_set_bits(vis.as_slice()))
+                        } else {
+                            cold_btree_tc_backward_bfs(self.view, &spec, c1, deadline)?.len() as u64
+                        }
+                    }
+                    _ => {
+                        let csr = self.view.get_or_build_csr(spec.attr_id, spec.is_many)?;
+                        let tc = TcGraphView::new(csr.rank_csr(), &spec);
+                        match (arg0, arg1) {
+                            (TcArg::Var(v0), TcArg::Var(v1)) if v0 == v1 => {
+                                let mut c = 0u64;
+                                tc.for_each_reflexive(deadline, |_| {
+                                    c += 1;
+                                    std::ops::ControlFlow::Continue(())
+                                })?;
+                                c
+                            }
+                            (TcArg::Var(_), TcArg::Blank) => {
+                                tc.count_sources_with_step(deadline)?
+                            }
+                            (TcArg::Blank, TcArg::Var(_)) => {
+                                tc.count_targets_with_step(deadline)?
+                            }
+                            (TcArg::Var(v0), TcArg::Var(v1)) => {
+                                let arg_is_0 = agg_arg == v0;
+                                let other_var = if arg_is_0 { v1 } else { v0 };
+                                let with_has_other =
+                                    query.with_vars.iter().any(|w| w.as_str() == other_var);
+                                if agg_kind == AggKind::Count && with_has_other {
+                                    let mut c = 0u64;
+                                    tc.for_each_all_pairs(deadline, |_, _| {
+                                        c += 1;
+                                        std::ops::ControlFlow::Continue(())
+                                    })?;
+                                    c
+                                } else if arg_is_0 {
+                                    tc.count_sources_with_step(deadline)?
+                                } else {
+                                    tc.count_targets_with_step(deadline)?
+                                }
+                            }
+                            _ => 0,
+                        }
+                    }
                 }
             };
 
@@ -3736,9 +3842,6 @@ impl<'a> QueryPlanner<'a> {
             )?));
         }
 
-        let csr = self.view.get_or_build_csr(spec.attr_id, spec.is_many)?;
-        let tc = TcGraphView::new(csr.rank_csr(), &spec);
-
         let init_cap = eff_limit.min(4_096);
         let mut builders: Vec<UInt64Builder> = (0..find_slots.len())
             .map(|_| UInt64Builder::with_capacity(init_cap))
@@ -3767,41 +3870,65 @@ impl<'a> QueryPlanner<'a> {
         };
 
         match (arg0, arg1) {
-            (TcArg::Var(v0), TcArg::Var(v1)) if v0 == v1 => {
-                tc.for_each_reflexive(deadline, |id| emit_pair(id, id))?;
-            }
             (TcArg::Const(c0), TcArg::Var(_)) => {
-                if let Some(vis) = tc.forward_bfs_from_id(c0, deadline)? {
-                    for_each_set_bit(vis.as_slice(), |r| {
-                        emit_pair(c0, tc.rcsr.all_nodes[r as usize])
-                    });
+                if let Some(csr) = self.view.get_cached_csr(spec.attr_id) {
+                    let tc = TcGraphView::new(csr.rank_csr(), &spec);
+                    if let Some(vis) = tc.forward_bfs_from_id(c0, deadline)? {
+                        for_each_set_bit(vis.as_slice(), |r| {
+                            emit_pair(c0, tc.rcsr.all_nodes[r as usize])
+                        });
+                    }
+                } else {
+                    for dst in cold_btree_tc_forward_bfs(self.view, &spec, c0, deadline)? {
+                        if emit_pair(c0, dst).is_break() {
+                            break;
+                        }
+                    }
                 }
             }
             (TcArg::Var(_), TcArg::Const(c1)) => {
-                if let Some(vis) = tc.backward_bfs_from_id(c1, deadline)? {
-                    for_each_set_bit(vis.as_slice(), |r| {
-                        emit_pair(tc.rcsr.all_nodes[r as usize], c1)
-                    });
-                }
-            }
-            (TcArg::Var(_), TcArg::Blank) => {
-                tc.for_each_source_with_step(deadline, |u| emit_pair(u, 0))?;
-            }
-            (TcArg::Blank, TcArg::Var(_)) => {
-                tc.for_each_target_with_step(deadline, |v| emit_pair(0, v))?;
-            }
-            (TcArg::Var(v0), TcArg::Var(v1)) => {
-                let need0 = find_uses_0 || query.with_vars.iter().any(|w| w.as_str() == v0);
-                let need1 = find_uses_1 || query.with_vars.iter().any(|w| w.as_str() == v1);
-                if need0 && !need1 {
-                    tc.for_each_source_with_step(deadline, |u| emit_pair(u, 0))?;
-                } else if !need0 && need1 {
-                    tc.for_each_target_with_step(deadline, |v| emit_pair(0, v))?;
+                if let Some(csr) = self.view.get_cached_csr(spec.attr_id) {
+                    let tc = TcGraphView::new(csr.rank_csr(), &spec);
+                    if let Some(vis) = tc.backward_bfs_from_id(c1, deadline)? {
+                        for_each_set_bit(vis.as_slice(), |r| {
+                            emit_pair(tc.rcsr.all_nodes[r as usize], c1)
+                        });
+                    }
                 } else {
-                    tc.for_each_all_pairs(deadline, emit_pair)?;
+                    for src in cold_btree_tc_backward_bfs(self.view, &spec, c1, deadline)? {
+                        if emit_pair(src, c1).is_break() {
+                            break;
+                        }
+                    }
                 }
             }
-            _ => {}
+            _ => {
+                let csr = self.view.get_or_build_csr(spec.attr_id, spec.is_many)?;
+                let tc = TcGraphView::new(csr.rank_csr(), &spec);
+                match (arg0, arg1) {
+                    (TcArg::Var(v0), TcArg::Var(v1)) if v0 == v1 => {
+                        tc.for_each_reflexive(deadline, |id| emit_pair(id, id))?;
+                    }
+                    (TcArg::Var(_), TcArg::Blank) => {
+                        tc.for_each_source_with_step(deadline, |u| emit_pair(u, 0))?;
+                    }
+                    (TcArg::Blank, TcArg::Var(_)) => {
+                        tc.for_each_target_with_step(deadline, |v| emit_pair(0, v))?;
+                    }
+                    (TcArg::Var(v0), TcArg::Var(v1)) => {
+                        let need0 = find_uses_0 || query.with_vars.iter().any(|w| w.as_str() == v0);
+                        let need1 = find_uses_1 || query.with_vars.iter().any(|w| w.as_str() == v1);
+                        if need0 && !need1 {
+                            tc.for_each_source_with_step(deadline, |u| emit_pair(u, 0))?;
+                        } else if !need0 && need1 {
+                            tc.for_each_target_with_step(deadline, |v| emit_pair(0, v))?;
+                        } else {
+                            tc.for_each_all_pairs(deadline, emit_pair)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
 
         let columns: Vec<ArrayRef> = builders
@@ -4368,7 +4495,9 @@ impl<'a> QueryPlanner<'a> {
                     && let Some(ref attr) = resolved_attr
                     && v_bound_var
                 {
-                    return Ok(Some(if attr.value_type == ValueType::Ref {
+                    return Ok(Some(if attr.is_unique() {
+                        2 // Direct 1-to-1 unique AVET / VAET lookup
+                    } else if attr.value_type == ValueType::Ref {
                         10 // Direct VAET reverse reference index lookup
                     } else {
                         15 // Direct AVET exact lookup
@@ -4399,7 +4528,6 @@ impl<'a> QueryPlanner<'a> {
                         args.len()
                     )));
                 }
-                let n = table.rows.len() as u64;
                 let bound_args = args
                     .iter()
                     .filter(|t| match t {
@@ -4408,12 +4536,21 @@ impl<'a> QueryPlanner<'a> {
                         _ => true,
                     })
                     .count();
-                let cost = if bound_args == args.len() {
-                    (n / 16).max(2)
+                let cost = if let Some(rows) = table.materialized_rows() {
+                    let n = rows.len() as u64;
+                    if bound_args == args.len() {
+                        (n / 16).max(2)
+                    } else if bound_args > 0 {
+                        (n / 4).max(10)
+                    } else {
+                        n.max(20)
+                    }
+                } else if bound_args == args.len() {
+                    8
                 } else if bound_args > 0 {
-                    (n / 4).max(10)
+                    25
                 } else {
-                    n.max(20)
+                    50_000
                 };
                 Ok(Some(cost))
             }
@@ -4522,86 +4659,8 @@ impl<'a> QueryPlanner<'a> {
                 interner,
                 ctx,
             ),
-
             WhereClause::RuleExpr { rule_name, args } => {
-                let table = rules
-                    .get(rule_name)
-                    .ok_or_else(|| MesoError::PlanError(format!("Unknown rule: {rule_name}")))?;
-                if args.len() != table.arity {
-                    return Err(MesoError::PlanError(format!(
-                        "Rule {} arity mismatch: expected {}, got {}",
-                        rule_name,
-                        table.arity,
-                        args.len()
-                    )));
-                }
-
-                let mut rel_vars: Vec<VarId> = Vec::new();
-                let mut col_map: Vec<usize> = Vec::new();
-                let mut dup_checks: Vec<(usize, usize)> = Vec::new();
-                let mut const_filters: Vec<(usize, Value)> = Vec::new();
-
-                for (i, arg) in args.iter().enumerate() {
-                    match arg {
-                        Term::Variable(vname) => {
-                            let vid = interner.get_or_intern(vname)?;
-                            if let Some(first_pos) = rel_vars.iter().position(|&v| v == vid) {
-                                dup_checks.push((col_map[first_pos], i));
-                            } else {
-                                rel_vars.push(vid);
-                                col_map.push(i);
-                            }
-                        }
-                        Term::Blank => {}
-                        other => {
-                            if let Some(val) = literal_term_to_value(other) {
-                                const_filters.push((i, val));
-                            } else {
-                                return Err(MesoError::InvalidQuery(format!(
-                                    "Unsupported rule argument in {rule_name}: {other:?}"
-                                )));
-                            }
-                        }
-                    }
-                }
-
-                if current_rel.is_empty() {
-                    let mut out_vars = current_rel.vars;
-                    for vid in rel_vars {
-                        if !out_vars.contains(&vid) {
-                            out_vars.push(vid);
-                        }
-                    }
-                    return Ok(Relation::empty(out_vars));
-                }
-
-                let mut rule_rel = if dup_checks.is_empty() {
-                    table.to_relation(&rel_vars, &col_map, &const_filters)
-                } else {
-                    let mut out = Relation::with_capacity(rel_vars.clone(), table.rows.len());
-                    let mut buf = Vec::with_capacity(rel_vars.len());
-                    'rows: for tuple in &table.rows {
-                        for &(ci, ref expected) in &const_filters {
-                            if !values_join_equal(&tuple[ci], expected) {
-                                continue 'rows;
-                            }
-                        }
-                        for &(c1, c2) in &dup_checks {
-                            if !values_join_equal(&tuple[c1], &tuple[c2]) {
-                                continue 'rows;
-                            }
-                        }
-                        buf.clear();
-                        for &ci in &col_map {
-                            buf.push(tuple[ci].clone());
-                        }
-                        out.push_row_slice(&buf);
-                    }
-                    out
-                };
-
-                rule_rel = rule_rel.deduplicate();
-                hash_join_with_deadline(&current_rel, &rule_rel, ctx.deadline)
+                self.execute_rule_expr(rule_name, args, current_rel, interner, ctx, rules)
             }
 
             WhereClause::Or {
@@ -6212,13 +6271,7 @@ impl<'a> QueryPlanner<'a> {
             && let Some(attr) = a_const
             && attr.value_type == ValueType::Ref
         {
-            if let Some(csr) = target_view.get_cached_csr(attr.id) {
-                Some(csr)
-            } else if current_rel.rows >= 64 {
-                Some(target_view.get_or_build_csr(attr.id, attr.cardinality == Cardinality::Many)?)
-            } else {
-                None
-            }
+            target_view.get_cached_csr(attr.id)
         } else {
             None
         };
@@ -6781,8 +6834,7 @@ impl<'a> QueryPlanner<'a> {
         ctx: &ExecCtx<'_>,
     ) -> Result<Vec<Vec<Value>>, MesoError> {
         let db_ctx = ctx.db_env.get(spec.src.as_deref())?;
-        let csr = db_ctx.view().get_or_build_csr(spec.attr_id, spec.is_many)?;
-        let tc = TcGraphView::new(csr.rank_csr(), spec);
+        let view = db_ctx.view();
 
         let referenced_by_other_rule = rules_by_name.iter().any(|(other_name, other_defs)| {
             other_name != rname
@@ -6818,9 +6870,18 @@ impl<'a> QueryPlanner<'a> {
                         }
                     }
                     let mut rows = Vec::with_capacity(pairs.len());
-                    for (c0, c1) in pairs {
-                        if tc.is_reachable_id(c0, c1, ctx.deadline)? {
-                            rows.push(vec![Value::Ref(c0), Value::Ref(c1)]);
+                    if let Some(csr) = view.get_cached_csr(spec.attr_id) {
+                        let tc = TcGraphView::new(csr.rank_csr(), spec);
+                        for (c0, c1) in pairs {
+                            if tc.is_reachable_id(c0, c1, ctx.deadline)? {
+                                rows.push(vec![Value::Ref(c0), Value::Ref(c1)]);
+                            }
+                        }
+                    } else {
+                        for (c0, c1) in pairs {
+                            if cold_btree_tc_is_reachable(view, spec, c0, c1, ctx.deadline)? {
+                                rows.push(vec![Value::Ref(c0), Value::Ref(c1)]);
+                            }
                         }
                     }
                     return Ok(rows);
@@ -6838,15 +6899,25 @@ impl<'a> QueryPlanner<'a> {
                     }
                     if consts.len() <= 16 {
                         let mut rows = Vec::new();
-                        for c0 in consts {
-                            if let Some(vis) = tc.forward_bfs_from_id(c0, ctx.deadline)? {
-                                for_each_set_bit(vis.as_slice(), |r| {
-                                    rows.push(vec![
-                                        Value::Ref(c0),
-                                        Value::Ref(tc.rcsr.all_nodes[r as usize]),
-                                    ]);
-                                    std::ops::ControlFlow::Continue(())
-                                });
+                        if let Some(csr) = view.get_cached_csr(spec.attr_id) {
+                            let tc = TcGraphView::new(csr.rank_csr(), spec);
+                            for c0 in consts {
+                                if let Some(vis) = tc.forward_bfs_from_id(c0, ctx.deadline)? {
+                                    for_each_set_bit(vis.as_slice(), |r| {
+                                        rows.push(vec![
+                                            Value::Ref(c0),
+                                            Value::Ref(tc.rcsr.all_nodes[r as usize]),
+                                        ]);
+                                        std::ops::ControlFlow::Continue(())
+                                    });
+                                }
+                            }
+                        } else {
+                            for c0 in consts {
+                                for dst in cold_btree_tc_forward_bfs(view, spec, c0, ctx.deadline)?
+                                {
+                                    rows.push(vec![Value::Ref(c0), Value::Ref(dst)]);
+                                }
                             }
                         }
                         return Ok(rows);
@@ -6865,15 +6936,25 @@ impl<'a> QueryPlanner<'a> {
                     }
                     if consts.len() <= 16 {
                         let mut rows = Vec::new();
-                        for c1 in consts {
-                            if let Some(vis) = tc.backward_bfs_from_id(c1, ctx.deadline)? {
-                                for_each_set_bit(vis.as_slice(), |r| {
-                                    rows.push(vec![
-                                        Value::Ref(tc.rcsr.all_nodes[r as usize]),
-                                        Value::Ref(c1),
-                                    ]);
-                                    std::ops::ControlFlow::Continue(())
-                                });
+                        if let Some(csr) = view.get_cached_csr(spec.attr_id) {
+                            let tc = TcGraphView::new(csr.rank_csr(), spec);
+                            for c1 in consts {
+                                if let Some(vis) = tc.backward_bfs_from_id(c1, ctx.deadline)? {
+                                    for_each_set_bit(vis.as_slice(), |r| {
+                                        rows.push(vec![
+                                            Value::Ref(tc.rcsr.all_nodes[r as usize]),
+                                            Value::Ref(c1),
+                                        ]);
+                                        std::ops::ControlFlow::Continue(())
+                                    });
+                                }
+                            }
+                        } else {
+                            for c1 in consts {
+                                for src in cold_btree_tc_backward_bfs(view, spec, c1, ctx.deadline)?
+                                {
+                                    rows.push(vec![Value::Ref(src), Value::Ref(c1)]);
+                                }
                             }
                         }
                         return Ok(rows);
@@ -6882,6 +6963,8 @@ impl<'a> QueryPlanner<'a> {
             }
         }
 
+        let csr = view.get_or_build_csr(spec.attr_id, spec.is_many)?;
+        let tc = TcGraphView::new(csr.rank_csr(), spec);
         let mut rows = Vec::new();
         tc.for_each_all_pairs(ctx.deadline, |u, v| {
             rows.push(vec![Value::Ref(u), Value::Ref(v)]);
@@ -6890,7 +6973,720 @@ impl<'a> QueryPlanner<'a> {
         Ok(rows)
     }
 
-    /// Stratifies rules via Tarjan's SCC, accelerates binary `Ref` transitive-closure strata via `RankCsr`, and runs semi-naive fixed-point iteration.
+    fn execute_rule_expr(
+        &self,
+        rule_name: &str,
+        args: &[Term],
+        current_rel: Relation,
+        interner: &mut VarInterner,
+        ctx: &ExecCtx<'_>,
+        rules: &RuleStore,
+    ) -> Result<Relation, MesoError> {
+        let table = rules
+            .get(rule_name)
+            .ok_or_else(|| MesoError::PlanError(format!("Unknown rule: {rule_name}")))?;
+        if args.len() != table.arity {
+            return Err(MesoError::PlanError(format!(
+                "Rule {} arity mismatch: expected {}, got {}",
+                rule_name,
+                table.arity,
+                args.len()
+            )));
+        }
+
+        let mut rel_vars: Vec<VarId> = Vec::new();
+        let mut col_map: Vec<usize> = Vec::new();
+        let mut dup_checks: Vec<(usize, usize)> = Vec::new();
+        let mut const_filters: Vec<(usize, Value)> = Vec::new();
+
+        for (i, arg) in args.iter().enumerate() {
+            match arg {
+                Term::Variable(vname) => {
+                    let vid = interner.get_or_intern(vname)?;
+                    if let Some(first_pos) = rel_vars.iter().position(|&v| v == vid) {
+                        dup_checks.push((col_map[first_pos], i));
+                    } else {
+                        rel_vars.push(vid);
+                        col_map.push(i);
+                    }
+                }
+                Term::Blank => {}
+                other => {
+                    if let Some(val) = literal_term_to_value(other) {
+                        const_filters.push((i, val));
+                    } else {
+                        return Err(MesoError::InvalidQuery(format!(
+                            "Unsupported rule argument in {rule_name}: {other:?}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        if current_rel.is_empty() {
+            let mut out_vars = current_rel.vars;
+            for vid in rel_vars {
+                if !out_vars.contains(&vid) {
+                    out_vars.push(vid);
+                }
+            }
+            return Ok(Relation::empty(out_vars));
+        }
+
+        let join_rows = |rows: &[Vec<Value>]| -> Result<Relation, MesoError> {
+            let rule_rel = rows_to_relation(rows, &rel_vars, &col_map, &const_filters, &dup_checks)
+                .deduplicate();
+            hash_join_with_deadline(&current_rel, &rule_rel, ctx.deadline)
+        };
+
+        if let Some(rows_arc) = table.materialized_rows() {
+            return join_rows(&rows_arc);
+        }
+
+        match &table.plan {
+            RuleEvalPlan::Materialized(rows) => join_rows(rows),
+            RuleEvalPlan::DemandNonRecursive { defs, ref_args } => {
+                let mut bound_specs: Vec<(usize, BoundRuleArg<'_>)> = Vec::new();
+                for (i, arg) in args.iter().enumerate() {
+                    if let Some((_, val)) = const_filters.iter().find(|&&(ci, _)| ci == i) {
+                        bound_specs.push((i, BoundRuleArg::Const(val)));
+                    } else if let Term::Variable(vname) = arg
+                        && let Some(ci) = interner
+                            .lookup(vname)
+                            .and_then(|vid| current_rel.col_index(vid))
+                    {
+                        bound_specs.push((i, BoundRuleArg::RelCol(ci)));
+                    }
+                }
+
+                if !bound_specs.is_empty() && current_rel.rows <= INDEX_PROBE_ROW_THRESHOLD {
+                    let rows = self.eval_seeded_non_recursive(
+                        defs,
+                        ref_args,
+                        &bound_specs,
+                        &current_rel,
+                        ctx,
+                        rules,
+                    )?;
+                    join_rows(&rows)
+                } else {
+                    let rows_arc = self.get_or_materialize_full_rule(table, ctx, rules)?;
+                    join_rows(&rows_arc)
+                }
+            }
+            RuleEvalPlan::DemandLinearTransitive(plan) => {
+                let seed0 = extract_binary_arg_seeds(
+                    &args[0],
+                    plan.arg0_is_ref,
+                    &current_rel,
+                    interner,
+                    MAX_SEEDED_TC_FRONTIER,
+                );
+                let seed1 = extract_binary_arg_seeds(
+                    &args[1],
+                    plan.arg1_is_ref,
+                    &current_rel,
+                    interner,
+                    MAX_SEEDED_TC_FRONTIER,
+                );
+
+                if matches!(seed0, SeededArgState::Empty) || matches!(seed1, SeededArgState::Empty)
+                {
+                    return join_rows(&[]);
+                }
+
+                match (seed0, seed1) {
+                    (SeededArgState::Seeds(s0), SeededArgState::Seeds(s1)) => {
+                        if ctx.use_now_indexes
+                            && let Some(ref spec) = plan.tc_spec
+                            && s0.len().saturating_mul(s1.len()) <= 16
+                        {
+                            let db_ctx = ctx.db_env.get(spec.src.as_deref())?;
+                            let view = db_ctx.view();
+                            let mut rows = Vec::new();
+                            if let Some(csr) = view.get_cached_csr(spec.attr_id) {
+                                let tc = TcGraphView::new(csr.rank_csr(), spec);
+                                for v0 in &s0 {
+                                    let Some(c0) = value_as_entity_id(v0) else {
+                                        continue;
+                                    };
+                                    for v1 in &s1 {
+                                        let Some(c1) = value_as_entity_id(v1) else {
+                                            continue;
+                                        };
+                                        if tc.is_reachable_id(c0, c1, ctx.deadline)? {
+                                            rows.push(vec![Value::Ref(c0), Value::Ref(c1)]);
+                                        }
+                                    }
+                                }
+                            } else {
+                                for v0 in &s0 {
+                                    let Some(c0) = value_as_entity_id(v0) else {
+                                        continue;
+                                    };
+                                    for v1 in &s1 {
+                                        let Some(c1) = value_as_entity_id(v1) else {
+                                            continue;
+                                        };
+                                        if cold_btree_tc_is_reachable(
+                                            view,
+                                            spec,
+                                            c0,
+                                            c1,
+                                            ctx.deadline,
+                                        )? {
+                                            rows.push(vec![Value::Ref(c0), Value::Ref(c1)]);
+                                        }
+                                    }
+                                }
+                            }
+                            return join_rows(&rows);
+                        }
+
+                        let rows = if s0.len() <= s1.len() {
+                            self.eval_seeded_linear_transitive(plan, &s0, true, ctx, rules)?
+                        } else {
+                            self.eval_seeded_linear_transitive(plan, &s1, false, ctx, rules)?
+                        };
+                        join_rows(&rows)
+                    }
+                    (SeededArgState::Seeds(s0), _) => {
+                        let rows =
+                            self.eval_seeded_linear_transitive(plan, &s0, true, ctx, rules)?;
+                        join_rows(&rows)
+                    }
+                    (_, SeededArgState::Seeds(s1)) => {
+                        let rows =
+                            self.eval_seeded_linear_transitive(plan, &s1, false, ctx, rules)?;
+                        join_rows(&rows)
+                    }
+                    _ => {
+                        let rows_arc = self.get_or_materialize_full_rule(table, ctx, rules)?;
+                        join_rows(&rows_arc)
+                    }
+                }
+            }
+        }
+    }
+
+    fn eval_seeded_non_recursive(
+        &self,
+        defs: &[RuleDef],
+        ref_args: &[bool],
+        bound_args: &[(usize, BoundRuleArg<'_>)],
+        current_rel: &Relation,
+        ctx: &ExecCtx<'_>,
+        rules: &RuleStore,
+    ) -> Result<Vec<Vec<Value>>, MesoError> {
+        let k = bound_args.len();
+        let mut seen_seeds: AHashSet<Vec<JoinScalar>> = AHashSet::with_capacity(current_rel.rows);
+        let mut seed_rows: Vec<Vec<Value>> = Vec::with_capacity(current_rel.rows);
+
+        'outer_row: for r in 0..current_rel.rows {
+            let row = current_rel.row(r);
+            let mut vals = Vec::with_capacity(k);
+            let mut key = Vec::with_capacity(k);
+            for &(arg_pos, src) in bound_args {
+                let raw = match src {
+                    BoundRuleArg::Const(v) => v,
+                    BoundRuleArg::RelCol(ci) => &row[ci],
+                };
+                let norm = if ref_args.get(arg_pos).copied().unwrap_or(false) {
+                    let Some(eid) = value_as_entity_id(raw) else {
+                        continue 'outer_row;
+                    };
+                    Value::Ref(eid)
+                } else {
+                    raw.clone()
+                };
+                key.push(JoinScalar::from_value(&norm));
+                vals.push(norm);
+            }
+            if seen_seeds.insert(key) {
+                seed_rows.push(vals);
+            }
+        }
+
+        if seed_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut total_seen: AHashSet<Vec<Value>> = AHashSet::new();
+        let mut out_tuples: Vec<Vec<Value>> = Vec::new();
+
+        for def in defs {
+            check_deadline(ctx.deadline)?;
+
+            let mut sub_interner = VarInterner::new();
+            let mut seed_vars = Vec::with_capacity(k);
+            for &(arg_pos, _) in bound_args {
+                seed_vars.push(sub_interner.get_or_intern(&def.head.args[arg_pos])?);
+            }
+            let mut seed_rel = Relation::with_capacity(seed_vars, seed_rows.len());
+            for srow in &seed_rows {
+                seed_rel.push_row_slice(srow);
+            }
+
+            let body_rel =
+                self.eval_clauses(&def.body, seed_rel, &mut sub_interner, ctx, rules, &[])?;
+
+            let mut head_col_indices = Vec::with_capacity(def.head.args.len());
+            for arg in &def.head.args {
+                let vid = sub_interner.lookup(arg).ok_or_else(|| {
+                    MesoError::PlanError(format!(
+                        "Unbound variable {} in rule {}",
+                        arg, def.head.name
+                    ))
+                })?;
+                let ci = body_rel.col_index(vid).ok_or_else(|| {
+                    MesoError::PlanError(format!(
+                        "Unbound variable {} in rule {}",
+                        arg, def.head.name
+                    ))
+                })?;
+                head_col_indices.push(ci);
+            }
+
+            for br in 0..body_rel.rows {
+                let brow = body_rel.row(br);
+                let mut tuple = Vec::with_capacity(head_col_indices.len());
+                for &ci in &head_col_indices {
+                    tuple.push(brow[ci].clone());
+                }
+                if total_seen.insert(tuple.clone()) {
+                    out_tuples.push(tuple);
+                }
+            }
+        }
+
+        Ok(out_tuples)
+    }
+
+    fn eval_seeded_linear_transitive(
+        &self,
+        plan: &LinearTransitivePlan,
+        seeds: &[Value],
+        forward: bool,
+        ctx: &ExecCtx<'_>,
+        rules: &RuleStore,
+    ) -> Result<Vec<Vec<Value>>, MesoError> {
+        if seeds.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Fast Sub-Path: single-Ref transitive closure over warm RankCsr or cold B+Tree walk.
+        if ctx.use_now_indexes
+            && let Some(ref spec) = plan.tc_spec
+        {
+            let db_ctx = ctx.db_env.get(spec.src.as_deref())?;
+            let view = db_ctx.view();
+            let mut out = Vec::new();
+
+            if let Some(csr) = view.get_cached_csr(spec.attr_id) {
+                let tc = TcGraphView::new(csr.rank_csr(), spec);
+                for seed_val in seeds {
+                    let Some(id) = value_as_entity_id(seed_val) else {
+                        continue;
+                    };
+                    if forward {
+                        if let Some(vis) = tc.forward_bfs_from_id(id, ctx.deadline)? {
+                            for_each_set_bit(vis.as_slice(), |r| {
+                                out.push(vec![
+                                    Value::Ref(id),
+                                    Value::Ref(tc.rcsr.all_nodes[r as usize]),
+                                ]);
+                                std::ops::ControlFlow::Continue(())
+                            });
+                        }
+                    } else if let Some(vis) = tc.backward_bfs_from_id(id, ctx.deadline)? {
+                        for_each_set_bit(vis.as_slice(), |r| {
+                            out.push(vec![
+                                Value::Ref(tc.rcsr.all_nodes[r as usize]),
+                                Value::Ref(id),
+                            ]);
+                            std::ops::ControlFlow::Continue(())
+                        });
+                    }
+                }
+            } else {
+                for seed_val in seeds {
+                    let Some(id) = value_as_entity_id(seed_val) else {
+                        continue;
+                    };
+                    if forward {
+                        for dst in cold_btree_tc_forward_bfs(view, spec, id, ctx.deadline)? {
+                            out.push(vec![Value::Ref(id), Value::Ref(dst)]);
+                        }
+                    } else {
+                        for src in cold_btree_tc_backward_bfs(view, spec, id, ctx.deadline)? {
+                            out.push(vec![Value::Ref(src), Value::Ref(id)]);
+                        }
+                    }
+                }
+            }
+
+            return Ok(out);
+        }
+
+        // General 64-bit bitmask multi-source 1+-hop BFS over arbitrary multi-clause base step B.
+        debug_assert!(seeds.len() <= MAX_SEEDED_TC_FRONTIER);
+        let mut reached: AHashMap<JoinScalar, (Value, u64)> = AHashMap::new();
+        let mut expanded: AHashMap<JoinScalar, u64> = AHashMap::with_capacity(seeds.len() * 4);
+        let mut frontier: Vec<(Value, u64)> = Vec::with_capacity(seeds.len());
+
+        for (idx, s_val) in seeds.iter().enumerate() {
+            let bit = 1u64 << idx;
+            expanded.insert(JoinScalar::from_value(s_val), bit);
+            frontier.push((s_val.clone(), bit));
+        }
+
+        let (in_arg_idx, out_arg_idx, out_is_ref) = if forward {
+            (0, 1, plan.arg1_is_ref)
+        } else {
+            (1, 0, plan.arg0_is_ref)
+        };
+
+        let mut iter = 0usize;
+        while !frontier.is_empty() {
+            check_deadline(ctx.deadline)?;
+            if iter >= MAX_RULE_ITERATIONS {
+                return Err(MesoError::PlanError(format!(
+                    "Recursive rule exceeded MAX_RULE_ITERATIONS ({MAX_RULE_ITERATIONS})"
+                )));
+            }
+            iter += 1;
+
+            let mut frontier_masks: AHashMap<JoinScalar, u64> =
+                AHashMap::with_capacity(frontier.len());
+            let mut sub_interner = VarInterner::new();
+            let v_in = sub_interner.get_or_intern(&plan.base_def.head.args[in_arg_idx])?;
+            let v_out = sub_interner.get_or_intern(&plan.base_def.head.args[out_arg_idx])?;
+            let mut seed_rel = Relation::with_capacity(vec![v_in], frontier.len());
+
+            for (val, mask) in frontier {
+                frontier_masks.insert(JoinScalar::from_value(&val), mask);
+                seed_rel.push_row_slice(std::slice::from_ref(&val));
+            }
+
+            let step_rel = self.eval_clauses(
+                &plan.base_def.body,
+                seed_rel,
+                &mut sub_interner,
+                ctx,
+                rules,
+                &[],
+            )?;
+
+            let ci_in = step_rel.col_index(v_in).ok_or_else(|| {
+                MesoError::PlanError(format!(
+                    "Unbound variable {} in rule {}",
+                    plan.base_def.head.args[in_arg_idx], plan.rule_name
+                ))
+            })?;
+            let ci_out = step_rel.col_index(v_out).ok_or_else(|| {
+                MesoError::PlanError(format!(
+                    "Unbound variable {} in rule {}",
+                    plan.base_def.head.args[out_arg_idx], plan.rule_name
+                ))
+            })?;
+
+            if step_rel.is_empty() {
+                break;
+            }
+
+            let mut next_wave: AHashMap<JoinScalar, (Value, u64)> = AHashMap::new();
+            for r in 0..step_rel.rows {
+                let row = step_rel.row(r);
+                let in_key = JoinScalar::from_value(&row[ci_in]);
+                let Some(&in_mask) = frontier_masks.get(&in_key) else {
+                    continue;
+                };
+                if in_mask == 0 {
+                    continue;
+                }
+
+                let out_val = if out_is_ref {
+                    let Some(eid) = value_as_entity_id(&row[ci_out]) else {
+                        continue;
+                    };
+                    Value::Ref(eid)
+                } else {
+                    row[ci_out].clone()
+                };
+                let out_key = JoinScalar::from_value(&out_val);
+
+                reached
+                    .entry(out_key.clone())
+                    .and_modify(|(_, m)| *m |= in_mask)
+                    .or_insert_with(|| (out_val.clone(), in_mask));
+
+                let exp_entry = expanded.entry(out_key.clone()).or_insert(0);
+                let new_bits = in_mask & !*exp_entry;
+                if new_bits != 0 {
+                    *exp_entry |= new_bits;
+                    next_wave
+                        .entry(out_key)
+                        .and_modify(|(_, m)| *m |= new_bits)
+                        .or_insert((out_val, new_bits));
+                }
+            }
+
+            frontier = next_wave.into_values().collect();
+        }
+
+        let mut out = Vec::with_capacity(reached.len());
+        for (other_val, mut mask) in reached.into_values() {
+            while mask != 0 {
+                let bit_idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if forward {
+                    out.push(vec![seeds[bit_idx].clone(), other_val.clone()]);
+                } else {
+                    out.push(vec![other_val.clone(), seeds[bit_idx].clone()]);
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    fn get_or_materialize_full_rule(
+        &self,
+        table: &CompiledRuleTable,
+        ctx: &ExecCtx<'_>,
+        rules: &RuleStore,
+    ) -> Result<Arc<Vec<Vec<Value>>>, MesoError> {
+        if let Some(existing) = table.materialized_rows() {
+            return Ok(existing);
+        }
+
+        let computed = match &table.plan {
+            RuleEvalPlan::Materialized(arc) => Arc::clone(arc),
+            RuleEvalPlan::DemandNonRecursive { defs, .. } => {
+                let mut seen: AHashSet<Vec<Value>> = AHashSet::new();
+                let mut out = Vec::new();
+                for def in defs {
+                    check_deadline(ctx.deadline)?;
+                    for tuple in self.eval_rule_def_once(def, rules, ctx)? {
+                        if seen.insert(tuple.clone()) {
+                            out.push(tuple);
+                        }
+                    }
+                }
+                Arc::new(out)
+            }
+            RuleEvalPlan::DemandLinearTransitive(plan) => {
+                if ctx.use_now_indexes
+                    && let Some(ref spec) = plan.tc_spec
+                {
+                    let db_ctx = ctx.db_env.get(spec.src.as_deref())?;
+                    let csr = db_ctx.view().get_or_build_csr(spec.attr_id, spec.is_many)?;
+                    let tc = TcGraphView::new(csr.rank_csr(), spec);
+                    let mut rows = Vec::new();
+                    tc.for_each_all_pairs(ctx.deadline, |u, v| {
+                        rows.push(vec![Value::Ref(u), Value::Ref(v)]);
+                        std::ops::ControlFlow::Continue(())
+                    })?;
+                    Arc::new(rows)
+                } else {
+                    let def_refs: Vec<&RuleDef> = plan.all_defs.iter().collect();
+                    let mut local_map: AHashMap<String, Vec<&RuleDef>> = AHashMap::with_capacity(1);
+                    local_map.insert(plan.rule_name.clone(), def_refs);
+                    let mut rows_map = self.run_semi_naive_stratum(
+                        std::slice::from_ref(&plan.rule_name),
+                        &local_map,
+                        rules,
+                        ctx,
+                    )?;
+                    Arc::new(rows_map.remove(&plan.rule_name).unwrap_or_default())
+                }
+            }
+        };
+
+        let mut guard = table.cached_full.lock();
+        if let Some(ref already) = *guard {
+            return Ok(Arc::clone(already));
+        }
+        *guard = Some(Arc::clone(&computed));
+        Ok(computed)
+    }
+
+    fn run_semi_naive_stratum(
+        &self,
+        stratum: &[String],
+        rules_by_name: &AHashMap<String, Vec<&RuleDef>>,
+        completed_store: &RuleStore,
+        ctx: &ExecCtx<'_>,
+    ) -> Result<AHashMap<String, Vec<Vec<Value>>>, MesoError> {
+        let stratum_set: AHashSet<&str> = stratum.iter().map(String::as_str).collect();
+
+        let mut total_sets: AHashMap<String, AHashSet<Vec<Value>>> = AHashMap::new();
+        let mut total_rows: AHashMap<String, Vec<Vec<Value>>> = AHashMap::new();
+        let mut delta_rows: AHashMap<String, Vec<Vec<Value>>> = AHashMap::new();
+
+        for rname in stratum {
+            check_deadline(ctx.deadline)?;
+
+            total_sets.insert(rname.clone(), AHashSet::new());
+            total_rows.insert(rname.clone(), Vec::new());
+            delta_rows.insert(rname.clone(), Vec::new());
+        }
+
+        // 1. Evaluate base rule definitions (those that do NOT reference any rule in `stratum_set`)
+        for rname in stratum {
+            check_deadline(ctx.deadline)?;
+
+            let defs = &rules_by_name[rname];
+            for def in defs {
+                if count_stratum_rule_calls(&def.body, &stratum_set) > 0 {
+                    continue;
+                }
+
+                let derived = self.eval_rule_def_once(def, completed_store, ctx)?;
+
+                let t_set = total_sets.get_mut(rname).unwrap();
+                let t_vec = total_rows.get_mut(rname).unwrap();
+                let d_vec = delta_rows.get_mut(rname).unwrap();
+
+                for tuple in derived {
+                    if t_set.insert(tuple.clone()) {
+                        t_vec.push(tuple.clone());
+                        d_vec.push(tuple);
+                    }
+                }
+            }
+        }
+
+        // 2. Semi-Naive Iterative Fixed-Point Loop for recursive definitions in this stratum
+        let has_recursive_defs = stratum.iter().any(|rname| {
+            rules_by_name[rname]
+                .iter()
+                .any(|def| count_stratum_rule_calls(&def.body, &stratum_set) > 0)
+        });
+
+        if has_recursive_defs {
+            let mut iter = 0usize;
+            loop {
+                check_deadline(ctx.deadline)?;
+
+                if delta_rows.values().all(Vec::is_empty) {
+                    break;
+                }
+                if iter >= MAX_RULE_ITERATIONS {
+                    return Err(MesoError::PlanError(format!(
+                        "Recursive rule exceeded MAX_RULE_ITERATIONS ({MAX_RULE_ITERATIONS})"
+                    )));
+                }
+                iter += 1;
+
+                let mut next_deltas: AHashMap<String, Vec<Vec<Value>>> =
+                    stratum.iter().map(|n| (n.clone(), Vec::new())).collect();
+
+                for rname in stratum {
+                    let defs = &rules_by_name[rname];
+                    for def in defs {
+                        let call_positions =
+                            top_level_stratum_call_indices(&def.body, &stratum_set);
+
+                        if call_positions.is_empty() {
+                            let mut env = completed_store.clone();
+                            for sname in stratum {
+                                env.insert(
+                                    sname.clone(),
+                                    CompiledRuleTable::materialized(
+                                        rules_by_name[sname][0].head.args.len(),
+                                        total_rows[sname].clone(),
+                                    ),
+                                );
+                            }
+                            let derived = self.eval_rule_def_once(def, &env, ctx)?;
+                            let t_set = total_sets.get(rname).unwrap();
+                            let nd = next_deltas.get_mut(rname).unwrap();
+                            for tuple in derived {
+                                if !t_set.contains(&tuple) {
+                                    nd.push(tuple);
+                                }
+                            }
+                        } else {
+                            for &focus_clause_idx in &call_positions {
+                                let WhereClause::RuleExpr {
+                                    rule_name: ref focus_rule,
+                                    ..
+                                } = def.body[focus_clause_idx]
+                                else {
+                                    continue;
+                                };
+                                if delta_rows[focus_rule].is_empty() {
+                                    continue;
+                                }
+
+                                let mut env = completed_store.clone();
+                                for sname in stratum {
+                                    env.insert(
+                                        sname.clone(),
+                                        CompiledRuleTable::materialized(
+                                            rules_by_name[sname][0].head.args.len(),
+                                            total_rows[sname].clone(),
+                                        ),
+                                    );
+                                }
+
+                                let delta_key = format!("__delta_{focus_rule}_{focus_clause_idx}");
+                                env.insert(
+                                    delta_key.clone(),
+                                    CompiledRuleTable::materialized(
+                                        rules_by_name[focus_rule][0].head.args.len(),
+                                        delta_rows[focus_rule].clone(),
+                                    ),
+                                );
+
+                                let mut rewritten_body = def.body.clone();
+                                if let WhereClause::RuleExpr { rule_name, .. } =
+                                    &mut rewritten_body[focus_clause_idx]
+                                {
+                                    *rule_name = delta_key;
+                                }
+                                let rewritten_def = RuleDef {
+                                    head: def.head.clone(),
+                                    body: rewritten_body,
+                                };
+
+                                let derived = self.eval_rule_def_once(&rewritten_def, &env, ctx)?;
+
+                                let t_set = total_sets.get(rname).unwrap();
+                                let nd = next_deltas.get_mut(rname).unwrap();
+                                for tuple in derived {
+                                    if !t_set.contains(&tuple) {
+                                        nd.push(tuple);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for sname in stratum {
+                    let incoming = next_deltas.remove(sname).unwrap_or_default();
+                    let t_set = total_sets.get_mut(sname).unwrap();
+                    let t_vec = total_rows.get_mut(sname).unwrap();
+                    let mut dedup_delta = Vec::new();
+
+                    for tuple in incoming {
+                        if t_set.insert(tuple.clone()) {
+                            t_vec.push(tuple.clone());
+                            dedup_delta.push(tuple);
+                        }
+                    }
+                    delta_rows.insert(sname.clone(), dedup_delta);
+                }
+            }
+        }
+
+        Ok(total_rows)
+    }
+
+    /// Stratifies rules via Tarjan's SCC, prunes unreferenced strata, prepares demand-driven
+    /// non-recursive and linear transitive plans, and evaluates remaining recursive strata via semi-naive iteration.
     fn evaluate_ruleset(
         &self,
         ruleset: &RuleSet,
@@ -6930,204 +7726,126 @@ impl<'a> QueryPlanner<'a> {
             }
         }
 
+        let needed_rules: Option<AHashSet<String>> = outer_where.map(|clauses| {
+            let mut needed = AHashSet::new();
+            let mut stack = Vec::new();
+            for rname in &rule_order {
+                let mut sites = Vec::new();
+                if !collect_rule_call_sites(clauses, rname, &mut sites) || !sites.is_empty() {
+                    needed.insert(rname.clone());
+                    stack.push(rname.clone());
+                }
+            }
+
+            let mut mark_all = false;
+            while let Some(cur) = stack.pop() {
+                if let Some(defs) = rules_by_name.get(&cur) {
+                    for def in defs {
+                        if clauses_contain_subquery(&def.body) {
+                            mark_all = true;
+                            break;
+                        }
+                        let mut refs = Vec::new();
+                        collect_referenced_rules(&def.body, &mut refs);
+                        for dep in refs {
+                            if rules_by_name.contains_key(&dep) && needed.insert(dep.clone()) {
+                                stack.push(dep);
+                            }
+                        }
+                    }
+                }
+                if mark_all {
+                    break;
+                }
+            }
+
+            if mark_all {
+                rule_order.iter().cloned().collect()
+            } else {
+                needed
+            }
+        });
+
         // Compute topological SCC strata so non-recursive / lower-stratum rules complete
         // before higher strata (including stratified `not` over rules).
         let strata = compute_rule_strata(&rule_order, &rules_by_name);
         let mut completed_store: RuleStore = AHashMap::with_capacity(rules_by_name.len());
 
         for stratum in strata {
-            if ctx.use_now_indexes
-                && stratum.len() == 1
-                && let Some(rname) = stratum.first()
-                && let Some(defs) = rules_by_name.get(rname)
-                && let Some(spec) = detect_transitive_closure_rule(rname, defs, |src_opt| {
-                    ctx.db_env
-                        .get(src_opt)
-                        .ok()
-                        .map(|db| db.active_schema.as_ref())
-                })
+            if let Some(ref needed) = needed_rules
+                && !stratum.iter().any(|r| needed.contains(r))
             {
-                let rows = Self::eval_tc_stratum(rname, &spec, &rules_by_name, outer_where, ctx)?;
-                completed_store.insert(rname.clone(), CompiledRuleTable { arity: 2, rows });
+                for sname in stratum {
+                    let arity = rules_by_name[&sname][0].head.args.len();
+                    completed_store
+                        .insert(sname, CompiledRuleTable::materialized(arity, Vec::new()));
+                }
                 continue;
             }
 
-            let stratum_set: AHashSet<&str> = stratum.iter().map(String::as_str).collect();
-
-            let mut total_sets: AHashMap<String, AHashSet<Vec<Value>>> = AHashMap::new();
-            let mut total_rows: AHashMap<String, Vec<Vec<Value>>> = AHashMap::new();
-            let mut delta_rows: AHashMap<String, Vec<Vec<Value>>> = AHashMap::new();
-
-            for rname in &stratum {
-                check_deadline(ctx.deadline)?;
-
-                total_sets.insert(rname.clone(), AHashSet::new());
-                total_rows.insert(rname.clone(), Vec::new());
-                delta_rows.insert(rname.clone(), Vec::new());
-            }
-
-            // 1. Evaluate base rule definitions (those that do NOT reference any rule in `stratum_set`)
-            for rname in &stratum {
-                check_deadline(ctx.deadline)?;
-
-                let defs = &rules_by_name[rname];
-                for def in defs {
-                    let stratum_calls = count_stratum_rule_calls(&def.body, &stratum_set);
-                    if stratum_calls > 0 {
-                        continue;
-                    }
-
-                    let derived = self.eval_rule_def_once(def, &completed_store, ctx)?;
-
-                    let t_set = total_sets.get_mut(rname).unwrap();
-                    let t_vec = total_rows.get_mut(rname).unwrap();
-                    let d_vec = delta_rows.get_mut(rname).unwrap();
-
-                    for tuple in derived {
-                        if t_set.insert(tuple.clone()) {
-                            t_vec.push(tuple.clone());
-                            d_vec.push(tuple);
-                        }
-                    }
-                }
-            }
-
-            // 2. Semi-Naive Iterative Fixed-Point Loop for recursive definitions in this stratum
-            let has_recursive_defs = stratum.iter().any(|rname| {
-                rules_by_name[rname]
+            if stratum.len() == 1
+                && let Some(rname) = stratum.first()
+                && let Some(defs) = rules_by_name.get(rname)
+            {
+                let arity = defs[0].head.args.len();
+                let single_set: AHashSet<&str> = AHashSet::from([rname.as_str()]);
+                let is_non_recursive = defs
                     .iter()
-                    .any(|def| count_stratum_rule_calls(&def.body, &stratum_set) > 0)
-            });
+                    .all(|d| count_stratum_rule_calls(&d.body, &single_set) == 0);
 
-            if has_recursive_defs {
-                let mut iter = 0usize;
-                loop {
-                    check_deadline(ctx.deadline)?;
+                if is_non_recursive
+                    && arity > 0
+                    && defs.iter().all(|d| rule_def_eligible_for_demand(d))
+                {
+                    let ref_args = infer_rule_ref_args(defs, &completed_store, ctx);
+                    let owned_defs = defs.iter().map(|d| (*d).clone()).collect();
+                    completed_store.insert(
+                        rname.clone(),
+                        CompiledRuleTable::demand(
+                            arity,
+                            RuleEvalPlan::DemandNonRecursive {
+                                defs: owned_defs,
+                                ref_args,
+                            },
+                        ),
+                    );
+                    continue;
+                }
 
-                    if delta_rows.values().all(Vec::is_empty) {
-                        break;
-                    }
-                    if iter >= MAX_RULE_ITERATIONS {
-                        return Err(MesoError::PlanError(format!(
-                            "Recursive rule exceeded MAX_RULE_ITERATIONS ({MAX_RULE_ITERATIONS})"
-                        )));
-                    }
-                    iter += 1;
+                if let Some(plan) =
+                    detect_linear_transitive_rule(rname, defs, &completed_store, ctx)
+                {
+                    completed_store.insert(
+                        rname.clone(),
+                        CompiledRuleTable::demand(
+                            2,
+                            RuleEvalPlan::DemandLinearTransitive(Box::new(plan)),
+                        ),
+                    );
+                    continue;
+                }
 
-                    let mut next_deltas: AHashMap<String, Vec<Vec<Value>>> =
-                        stratum.iter().map(|n| (n.clone(), Vec::new())).collect();
-
-                    for rname in &stratum {
-                        let defs = &rules_by_name[rname];
-                        for def in defs {
-                            let call_positions =
-                                top_level_stratum_call_indices(&def.body, &stratum_set);
-
-                            if call_positions.is_empty() {
-                                // Stratum call is nested inside `Or`; evaluate with current `total_rows`
-                                let mut env = completed_store.clone();
-                                for sname in &stratum {
-                                    env.insert(
-                                        sname.clone(),
-                                        CompiledRuleTable {
-                                            arity: rules_by_name[sname][0].head.args.len(),
-                                            rows: total_rows[sname].clone(),
-                                        },
-                                    );
-                                }
-                                let derived = self.eval_rule_def_once(def, &env, ctx)?;
-                                let t_set = total_sets.get(rname).unwrap();
-                                let nd = next_deltas.get_mut(rname).unwrap();
-                                for tuple in derived {
-                                    if !t_set.contains(&tuple) {
-                                        nd.push(tuple);
-                                    }
-                                }
-                            } else {
-                                // Standard Semi-Naive: for each top-level stratum call `k`,
-                                // substitute `delta_rows` at `call_positions[k]` and `total_rows` elsewhere!
-                                for &focus_clause_idx in &call_positions {
-                                    let WhereClause::RuleExpr {
-                                        rule_name: ref focus_rule,
-                                        ..
-                                    } = def.body[focus_clause_idx]
-                                    else {
-                                        continue;
-                                    };
-                                    if delta_rows[focus_rule].is_empty() {
-                                        continue;
-                                    }
-
-                                    let mut env = completed_store.clone();
-                                    for sname in &stratum {
-                                        env.insert(
-                                            sname.clone(),
-                                            CompiledRuleTable {
-                                                arity: rules_by_name[sname][0].head.args.len(),
-                                                rows: total_rows[sname].clone(),
-                                            },
-                                        );
-                                    }
-
-                                    // Rewrite the focused RuleExpr to read from a synthetic `__delta` rule entry
-                                    let delta_key =
-                                        format!("__delta_{focus_rule}_{focus_clause_idx}");
-                                    env.insert(
-                                        delta_key.clone(),
-                                        CompiledRuleTable {
-                                            arity: rules_by_name[focus_rule][0].head.args.len(),
-                                            rows: delta_rows[focus_rule].clone(),
-                                        },
-                                    );
-
-                                    let mut rewritten_body = def.body.clone();
-                                    if let WhereClause::RuleExpr { rule_name, .. } =
-                                        &mut rewritten_body[focus_clause_idx]
-                                    {
-                                        *rule_name = delta_key;
-                                    }
-                                    let rewritten_def = RuleDef {
-                                        head: def.head.clone(),
-                                        body: rewritten_body,
-                                    };
-
-                                    let derived =
-                                        self.eval_rule_def_once(&rewritten_def, &env, ctx)?;
-
-                                    let t_set = total_sets.get(rname).unwrap();
-                                    let nd = next_deltas.get_mut(rname).unwrap();
-                                    for tuple in derived {
-                                        if !t_set.contains(&tuple) {
-                                            nd.push(tuple);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Merge `next_deltas` into `total_sets` / `total_rows` and advance `delta_rows`
-                    for sname in &stratum {
-                        let incoming = next_deltas.remove(sname).unwrap_or_default();
-                        let t_set = total_sets.get_mut(sname).unwrap();
-                        let t_vec = total_rows.get_mut(sname).unwrap();
-                        let mut dedup_delta = Vec::new();
-
-                        for tuple in incoming {
-                            if t_set.insert(tuple.clone()) {
-                                t_vec.push(tuple.clone());
-                                dedup_delta.push(tuple);
-                            }
-                        }
-                        delta_rows.insert(sname.clone(), dedup_delta);
-                    }
+                if ctx.use_now_indexes
+                    && let Some(spec) = detect_transitive_closure_rule(rname, defs, |src_opt| {
+                        ctx.db_env
+                            .get(src_opt)
+                            .ok()
+                            .map(|db| db.active_schema.as_ref())
+                    })
+                {
+                    let rows =
+                        Self::eval_tc_stratum(rname, &spec, &rules_by_name, outer_where, ctx)?;
+                    completed_store.insert(rname.clone(), CompiledRuleTable::materialized(2, rows));
+                    continue;
                 }
             }
 
+            let mut total_rows =
+                self.run_semi_naive_stratum(&stratum, &rules_by_name, &completed_store, ctx)?;
             for sname in stratum {
                 let arity = rules_by_name[&sname][0].head.args.len();
                 let rows = total_rows.remove(&sname).unwrap_or_default();
-                completed_store.insert(sname, CompiledRuleTable { arity, rows });
+                completed_store.insert(sname, CompiledRuleTable::materialized(arity, rows));
             }
         }
 
@@ -10314,4 +11032,749 @@ impl<'a> TcGraphView<'a> {
 
         Ok(())
     }
+}
+
+fn cold_btree_tc_step_fwd(
+    view: &WorldView,
+    spec: &TransitiveClosureSpec,
+    u: EntityId,
+    scratch_rev: &mut Vec<EntityId>,
+    out: &mut Vec<EntityId>,
+) -> Result<(), MesoError> {
+    out.clear();
+    let (t_lo, t_hi) = spec.to_bounds;
+    if spec.reverse_edge {
+        view.now_fill_reverse_refs(u, spec.attr_id, scratch_rev)?;
+        let start = if t_lo == 0 {
+            0
+        } else {
+            scratch_rev.partition_point(|&id| id < t_lo)
+        };
+        for &w in &scratch_rev[start..] {
+            if w > t_hi {
+                break;
+            }
+            out.push(w);
+        }
+    } else if spec.is_many {
+        for val in view.now_get_many(u, spec.attr_id)? {
+            if let Value::Ref(w) = val
+                && w >= t_lo
+                && w <= t_hi
+            {
+                out.push(w);
+            }
+        }
+    } else if let Some(Value::Ref(w)) = view.now_get_one(u, spec.attr_id)?
+        && w >= t_lo
+        && w <= t_hi
+    {
+        out.push(w);
+    }
+    Ok(())
+}
+
+fn cold_btree_tc_step_rev(
+    view: &WorldView,
+    spec: &TransitiveClosureSpec,
+    v: EntityId,
+    scratch_rev: &mut Vec<EntityId>,
+    out: &mut Vec<EntityId>,
+) -> Result<(), MesoError> {
+    out.clear();
+    let (f_lo, f_hi) = spec.from_bounds;
+    if spec.reverse_edge {
+        if spec.is_many {
+            for val in view.now_get_many(v, spec.attr_id)? {
+                if let Value::Ref(u) = val
+                    && u >= f_lo
+                    && u <= f_hi
+                {
+                    out.push(u);
+                }
+            }
+        } else if let Some(Value::Ref(u)) = view.now_get_one(v, spec.attr_id)?
+            && u >= f_lo
+            && u <= f_hi
+        {
+            out.push(u);
+        }
+    } else {
+        view.now_fill_reverse_refs(v, spec.attr_id, scratch_rev)?;
+        let start = if f_lo == 0 {
+            0
+        } else {
+            scratch_rev.partition_point(|&id| id < f_lo)
+        };
+        for &u in &scratch_rev[start..] {
+            if u > f_hi {
+                break;
+            }
+            out.push(u);
+        }
+    }
+    Ok(())
+}
+
+fn cold_btree_tc_forward_bfs(
+    view: &WorldView,
+    spec: &TransitiveClosureSpec,
+    src_id: EntityId,
+    deadline: Option<Instant>,
+) -> Result<Vec<EntityId>, MesoError> {
+    check_deadline(deadline)?;
+    let (f_lo, f_hi) = spec.from_bounds;
+    let (t_lo, t_hi) = spec.to_bounds;
+    if f_lo > f_hi || t_lo > t_hi || src_id < f_lo || src_id > f_hi {
+        return Ok(Vec::new());
+    }
+
+    let mut scratch_rev = Vec::new();
+    let mut step_nbrs = Vec::new();
+    cold_btree_tc_step_fwd(view, spec, src_id, &mut scratch_rev, &mut step_nbrs)?;
+    if step_nbrs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut visited: AHashSet<EntityId> = AHashSet::with_capacity(step_nbrs.len() * 2);
+    let mut frontier: Vec<EntityId> = Vec::with_capacity(step_nbrs.len());
+    for &n in &step_nbrs {
+        if visited.insert(n) && n >= f_lo && n <= f_hi {
+            frontier.push(n);
+        }
+    }
+
+    let mut head = 0usize;
+    while head < frontier.len() {
+        if (head & 0x3F) == 0 {
+            check_deadline(deadline)?;
+        }
+        let u = frontier[head];
+        head += 1;
+        cold_btree_tc_step_fwd(view, spec, u, &mut scratch_rev, &mut step_nbrs)?;
+        for &w in &step_nbrs {
+            if visited.insert(w) && w >= f_lo && w <= f_hi {
+                frontier.push(w);
+            }
+        }
+    }
+
+    let mut out: Vec<EntityId> = visited.into_iter().collect();
+    out.sort_unstable();
+    Ok(out)
+}
+
+fn cold_btree_tc_backward_bfs(
+    view: &WorldView,
+    spec: &TransitiveClosureSpec,
+    dst_id: EntityId,
+    deadline: Option<Instant>,
+) -> Result<Vec<EntityId>, MesoError> {
+    check_deadline(deadline)?;
+    let (f_lo, f_hi) = spec.from_bounds;
+    let (t_lo, t_hi) = spec.to_bounds;
+    if f_lo > f_hi || t_lo > t_hi || dst_id < t_lo || dst_id > t_hi {
+        return Ok(Vec::new());
+    }
+
+    let mut scratch_rev = Vec::new();
+    let mut step_preds = Vec::new();
+    cold_btree_tc_step_rev(view, spec, dst_id, &mut scratch_rev, &mut step_preds)?;
+    if step_preds.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut visited: AHashSet<EntityId> = AHashSet::with_capacity(step_preds.len() * 2);
+    let mut frontier: Vec<EntityId> = Vec::with_capacity(step_preds.len());
+    for &p in &step_preds {
+        if visited.insert(p) && p >= t_lo && p <= t_hi {
+            frontier.push(p);
+        }
+    }
+
+    let mut head = 0usize;
+    while head < frontier.len() {
+        if (head & 0x3F) == 0 {
+            check_deadline(deadline)?;
+        }
+        let u = frontier[head];
+        head += 1;
+        cold_btree_tc_step_rev(view, spec, u, &mut scratch_rev, &mut step_preds)?;
+        for &p in &step_preds {
+            if visited.insert(p) && p >= t_lo && p <= t_hi {
+                frontier.push(p);
+            }
+        }
+    }
+
+    let mut out: Vec<EntityId> = visited.into_iter().collect();
+    out.sort_unstable();
+    Ok(out)
+}
+
+fn cold_btree_tc_is_reachable(
+    view: &WorldView,
+    spec: &TransitiveClosureSpec,
+    src_id: EntityId,
+    dst_id: EntityId,
+    deadline: Option<Instant>,
+) -> Result<bool, MesoError> {
+    check_deadline(deadline)?;
+    let (f_lo, f_hi) = spec.from_bounds;
+    let (t_lo, t_hi) = spec.to_bounds;
+    if f_lo > f_hi
+        || t_lo > t_hi
+        || src_id < f_lo
+        || src_id > f_hi
+        || dst_id < t_lo
+        || dst_id > t_hi
+    {
+        return Ok(false);
+    }
+
+    let mut scratch_rev = Vec::new();
+    let mut step_nbrs = Vec::new();
+    cold_btree_tc_step_fwd(view, spec, src_id, &mut scratch_rev, &mut step_nbrs)?;
+    if step_nbrs.is_empty() {
+        return Ok(false);
+    }
+
+    let mut visited: AHashSet<EntityId> = AHashSet::with_capacity(step_nbrs.len() * 2);
+    let mut frontier: Vec<EntityId> = Vec::with_capacity(step_nbrs.len());
+    for &n in &step_nbrs {
+        if n == dst_id {
+            return Ok(true);
+        }
+        if visited.insert(n) && n >= f_lo && n <= f_hi {
+            frontier.push(n);
+        }
+    }
+
+    let mut head = 0usize;
+    while head < frontier.len() {
+        if (head & 0x3F) == 0 {
+            check_deadline(deadline)?;
+        }
+        let u = frontier[head];
+        head += 1;
+        cold_btree_tc_step_fwd(view, spec, u, &mut scratch_rev, &mut step_nbrs)?;
+        for &w in &step_nbrs {
+            if w == dst_id {
+                return Ok(true);
+            }
+            if visited.insert(w) && w >= f_lo && w <= f_hi {
+                frontier.push(w);
+            }
+        }
+    }
+
+    Ok(false)
+}
+
+#[derive(Clone, Copy)]
+enum BoundRuleArg<'a> {
+    Const(&'a Value),
+    RelCol(usize),
+}
+
+enum SeededArgState {
+    Unbound,
+    Empty,
+    Seeds(Vec<Value>),
+    TooMany,
+}
+
+fn extract_binary_arg_seeds(
+    arg: &Term,
+    is_ref: bool,
+    current_rel: &Relation,
+    interner: &VarInterner,
+    max_seeds: usize,
+) -> SeededArgState {
+    match arg {
+        Term::Blank => SeededArgState::Unbound,
+        Term::Variable(vname) => {
+            let Some(ci) = interner
+                .lookup(vname)
+                .and_then(|vid| current_rel.col_index(vid))
+            else {
+                return SeededArgState::Unbound;
+            };
+            let mut seen: AHashSet<JoinScalar> =
+                AHashSet::with_capacity(current_rel.rows.min(max_seeds));
+            let mut seeds: Vec<Value> = Vec::with_capacity(current_rel.rows.min(max_seeds));
+            for r in 0..current_rel.rows {
+                let raw = &current_rel.row(r)[ci];
+                let norm = if is_ref {
+                    let Some(eid) = value_as_entity_id(raw) else {
+                        continue;
+                    };
+                    Value::Ref(eid)
+                } else {
+                    raw.clone()
+                };
+                if seen.insert(JoinScalar::from_value(&norm)) {
+                    if seeds.len() >= max_seeds {
+                        return SeededArgState::TooMany;
+                    }
+                    seeds.push(norm);
+                }
+            }
+            if seeds.is_empty() {
+                SeededArgState::Empty
+            } else {
+                SeededArgState::Seeds(seeds)
+            }
+        }
+        other => {
+            let Some(val) = literal_term_to_value(other) else {
+                return SeededArgState::Empty;
+            };
+            if is_ref {
+                match value_as_entity_id(&val) {
+                    Some(eid) => SeededArgState::Seeds(vec![Value::Ref(eid)]),
+                    None => SeededArgState::Empty,
+                }
+            } else {
+                SeededArgState::Seeds(vec![val])
+            }
+        }
+    }
+}
+
+fn rule_def_eligible_for_demand(def: &RuleDef) -> bool {
+    if clauses_contain_subquery(&def.body) {
+        return false;
+    }
+    for i in 0..def.head.args.len() {
+        if def.head.args[i + 1..].contains(&def.head.args[i]) {
+            return false;
+        }
+    }
+    let mut pos_vars = Vec::new();
+    collect_positive_var_names_in_clauses(&def.body, &mut pos_vars);
+    def.head.args.iter().all(|h| pos_vars.contains(h))
+}
+
+fn var_is_guaranteed_ref_in_clauses(
+    var_name: &str,
+    clauses: &[WhereClause],
+    completed_store: &RuleStore,
+    ctx: &ExecCtx<'_>,
+) -> bool {
+    for clause in clauses {
+        match clause {
+            WhereClause::DataPattern { src, e, a, v, .. } => {
+                if matches!(e, Term::Variable(ev) if ev == var_name) {
+                    return true;
+                }
+                if let (Term::Keyword(kw), Term::Variable(vv)) = (a, v)
+                    && vv == var_name
+                    && ctx
+                        .db_env
+                        .get(src.as_deref())
+                        .ok()
+                        .and_then(|db| {
+                            db.active_schema
+                                .get_id(kw)
+                                .and_then(|id| db.active_schema.get_by_id(id))
+                        })
+                        .is_some_and(|attr| attr.value_type == ValueType::Ref)
+                {
+                    return true;
+                }
+            }
+            WhereClause::RuleExpr { rule_name, args } => {
+                if let Some(tbl) = completed_store.get(rule_name) {
+                    match &tbl.plan {
+                        RuleEvalPlan::DemandNonRecursive { ref_args, .. } => {
+                            for (pos, arg) in args.iter().enumerate() {
+                                if matches!(arg, Term::Variable(av) if av == var_name)
+                                    && ref_args.get(pos).copied().unwrap_or(false)
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                        RuleEvalPlan::DemandLinearTransitive(plan) => {
+                            if matches!(args.first(), Some(Term::Variable(av)) if av == var_name)
+                                && plan.arg0_is_ref
+                            {
+                                return true;
+                            }
+                            if matches!(args.get(1), Some(Term::Variable(av)) if av == var_name)
+                                && plan.arg1_is_ref
+                            {
+                                return true;
+                            }
+                        }
+                        RuleEvalPlan::Materialized(_) => {}
+                    }
+                }
+            }
+            WhereClause::And(sub)
+                if var_is_guaranteed_ref_in_clauses(var_name, sub, completed_store, ctx) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn infer_rule_ref_args(
+    defs: &[&RuleDef],
+    completed_store: &RuleStore,
+    ctx: &ExecCtx<'_>,
+) -> Vec<bool> {
+    let Some(first) = defs.first() else {
+        return Vec::new();
+    };
+    let arity = first.head.args.len();
+    (0..arity)
+        .map(|pos| {
+            defs.iter().all(|def| {
+                var_is_guaranteed_ref_in_clauses(
+                    &def.head.args[pos],
+                    &def.body,
+                    completed_store,
+                    ctx,
+                )
+            })
+        })
+        .collect()
+}
+
+struct AlphaVarMap<'a> {
+    ids: AHashMap<&'a str, u32>,
+    next_id: u32,
+}
+
+impl<'a> AlphaVarMap<'a> {
+    fn with_ports(p0: &'a str, p1: &'a str) -> Self {
+        let mut ids = AHashMap::with_capacity(8);
+        ids.insert(p0, 0);
+        ids.insert(p1, 1);
+        Self { ids, next_id: 2 }
+    }
+
+    fn map_var(&mut self, name: &'a str) -> u32 {
+        if let Some(&id) = self.ids.get(name) {
+            id
+        } else {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.ids.insert(name, id);
+            id
+        }
+    }
+}
+
+fn terms_alpha_eq<'a>(
+    lhs: &'a Term,
+    rhs: &'a Term,
+    map_a: &mut AlphaVarMap<'a>,
+    map_b: &mut AlphaVarMap<'a>,
+) -> bool {
+    match (lhs, rhs) {
+        (Term::Variable(va), Term::Variable(vb)) => map_a.map_var(va) == map_b.map_var(vb),
+        (Term::Integer(a), Term::Integer(b)) | (Term::Timestamp(a), Term::Timestamp(b)) => a == b,
+        (Term::Float(a), Term::Float(b)) => {
+            canonicalize_f64(*a).to_bits() == canonicalize_f64(*b).to_bits()
+        }
+        (Term::String(a), Term::String(b))
+        | (Term::Keyword(a), Term::Keyword(b))
+        | (Term::DataSource(a), Term::DataSource(b)) => a == b,
+        (Term::Boolean(a), Term::Boolean(b)) => a == b,
+        (Term::Uuid(a), Term::Uuid(b)) => a == b,
+        (Term::Blank, Term::Blank) => true,
+        (Term::LookupRef(ka, ta), Term::LookupRef(kb, tb)) => {
+            ka == kb && terms_alpha_eq(ta, tb, map_a, map_b)
+        }
+        (Term::Vector(va), Term::Vector(vb)) => {
+            va.len() == vb.len()
+                && va
+                    .iter()
+                    .zip(vb.iter())
+                    .all(|(x, y)| terms_alpha_eq(x, y, map_a, map_b))
+        }
+        _ => false,
+    }
+}
+
+fn opt_terms_alpha_eq<'a>(
+    lhs: Option<&'a Term>,
+    rhs: Option<&'a Term>,
+    map_a: &mut AlphaVarMap<'a>,
+    map_b: &mut AlphaVarMap<'a>,
+) -> bool {
+    match (lhs, rhs) {
+        (None, None) => true,
+        (Some(a), Some(b)) => terms_alpha_eq(a, b, map_a, map_b),
+        _ => false,
+    }
+}
+
+fn opt_bindings_alpha_eq<'a>(
+    lhs: Option<&'a Binding>,
+    rhs: Option<&'a Binding>,
+    map_a: &mut AlphaVarMap<'a>,
+    map_b: &mut AlphaVarMap<'a>,
+) -> bool {
+    match (lhs, rhs) {
+        (None, None) => true,
+        (Some(Binding::Scalar(a)), Some(Binding::Scalar(b)))
+        | (Some(Binding::Collection(a)), Some(Binding::Collection(b))) => {
+            map_a.map_var(a) == map_b.map_var(b)
+        }
+        (Some(Binding::Tuple(va)), Some(Binding::Tuple(vb)))
+        | (Some(Binding::Relation(va)), Some(Binding::Relation(vb))) => {
+            va.len() == vb.len()
+                && va
+                    .iter()
+                    .zip(vb.iter())
+                    .all(|(x, y)| map_a.map_var(x) == map_b.map_var(y))
+        }
+        _ => false,
+    }
+}
+
+fn clauses_alpha_eq<'a>(
+    lhs: &'a [WhereClause],
+    rhs: &'a [WhereClause],
+    map_a: &mut AlphaVarMap<'a>,
+    map_b: &mut AlphaVarMap<'a>,
+) -> bool {
+    if lhs.len() != rhs.len() {
+        return false;
+    }
+    for (ca, cb) in lhs.iter().zip(rhs.iter()) {
+        let ok = match (ca, cb) {
+            (
+                WhereClause::DataPattern {
+                    src: sa,
+                    e: ea,
+                    a: aa,
+                    v: va,
+                    tx: txa,
+                    op: opa,
+                },
+                WhereClause::DataPattern {
+                    src: sb,
+                    e: eb,
+                    a: ab,
+                    v: vb,
+                    tx: txb,
+                    op: opb,
+                },
+            ) => {
+                sa == sb
+                    && terms_alpha_eq(ea, eb, map_a, map_b)
+                    && terms_alpha_eq(aa, ab, map_a, map_b)
+                    && terms_alpha_eq(va, vb, map_a, map_b)
+                    && opt_terms_alpha_eq(txa.as_ref(), txb.as_ref(), map_a, map_b)
+                    && opt_terms_alpha_eq(opa.as_ref(), opb.as_ref(), map_a, map_b)
+            }
+            (
+                WhereClause::RuleExpr {
+                    rule_name: ra,
+                    args: aa,
+                },
+                WhereClause::RuleExpr {
+                    rule_name: rb,
+                    args: ab,
+                },
+            ) => {
+                ra == rb
+                    && aa.len() == ab.len()
+                    && aa
+                        .iter()
+                        .zip(ab.iter())
+                        .all(|(x, y)| terms_alpha_eq(x, y, map_a, map_b))
+            }
+            (
+                WhereClause::Function {
+                    fn_name: fa,
+                    args: aa,
+                    binding: ba,
+                },
+                WhereClause::Function {
+                    fn_name: fb,
+                    args: ab,
+                    binding: bb,
+                },
+            ) => {
+                fa == fb
+                    && aa.len() == ab.len()
+                    && aa
+                        .iter()
+                        .zip(ab.iter())
+                        .all(|(x, y)| terms_alpha_eq(x, y, map_a, map_b))
+                    && opt_bindings_alpha_eq(ba.as_ref(), bb.as_ref(), map_a, map_b)
+            }
+            (WhereClause::And(sa), WhereClause::And(sb)) => clauses_alpha_eq(sa, sb, map_a, map_b),
+            (
+                WhereClause::Or {
+                    join_vars: jva,
+                    clauses: sa,
+                }
+                | WhereClause::Not {
+                    join_vars: jva,
+                    clauses: sa,
+                },
+                WhereClause::Or {
+                    join_vars: jvb,
+                    clauses: sb,
+                }
+                | WhereClause::Not {
+                    join_vars: jvb,
+                    clauses: sb,
+                },
+            ) if std::mem::discriminant(ca) == std::mem::discriminant(cb) => {
+                let jv_ok = match (jva, jvb) {
+                    (None, None) => true,
+                    (Some(va), Some(vb)) => {
+                        va.len() == vb.len()
+                            && va
+                                .iter()
+                                .zip(vb.iter())
+                                .all(|(x, y)| map_a.map_var(x) == map_b.map_var(y))
+                    }
+                    _ => false,
+                };
+                jv_ok && clauses_alpha_eq(sa, sb, map_a, map_b)
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn clauses_alpha_eq_with_ports(
+    base_clauses: &[WhereClause],
+    base_ports: (&str, &str),
+    step_clauses: &[WhereClause],
+    step_ports: (&str, &str),
+) -> bool {
+    let mut map_a = AlphaVarMap::with_ports(base_ports.0, base_ports.1);
+    let mut map_b = AlphaVarMap::with_ports(step_ports.0, step_ports.1);
+    clauses_alpha_eq(base_clauses, step_clauses, &mut map_a, &mut map_b)
+}
+
+fn detect_linear_transitive_rule(
+    rule_name: &str,
+    defs: &[&RuleDef],
+    completed_store: &RuleStore,
+    ctx: &ExecCtx<'_>,
+) -> Option<LinearTransitivePlan> {
+    if defs.len() != 2 {
+        return None;
+    }
+    for def in defs {
+        if def.head.name != rule_name
+            || def.head.args.len() != 2
+            || !rule_def_eligible_for_demand(def)
+        {
+            return None;
+        }
+    }
+
+    let stratum_set: AHashSet<&str> = AHashSet::from([rule_name]);
+    let c0 = count_stratum_rule_calls(&defs[0].body, &stratum_set);
+    let c1 = count_stratum_rule_calls(&defs[1].body, &stratum_set);
+    let (base_def, rec_def) = match (c0, c1) {
+        (0, 1) => (defs[0], defs[1]),
+        (1, 0) => (defs[1], defs[0]),
+        _ => return None,
+    };
+
+    let top_calls = top_level_stratum_call_indices(&rec_def.body, &stratum_set);
+    if top_calls.len() != 1 {
+        return None;
+    }
+    let call_idx = top_calls[0];
+
+    let WhereClause::RuleExpr {
+        rule_name: ref call_name,
+        args: ref call_args,
+    } = rec_def.body[call_idx]
+    else {
+        return None;
+    };
+    if call_name != rule_name || call_args.len() != 2 {
+        return None;
+    }
+    let (Term::Variable(ra0), Term::Variable(ra1)) = (&call_args[0], &call_args[1]) else {
+        return None;
+    };
+    if ra0 == ra1 {
+        return None;
+    }
+
+    let step_clauses: Vec<WhereClause> = rec_def
+        .body
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != call_idx)
+        .map(|(_, c)| c.clone())
+        .collect();
+
+    let mut step_vars = Vec::new();
+    collect_all_var_names_in_clauses(&step_clauses, &mut step_vars);
+
+    let bh0 = base_def.head.args[0].as_str();
+    let bh1 = base_def.head.args[1].as_str();
+    let rh0 = rec_def.head.args[0].as_str();
+    let rh1 = rec_def.head.args[1].as_str();
+
+    let right_ok = ra1 == rh1
+        && ra0 != rh0
+        && ra0 != rh1
+        && !step_vars.iter().any(|v| v == rh1)
+        && clauses_alpha_eq_with_ports(&base_def.body, (bh0, bh1), &step_clauses, (rh0, ra0));
+
+    let left_ok = !right_ok
+        && ra0 == rh0
+        && ra1 != rh0
+        && ra1 != rh1
+        && !step_vars.iter().any(|v| v == rh0)
+        && clauses_alpha_eq_with_ports(&base_def.body, (bh0, bh1), &step_clauses, (ra1, rh1));
+
+    if !right_ok && !left_ok {
+        return None;
+    }
+
+    let tc_spec = if ctx.use_now_indexes {
+        detect_transitive_closure_rule(rule_name, defs, |src_opt| {
+            ctx.db_env
+                .get(src_opt)
+                .ok()
+                .map(|db| db.active_schema.as_ref())
+        })
+    } else {
+        None
+    };
+
+    let (arg0_is_ref, arg1_is_ref) = if tc_spec.is_some() {
+        (true, true)
+    } else {
+        let base_refs = infer_rule_ref_args(std::slice::from_ref(&base_def), completed_store, ctx);
+        (
+            base_refs.first().copied().unwrap_or(false),
+            base_refs.get(1).copied().unwrap_or(false),
+        )
+    };
+
+    Some(LinearTransitivePlan {
+        rule_name: rule_name.to_string(),
+        base_def: (*base_def).clone(),
+        all_defs: defs.iter().map(|d| (*d).clone()).collect(),
+        tc_spec,
+        arg0_is_ref,
+        arg1_is_ref,
+    })
 }
