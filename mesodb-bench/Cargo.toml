@@ -56,3 +56,7 @@ harness = false
 [[bench]]
 name = "htap_competitive"
 harness = false
+
+[[bench]]
+name = "cold_start_and_seeded_graph"
+harness = false
