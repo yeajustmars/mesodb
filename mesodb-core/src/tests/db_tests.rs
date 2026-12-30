@@ -2569,3 +2569,550 @@ async fn test_bug21_freelist_page_reopen_multi_cycle_regression() {
         db.shutdown().await.unwrap();
     }
 }
+
+async fn seed_multi_tier_lazy_test_db(wal_path: &Path) -> (u64, u64, i64) {
+    let db = MesoDb::open(wal_path, phase5a_db_schema(), Config::embedded()).unwrap();
+
+    // Batch 1 -> flush (volatile part #1)
+    db.transact_at(
+        vec![
+            Fact {
+                e: 1,
+                ident: ":user/name".into(),
+                v: Value::String("Alice-V1".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(1_000),
+            },
+            Fact {
+                e: 1,
+                ident: ":user/email".into(),
+                v: Value::String("alice@lazy.io".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(1_000),
+            },
+            Fact {
+                e: 1,
+                ident: ":user/ssn".into(),
+                v: Value::String("111-11".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(1_000),
+            },
+            Fact {
+                e: 1,
+                ident: ":user/status".into(),
+                v: Value::String("s1".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(1_000),
+            },
+            Fact {
+                e: 1,
+                ident: ":user/tag".into(),
+                v: Value::String("rust".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(1_000),
+            },
+            Fact {
+                e: 1,
+                ident: ":user/tag".into(),
+                v: Value::String("db".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(1_000),
+            },
+            // Ref-only target entity > MIN_AUTO_ENTITY_ID with zero forward attributes
+            Fact {
+                e: 1,
+                ident: ":user/friend".into(),
+                v: Value::Ref(2_000_050),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(1_000),
+            },
+            Fact {
+                e: 2,
+                ident: ":user/name".into(),
+                v: Value::String("Bob".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(1_000),
+            },
+        ],
+        1_000,
+    )
+    .await
+    .unwrap();
+    db.flush().await.unwrap();
+
+    // Batch 2 -> compact (creates compacted-*.parquet + retract-*.parquet sidecar)
+    db.transact_at(
+        vec![
+            Fact {
+                e: 1,
+                ident: ":user/name".into(),
+                v: Value::String("Alice-V2".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(2_000),
+            },
+            Fact {
+                e: 1,
+                ident: ":user/status".into(),
+                v: Value::String("s2".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(2_000),
+            },
+            Fact {
+                e: 1,
+                ident: ":user/tag".into(),
+                v: Value::String("db".into()),
+                op: false,
+                cas_old_v: None,
+                valid_time: Some(2_000),
+            },
+        ],
+        2_000,
+    )
+    .await
+    .unwrap();
+    db.compact().await.unwrap();
+
+    // Batch 3 -> flush (leaves a volatile part-*.parquet alongside compacted-*.parquet,
+    // including a future-dated unique SSN that exists ONLY in Parquet and not in Now indexes)
+    db.transact_at(
+        vec![
+            Fact {
+                e: 2,
+                ident: ":user/ssn".into(),
+                v: Value::String("FUTURE-SSN".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(10_000),
+            },
+            Fact {
+                e: 3,
+                ident: ":user/name".into(),
+                v: Value::String("ToEvict".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(3_000),
+            },
+            Fact {
+                e: 3,
+                ident: ":user/friend".into(),
+                v: Value::Ref(1),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(3_000),
+            },
+        ],
+        3_000,
+    )
+    .await
+    .unwrap();
+    db.flush().await.unwrap();
+
+    let view = db.world_view();
+    assert_eq!(view.compacted_files.len(), 1);
+    assert_eq!(view.volatile_files.len(), 1);
+    let summary = (view.next_tx_id, view.next_entity_id, view.last_tx_time);
+    drop(view);
+
+    db.shutdown().await.unwrap();
+    summary
+}
+
+#[tokio::test]
+async fn test_cold_open_lazy_hydration_skips_parquet_data_and_now_vt_until_write() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("lazy_cold.db");
+    let (expected_next_tx, expected_next_entity, expected_last_tx_time) =
+        seed_multi_tier_lazy_test_db(&wal_path).await;
+    assert!(expected_next_entity >= 2_000_051);
+    assert_eq!(expected_last_tx_time, 3_000);
+
+    let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::embedded()).unwrap();
+
+    // 1. Clean open must skip both `now_vt.idx` body deserialization and Parquet replay
+    assert!(
+        !db.lazy_now_vt.is_loaded(),
+        "Read-only open must defer now_vt.idx body decoding"
+    );
+    assert!(
+        !db.transactor.lock().await.is_hydrated(),
+        "Read-only open must defer Transactor Parquet hydration"
+    );
+
+    let view = db.world_view();
+    assert_eq!(view.next_tx_id, expected_next_tx);
+    assert_eq!(view.next_entity_id, expected_next_entity);
+    assert_eq!(view.last_tx_time, expected_last_tx_time);
+    drop(view);
+
+    // 2. Read-only point, unique, reverse-ref, and cardinality-many queries succeed cleanly
+    let alice = db
+        .query_native(r#"[:find ?e ?n :where [?e :user/email "alice@lazy.io"] [?e :user/name ?n]]"#)
+        .await
+        .unwrap();
+    assert_eq!(alice.len(), 1);
+    assert_eq!(alice[0].get("e"), Some(&Value::Ref(1)));
+    assert_eq!(alice[0].get("n"), Some(&Value::String("Alice-V2".into())));
+
+    let rev = db
+        .query_native("[:find ?e :where [?e :user/friend 2000050]]")
+        .await
+        .unwrap();
+    assert_eq!(rev.len(), 1);
+    assert_eq!(rev[0].get("e"), Some(&Value::Ref(1)));
+
+    let tags = db
+        .query_native("[:find ?t :where [1 :user/tag ?t]]")
+        .await
+        .unwrap();
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0].get("t"), Some(&Value::String("rust".into())));
+
+    // 3. Even after queries and an empty flush, lazy state stays completely unhydrated
+    db.flush().await.unwrap();
+    assert!(!db.lazy_now_vt.is_loaded());
+    assert!(!db.transactor.lock().await.is_hydrated());
+
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_lazy_open_transition_to_with_writes_cas_unique_retract_range_compact_and_evict() {
+    let dir = tempdir().unwrap();
+    let wal_path = dir.path().join("lazy_parity.db");
+    let (_, expected_next_entity, _) = seed_multi_tier_lazy_test_db(&wal_path).await;
+
+    // -------------------------------------------------------------------------
+    // A. Cold open -> direct `WorldView::with_ops` & `MesoDb::with` before any live write
+    // -------------------------------------------------------------------------
+    {
+        let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::embedded()).unwrap();
+        assert!(!db.lazy_now_vt.is_loaded());
+        assert!(!db.transactor.lock().await.is_hydrated());
+
+        // Direct WorldView::with_ops must load persisted_now_vt on demand and guard retroactive writes
+        let direct_spec = db
+            .world_view()
+            .with_ops(
+                vec![TxOp::Add {
+                    e: crate::transactor::EntityRef::Id(1),
+                    ident: ":user/name".into(),
+                    v: crate::transactor::TxValue::Literal(Value::String("DirectRetro".into())),
+                    valid_time: Some(500),
+                }],
+                3_500,
+            )
+            .unwrap();
+        let direct_now = direct_spec
+            .query_native("[:find ?n :where [1 :user/name ?n]]")
+            .await
+            .unwrap();
+        assert_eq!(
+            direct_now[0].get("n"),
+            Some(&Value::String("Alice-V2".into()))
+        );
+
+        // MesoDb::with_at also guards retroactive writes and enforces persisted unique constraints,
+        // loading `lazy_now_vt` while keeping live `Transactor` unhydrated.
+        let spec = db
+            .with_at(
+                vec![TxOp::Add {
+                    e: crate::transactor::EntityRef::Id(1),
+                    ident: ":user/name".into(),
+                    v: crate::transactor::TxValue::Literal(Value::String("SpecRetro".into())),
+                    valid_time: Some(500),
+                }],
+                3_600,
+            )
+            .unwrap();
+        let spec_now = spec
+            .query_native("[:find ?n :where [1 :user/name ?n]]")
+            .await
+            .unwrap();
+        assert_eq!(
+            spec_now[0].get("n"),
+            Some(&Value::String("Alice-V2".into()))
+        );
+        assert!(db.lazy_now_vt.is_loaded());
+        assert!(!db.transactor.lock().await.is_hydrated());
+
+        let spec_dup = db.with(vec![TxOp::Add {
+            e: crate::transactor::EntityRef::Id(99),
+            ident: ":user/ssn".into(),
+            v: crate::transactor::TxValue::Literal(Value::String("111-11".into())),
+            valid_time: None,
+        }]);
+        assert!(matches!(
+            spec_dup,
+            Err(MesoError::UniqueConstraintViolation { owner: 1, .. })
+        ));
+
+        db.shutdown().await.unwrap();
+    }
+
+    // -------------------------------------------------------------------------
+    // B. Cold open -> live writes: unique, future WITHOUT OVERLAPS, upsert, CAS, retro, RetractRange
+    // -------------------------------------------------------------------------
+    {
+        let db = MesoDb::open(&wal_path, phase5a_db_schema(), Config::embedded()).unwrap();
+        assert!(!db.lazy_now_vt.is_loaded());
+        assert!(!db.transactor.lock().await.is_hydrated());
+
+        // 1. Unique value conflict against compacted Parquet triggers lazy hydration
+        let dup_now = db
+            .transact_ops_at(
+                vec![TxOp::Add {
+                    e: crate::transactor::EntityRef::Id(99),
+                    ident: ":user/ssn".into(),
+                    v: crate::transactor::TxValue::Literal(Value::String("111-11".into())),
+                    valid_time: None,
+                }],
+                4_000,
+            )
+            .await;
+        assert!(matches!(
+            dup_now,
+            Err(MesoError::UniqueConstraintViolation { owner: 1, .. })
+        ));
+        assert!(db.lazy_now_vt.is_loaded());
+        assert!(db.transactor.lock().await.is_hydrated());
+
+        // 2. Future-dated `WITHOUT OVERLAPS` unique conflict against volatile Parquet (`vt = 10_000`)
+        let dup_future = db
+            .transact_ops_at(
+                vec![TxOp::Add {
+                    e: crate::transactor::EntityRef::Id(99),
+                    ident: ":user/ssn".into(),
+                    v: crate::transactor::TxValue::Literal(Value::String("FUTURE-SSN".into())),
+                    valid_time: Some(5_000),
+                }],
+                4_010,
+            )
+            .await;
+        assert!(matches!(
+            dup_future,
+            Err(MesoError::UniqueConstraintViolation { owner: 2, .. })
+        ));
+
+        // 3. `:db.unique/identity` TempID upsert + monotonic TempID allocation >= expected_next_entity
+        let upsert_rep = db
+            .transact_ops_at(
+                vec![
+                    TxOp::Add {
+                        e: crate::transactor::EntityRef::TempId("alice-upsert".into()),
+                        ident: ":user/email".into(),
+                        v: crate::transactor::TxValue::Literal(Value::String(
+                            "alice@lazy.io".into(),
+                        )),
+                        valid_time: None,
+                    },
+                    TxOp::Add {
+                        e: crate::transactor::EntityRef::TempId("fresh".into()),
+                        ident: ":user/name".into(),
+                        v: crate::transactor::TxValue::Literal(Value::String("Fresh".into())),
+                        valid_time: None,
+                    },
+                ],
+                4_020,
+            )
+            .await
+            .unwrap();
+        assert_eq!(upsert_rep.tempids["alice-upsert"], 1);
+        assert!(upsert_rep.tempids["fresh"] >= expected_next_entity);
+
+        // 4. CAS fails against stale "Alice-V1", succeeds against persisted "Alice-V2" -> "Alice-V3"
+        assert!(
+            db.transact_ops_at(
+                vec![TxOp::Cas {
+                    e: crate::transactor::EntityRef::Id(1),
+                    ident: ":user/name".into(),
+                    old_v: Some(Value::String("Alice-V1".into())),
+                    new_v: Value::String("Bad".into()),
+                    valid_time: None,
+                }],
+                4_030,
+            )
+            .await
+            .is_err()
+        );
+        db.transact_ops_at(
+            vec![TxOp::Cas {
+                e: crate::transactor::EntityRef::Id(1),
+                ident: ":user/name".into(),
+                old_v: Some(Value::String("Alice-V2".into())),
+                new_v: Value::String("Alice-V3".into()),
+                valid_time: None,
+            }],
+            4_040,
+        )
+        .await
+        .unwrap();
+
+        // 5. Retroactive write at vt=500 must not overwrite "Alice-V3" in RAM or after flush
+        db.transact_at(
+            vec![Fact {
+                e: 1,
+                ident: ":user/name".into(),
+                v: Value::String("Retro".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: Some(500),
+            }],
+            4_050,
+        )
+        .await
+        .unwrap();
+        let after_retro = db
+            .query_native("[:find ?n :where [1 :user/name ?n]]")
+            .await
+            .unwrap();
+        assert_eq!(
+            after_retro[0].get("n"),
+            Some(&Value::String("Alice-V3".into()))
+        );
+
+        // 6. RetractRange across persisted mid-interval assertion (`vt = 2_000 -> "s2"`)
+        db.transact_ops_at(
+            vec![TxOp::RetractRange {
+                e: crate::transactor::EntityRef::Id(1),
+                ident: ":user/status".into(),
+                valid_from: 1_500,
+                valid_to: 2_500,
+            }],
+            4_100,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            db.query_native_with_options(
+                "[:find ?s :where [1 :user/status ?s]]",
+                QueryOptions {
+                    as_of: Some(2_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        let resumed = db
+            .query_native_with_options(
+                "[:find ?s :where [1 :user/status ?s]]",
+                QueryOptions {
+                    as_of: Some(2_600),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].get("s"), Some(&Value::String("s2".into())));
+
+        db.shutdown().await.unwrap();
+    }
+
+    // -------------------------------------------------------------------------
+    // C. Cold open -> `compact()` before any write -> future-unique write remains enforced
+    // -------------------------------------------------------------------------
+    let compact_dir = tempdir().unwrap();
+    let compact_wal = compact_dir.path().join("lazy_compact_evict.db");
+    seed_multi_tier_lazy_test_db(&compact_wal).await;
+
+    {
+        let db = MesoDb::open(&compact_wal, phase5a_db_schema(), Config::embedded()).unwrap();
+        assert!(!db.transactor.lock().await.is_hydrated());
+        let old_volatile_path = db.world_view().volatile_files[0].clone();
+        assert!(old_volatile_path.exists());
+
+        db.compact().await.unwrap();
+        assert_eq!(db.world_view().compacted_files.len(), 1);
+        assert!(db.world_view().volatile_files.is_empty());
+        assert!(
+            !old_volatile_path.exists(),
+            "Unhydrated Transactor must release old volatile manifest pin so compact reaps it"
+        );
+        assert!(!db.transactor.lock().await.is_hydrated());
+
+        let dup_after_compact = db
+            .transact_ops_at(
+                vec![TxOp::Add {
+                    e: crate::transactor::EntityRef::Id(99),
+                    ident: ":user/ssn".into(),
+                    v: crate::transactor::TxValue::Literal(Value::String("FUTURE-SSN".into())),
+                    valid_time: Some(5_000),
+                }],
+                5_000,
+            )
+            .await;
+        assert!(matches!(
+            dup_after_compact,
+            Err(MesoError::UniqueConstraintViolation { owner: 2, .. })
+        ));
+
+        db.shutdown().await.unwrap();
+    }
+
+    // -------------------------------------------------------------------------
+    // D. Cold open -> `evict(3)` directly on unhydrated DB reaps old Parquet & stays writable
+    // -------------------------------------------------------------------------
+    {
+        let db = MesoDb::open(&compact_wal, phase5a_db_schema(), Config::embedded()).unwrap();
+        assert!(!db.lazy_now_vt.is_loaded());
+        assert!(!db.transactor.lock().await.is_hydrated());
+
+        let old_compacted_path = db.world_view().compacted_files[0].clone();
+        assert!(old_compacted_path.exists());
+
+        db.evict(3).await.unwrap();
+
+        assert!(
+            !old_compacted_path.exists(),
+            "Unhydrated Transactor must release old Parquet manifest pin so evict reaps retired files"
+        );
+        assert!(
+            db.query_native("[:find ?n :where [3 :user/name ?n]]")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.history_native("[:find ?n :where [3 :user/name ?n]]")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Subsequent write after cold eviction succeeds cleanly
+        db.transact_at(
+            vec![Fact {
+                e: 3,
+                ident: ":user/name".into(),
+                v: Value::String("Reborn3".into()),
+                op: true,
+                cas_old_v: None,
+                valid_time: None,
+            }],
+            6_000,
+        )
+        .await
+        .unwrap();
+        let reborn = db
+            .query_native("[:find ?n :where [3 :user/name ?n]]")
+            .await
+            .unwrap();
+        assert_eq!(reborn.len(), 1);
+        assert_eq!(reborn[0].get("n"), Some(&Value::String("Reborn3".into())));
+
+        db.shutdown().await.unwrap();
+    }
+}
