@@ -17,30 +17,52 @@ Options:
 EOF
 }
 
+get_baselines() {
+  local target_dir="${CARGO_TARGET_DIR:-target}"
+  local criterion_dir="$target_dir/criterion"
+
+  [[ -d "$criterion_dir" ]] || return 0
+
+  find "$criterion_dir" -name 'estimates.json' -print0 \
+    | while IFS= read -r -d '' file; do
+        basename "$(dirname "$file")"
+      done \
+    | grep -vxE 'base|new|change' \
+    | sort -u || true
+}
+
 list_baselines() {
   local target_dir="${CARGO_TARGET_DIR:-target}"
   local criterion_dir="$target_dir/criterion"
 
   if [[ ! -d "$criterion_dir" ]]; then
-    echo "No baselines found ($criterion_dir does not exist)."
+    echo "No saved baselines found."
     return 0
   fi
 
-  local baselines
-  baselines=$(
+  local counts
+  counts=$(
     find "$criterion_dir" -name 'estimates.json' -print0 \
       | while IFS= read -r -d '' file; do
           basename "$(dirname "$file")"
         done \
       | grep -vxE 'base|new|change' \
-      | sort -u || true
+      | sort \
+      | uniq -c || true
   )
 
-  if [[ -z "$baselines" ]]; then
+  if [[ -z "$counts" ]]; then
     echo "No saved baselines found."
-  else
-    echo "$baselines"
+    return 0
   fi
+
+  while read -r count name; do
+    if [[ "$count" -eq 1 ]]; then
+      echo "$name (1 benchmark)"
+    else
+      echo "$name ($count benchmarks)"
+    fi
+  done <<< "$counts"
 }
 
 if [[ $# -eq 0 ]]; then
@@ -83,7 +105,18 @@ case "$1" in
       usage >&2
       exit 1
     fi
-    exec cargo bench -p mesodb-bench --bench '*' -- --baseline "$2"
+    baselines=$(get_baselines)
+    if [[ -z "$baselines" ]] || ! grep -qxF -- "$2" <<< "$baselines"; then
+      echo "Error: Baseline '$2' not found." >&2
+      if [[ -n "$baselines" ]]; then
+        echo "Available baselines:" >&2
+        sed 's/^/  /' <<< "$baselines" >&2
+      else
+        echo "No saved baselines exist yet. Create one first with: $0 --save $2" >&2
+      fi
+      exit 1
+    fi
+    exec cargo bench -p mesodb-bench --bench '*' -- --baseline-lenient "$2"
     ;;
   *)
     echo "Error: Unknown option '$1'" >&2
